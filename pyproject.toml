@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "c-thru-pane"
+version = "0.1.0"
+description = "See-through, security-first multi-agent browser companion (Antigravity, Codex, Claude, Hermes) for Chrome, Vivaldi, and Chromium browsers"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.10.0,<4.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+cthru = "c_thru_pane.cli:main"
+c-thru-pane = "c_thru_pane.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/c_thru_pane"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

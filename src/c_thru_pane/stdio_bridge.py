@@ -1,0 +1,150 @@
+"""Thin MCP stdio-to-Streamable-HTTP bridge for clients that prefer stdio MCP servers."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+from urllib.parse import urlencode
+
+import aiohttp
+
+from .config import ConfigStore
+from .security import normalize_agent_id
+
+STDIO_LINE_LIMIT = 8 * 1024 * 1024  # 8 MiB (supports large tool payloads cleanly)
+
+
+async def run_stdio_bridge(
+    *,
+    agent: str,
+    device_id: str | None = None,
+    mcp_port: int | None = None,
+) -> None:
+    store = ConfigStore()
+    port = mcp_port or store.config.mcp_port
+    # Prefer ephemeral device-locked token when launched by side-panel chat runner
+    token = os.environ.get("CTHRU_SCOPED_TOKEN") or store.read_local_mcp_token() or ""
+    clean_agent = normalize_agent_id(os.environ.get("CTHRU_AGENT") or agent)
+    eff_device = device_id or os.environ.get("CTHRU_DEVICE") or None
+
+    params = {"agent": clean_agent}
+    if eff_device:
+        params["device"] = eff_device
+    url = f"http://127.0.0.1:{port}/mcp?{urlencode(params)}"
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    session_id: str | None = None
+    last_init_params: dict = {"protocolVersion": "2025-03-26", "clientInfo": {"name": clean_agent}}
+    reader = asyncio.StreamReader(limit=STDIO_LINE_LIMIT)
+    protocol = asyncio.StreamReaderProtocol(reader)
+    loop = asyncio.get_running_loop()
+    await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+
+    # trust_env=False ensures HTTP_PROXY never intercepts localhost 127.0.0.1
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=150),
+        trust_env=False,
+    ) as http:
+        try:
+            while True:
+                try:
+                    raw_line = await reader.readline()
+                except ValueError as exc:
+                    err = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": f"Input line exceeds limit: {exc}"},
+                    }
+                    sys.stdout.write(json.dumps(err) + "\n")
+                    sys.stdout.flush()
+                    continue
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    err = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": "Parse error"},
+                    }
+                    sys.stdout.write(json.dumps(err) + "\n")
+                    sys.stdout.flush()
+                    continue
+
+                if isinstance(msg, dict) and msg.get("method") == "initialize" and isinstance(msg.get("params"), dict):
+                    last_init_params = msg["params"]
+
+                async def _post_once(sid: str | None):
+                    req_headers = dict(headers)
+                    if sid:
+                        req_headers["Mcp-Session-Id"] = sid
+                    async with http.post(url, json=msg, headers=req_headers) as resp:
+                        return resp.status, resp.headers.get("Mcp-Session-Id"), (await resp.text()).strip()
+
+                try:
+                    status, new_sid, text = await _post_once(session_id)
+                    # Auto-recover if hub restarted or evicted our session (404)
+                    if status == 404 and session_id is not None:
+                        session_id = None
+                        init_payload = {"jsonrpc": "2.0", "id": "__reinit__", "method": "initialize", "params": last_init_params}
+                        async with http.post(url, json=init_payload, headers=headers) as init_resp:
+                            if init_resp.status == 200 and "Mcp-Session-Id" in init_resp.headers:
+                                session_id = init_resp.headers["Mcp-Session-Id"]
+                        status, new_sid, text = await _post_once(session_id)
+
+                    if new_sid:
+                        session_id = new_sid
+                    if status == 202:
+                        continue
+                    if text:
+                        try:
+                            parsed = json.loads(text)
+                            if isinstance(parsed, dict) and parsed.get("jsonrpc") == "2.0":
+                                sys.stdout.write(json.dumps(parsed) + "\n")
+                                sys.stdout.flush()
+                                continue
+                        except json.JSONDecodeError:
+                            pass
+                    if status >= 400 and isinstance(msg, dict) and "id" in msg:
+                        out = {
+                            "jsonrpc": "2.0",
+                            "id": msg.get("id"),
+                            "error": {
+                                "code": -32000,
+                                "message": f"Hub HTTP {status}: {text[:300]}",
+                            },
+                        }
+                        sys.stdout.write(json.dumps(out) + "\n")
+                        sys.stdout.flush()
+                    elif text:
+                        sys.stdout.write(text + "\n")
+                        sys.stdout.flush()
+                except Exception as exc:
+                    if isinstance(msg, dict) and "id" in msg:
+                        out = {
+                            "jsonrpc": "2.0",
+                            "id": msg.get("id"),
+                            "error": {
+                                "code": -32000,
+                                "message": f"Cannot reach local C-Thru Pane hub on 127.0.0.1:{port}: {exc}",
+                            },
+                        }
+                        sys.stdout.write(json.dumps(out) + "\n")
+                        sys.stdout.flush()
+        finally:
+            if session_id:
+                try:
+                    del_headers = dict(headers)
+                    del_headers["Mcp-Session-Id"] = session_id
+                    async with http.delete(url, headers=del_headers):
+                        pass
+                except Exception:
+                    pass

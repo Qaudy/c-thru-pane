@@ -1,0 +1,280 @@
+"""Command-line interface for C-Thru Pane (`cthru`)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import signal
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+
+from aiohttp import web
+
+from .chat_runner import AgentChatRunner
+from .config import ConfigStore
+from .hub import BridgeHub
+from .mcp_server import build_mcp_app
+from .security import validate_device_id
+from .stdio_bridge import run_stdio_bridge
+from .ws_gateway import build_ws_gateway_app
+
+
+async def _run_servers(store: ConfigStore, ws_port: int, mcp_port: int) -> None:
+    created_mcp = store.ensure_mcp_token()
+    created_admin = store.ensure_admin_token()
+    hub = BridgeHub(store)
+    chat_runner = AgentChatRunner(store, hub=hub, mcp_port=mcp_port)
+
+    ws_app = build_ws_gateway_app(store, hub, chat_handler=chat_runner)
+    mcp_app = build_mcp_app(store, hub, port=mcp_port)
+
+    ws_runner = web.AppRunner(ws_app)
+    mcp_runner = web.AppRunner(mcp_app)
+    await ws_runner.setup()
+    await mcp_runner.setup()
+
+    ws_site = web.TCPSite(ws_runner, "127.0.0.1", ws_port)
+    mcp_site = web.TCPSite(mcp_runner, "127.0.0.1", mcp_port)
+    await ws_site.start()
+    await mcp_site.start()
+
+    print("C-Thru Pane Hub running:")
+    print(f"  Extension WS Gateway (expose via tailscale serve): ws://127.0.0.1:{ws_port}/ws")
+    print(f"  Local Agent MCP Server (strictly localhost-only):  http://127.0.0.1:{mcp_port}/mcp")
+    print(f"  Config dir (0700): {store.config_dir}")
+    if created_mcp:
+        print(f"  Created local MCP token at:   {store.mcp_token_path} (chmod 0600)")
+    if created_admin:
+        print(f"  Created local admin token at: {store.admin_token_path} (chmod 0600)")
+    print("Press Ctrl+C to stop.", flush=True)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    await stop_event.wait()
+    await ws_runner.cleanup()
+    await mcp_runner.cleanup()
+
+
+def _local_admin_request(
+    store: ConfigStore,
+    path: str,
+    *,
+    method: str = "GET",
+    mcp_port: int | None = None,
+) -> dict | None:
+    """Call localhost admin endpoint bypassing HTTP_PROXY so tokens never leak to external proxies."""
+    port = mcp_port or store.config.mcp_port
+    token = store.read_local_admin_token()
+    url = f"http://127.0.0.1:{port}{path}"
+    req = urllib.request.Request(url, method=method)
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=3) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.URLError:
+        return None
+
+
+def _cmd_pair(store: ConfigStore, args: argparse.Namespace) -> int:
+    rec, token = store.pair_device(
+        args.device_id,
+        label=args.label or args.device_id,
+        allow_chat=not args.no_chat,
+        allow_mcp=not args.no_mcp,
+    )
+    print(f"Paired device '{rec.device_id}' (label: {rec.label})")
+    print(f"  allow_chat={rec.allow_chat}  allow_mcp={rec.allow_mcp}")
+    print("\nCopy this device token into the C-Thru Pane side panel (shown ONCE):")
+    print(f"\n  {token}\n")
+    print("Expose the WS gateway privately on your tailnet with:")
+    print(f"  tailscale serve --bg --https=8765 http://127.0.0.1:{store.config.ws_port}")
+    print("Then set Hub URL in your browser to:  wss://<your-pi>.<tailnet>.ts.net:8765/ws")
+    return 0
+
+
+def _cmd_devices(store: ConfigStore) -> int:
+    store.reload_if_changed()
+    if not store.config.devices:
+        print("No paired devices yet. Run: cthru pair <device-id>")
+        return 0
+    for dev in store.config.devices.values():
+        status = "REVOKED" if dev.revoked else "active"
+        seen = (
+            datetime.fromtimestamp(dev.last_seen).strftime("%Y-%m-%d %H:%M:%S")
+            if dev.last_seen
+            else "never"
+        )
+        print(
+            f"- {dev.device_id:18s} [{status:7s}] chat={dev.allow_chat} mcp={dev.allow_mcp} last_seen={seen}"
+        )
+    return 0
+
+
+def _cmd_revoke(store: ConfigStore, device_id: str, mcp_port: int | None = None) -> int:
+    try:
+        clean_id = validate_device_id(device_id)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    quoted = urllib.parse.quote(clean_id, safe="")
+    live = _local_admin_request(
+        store, f"/internal/revoke/{quoted}", method="POST", mcp_port=mcp_port
+    )
+    ok = store.revoke_device(clean_id)
+    if not ok and not (live and live.get("revoked")):
+        print(f"Unknown device '{clean_id}'", file=sys.stderr)
+        return 1
+    extra = " and disconnected active WebSocket" if live else ""
+    print(f"Revoked device '{clean_id}'{extra}.")
+    return 0
+
+
+def _cmd_status(store: ConfigStore, mcp_port: int | None = None) -> int:
+    port = mcp_port or store.config.mcp_port
+    data = _local_admin_request(store, "/internal/status", method="GET", mcp_port=port)
+    if data is None:
+        print(f"Hub is not running on 127.0.0.1:{port}.")
+        return 1
+    browsers = data.get("browsers") or []
+    if not browsers:
+        print("Hub is running. No browsers currently connected.")
+        return 0
+    print(f"Hub is running. Connected browsers ({len(browsers)}):")
+    for b in browsers:
+        state = "PAUSED" if b["paused"] else "active"
+        print(
+            f"- {b['device_id']} ({b['label']}) | {state} | mode={b['safety_mode']} | tabs={b['attached_tabs_by_agent']}"
+        )
+    return 0
+
+
+def _cmd_mcp_token(store: ConfigStore, rotate: bool) -> int:
+    if rotate:
+        tok = store.ensure_mcp_token(rotate=True)
+        print(f"Rotated MCP token (saved to {store.mcp_token_path}):")
+        print(tok)
+    else:
+        store.ensure_mcp_token(rotate=False)
+        print(store.read_local_mcp_token() or "")
+    return 0
+
+
+def _cmd_config_snippets(store: ConfigStore) -> int:
+    store.ensure_mcp_token(rotate=False)
+    port = store.config.mcp_port
+    token = store.read_local_mcp_token() or "<RUN cthru mcp-token>"
+    print(
+        f"""=== Tailscale Serve (run once on Pi) ===
+tailscale serve --bg --https=8765 http://127.0.0.1:{store.config.ws_port}
+
+=== Claude Code (~/.claude.json or project .mcp.json) ===
+{{
+  "mcpServers": {{
+    "c-thru-pane": {{
+      "type": "http",
+      "url": "http://127.0.0.1:{port}/mcp?agent=claude",
+      "headers": {{ "Authorization": "Bearer {token}" }}
+    }}
+  }}
+}}
+
+=== Codex (~/.codex/config.toml) ===
+[mcp_servers.c-thru-pane]
+url = "http://127.0.0.1:{port}/mcp?agent=codex"
+http_headers = {{ Authorization = "Bearer {token}" }}
+
+=== Hermes (~/.hermes/config.yaml) ===
+mcp_servers:
+  c_thru_pane:
+    url: "http://127.0.0.1:{port}/mcp?agent=hermes"
+    headers:
+      Authorization: "Bearer {token}"
+
+=== Antigravity (stdio or Streamable HTTP MCP config) ===
+Stdio command: cthru stdio --agent antigravity
+HTTP URL:      http://127.0.0.1:{port}/mcp?agent=antigravity
+Header:        Authorization: Bearer {token}
+"""
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="cthru", description="C-Thru Pane — Multi-agent browser hub")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_serve = sub.add_parser("serve", help="Run the Pi Hub (WS gateway + local MCP server)")
+    p_serve.add_argument("--ws-port", type=int, default=None)
+    p_serve.add_argument("--mcp-port", type=int, default=None)
+
+    p_pair = sub.add_parser("pair", help="Create or rotate a pairing token for a browser device")
+    p_pair.add_argument("device_id", help="Short device name, e.g. home-vivaldi or work-chrome")
+    p_pair.add_argument("--label", default="", help="Friendly display label")
+    p_pair.add_argument("--no-chat", action="store_true", help="Disable side-panel chat from this device")
+    p_pair.add_argument("--no-mcp", action="store_true", help="Disable MCP control of this device")
+
+    sub.add_parser("devices", help="List paired browser devices")
+
+    p_revoke = sub.add_parser("revoke", help="Revoke and immediately disconnect a browser device")
+    p_revoke.add_argument("device_id")
+    p_revoke.add_argument("--mcp-port", type=int, default=None)
+
+    p_status = sub.add_parser("status", help="Show live connected browsers from the running hub")
+    p_status.add_argument("--mcp-port", type=int, default=None)
+
+    p_tok = sub.add_parser("mcp-token", help="Show or rotate the local MCP bearer token")
+    p_tok.add_argument("--rotate", action="store_true")
+
+    p_stdio = sub.add_parser("stdio", help="Run thin stdio MCP shim connected to local hub")
+    p_stdio.add_argument("--agent", default="antigravity")
+    p_stdio.add_argument("--device", default=None)
+    p_stdio.add_argument("--mcp-port", type=int, default=None)
+
+    sub.add_parser("config-snippets", help="Print Tailscale and MCP configs for all 4 agents")
+
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    store = ConfigStore()
+
+    if args.command == "serve":
+        ws_port = args.ws_port or store.config.ws_port
+        mcp_port = args.mcp_port or store.config.mcp_port
+        asyncio.run(_run_servers(store, ws_port, mcp_port))
+        return 0
+    if args.command == "pair":
+        return _cmd_pair(store, args)
+    if args.command == "devices":
+        return _cmd_devices(store)
+    if args.command == "revoke":
+        return _cmd_revoke(store, args.device_id, mcp_port=args.mcp_port)
+    if args.command == "status":
+        return _cmd_status(store, mcp_port=args.mcp_port)
+    if args.command == "mcp-token":
+        return _cmd_mcp_token(store, args.rotate)
+    if args.command == "stdio":
+        asyncio.run(run_stdio_bridge(agent=args.agent, device_id=args.device, mcp_port=args.mcp_port))
+        return 0
+    if args.command == "config-snippets":
+        return _cmd_config_snippets(store)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

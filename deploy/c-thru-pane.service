@@ -1,0 +1,16 @@
+[Unit]
+Description=C-Thru Pane Multi-Agent Pi Hub
+After=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/cameron/nova/projects/c-thru-pane
+ExecStart=/home/cameron/.local/bin/uv run cthru serve
+Restart=on-failure
+RestartSec=3
+MemoryMax=180M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

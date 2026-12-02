@@ -1,0 +1,503 @@
+"""Security-hardened side-panel chat adapters for agy, codex, claude, and hermes on the Pi.
+
+Security guarantees:
+- Strict allowlist of the 4 agent adapters (no arbitrary command execution).
+- Always uses asyncio.create_subprocess_exec (shell=False, no shell interpolation).
+- Validates CLI session IDs against flag injection.
+- Issues ephemeral scoped MCP tokens locked to (agent_id, device_id) and revokes on exit.
+- Writes Claude's transient mcp.json outside agent cwd with O_NOFOLLOW + 0600 and deletes on exit.
+- Concurrent stderr drain + 8 MiB stdout line limit prevents deadlocks & oversized-line crashes.
+- Process-group termination (SIGTERM -> SIGKILL) cleans up stubborn child processes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+import signal
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from aiohttp import web
+
+from .config import ConfigStore
+from .hub import BridgeHub
+from .security import (
+    frame_untrusted_browser_data,
+    normalize_agent_id,
+    scrub_url_secrets,
+    validate_session_id,
+)
+
+logger = logging.getLogger("c_thru_pane.chat")
+
+SUBPROC_LINE_LIMIT = 8 * 1024 * 1024  # 8 MiB
+MAX_STDERR_BYTES = 32 * 1024
+
+BINARY_NAMES: dict[str, str] = {
+    "antigravity": "agy",
+    "claude": "claude",
+    "codex": "codex",
+    "hermes": "hermes",
+}
+
+
+def resolve_agent_binary(agent_id: str) -> str | None:
+    """Resolve an allowlisted agent CLI binary from ~/.local/bin or PATH."""
+    clean = normalize_agent_id(agent_id)
+    binary = BINARY_NAMES[clean]
+    local_candidate = Path.home() / ".local" / "bin" / binary
+    if local_candidate.exists() and os.access(local_candidate, os.X_OK):
+        return str(local_candidate)
+    return shutil.which(binary)
+
+
+def build_prompt_with_context(
+    user_message: str,
+    *,
+    device_id: str,
+    attached_tabs: list[dict[str, Any]] | None = None,
+    picked_element: dict[str, Any] | None = None,
+) -> str:
+    """Attach safe browser context (device, opted-in tabs, optional picked element) to the user's message."""
+    lines = [
+        f"[C-Thru Pane Context: device_id={device_id}]",
+        "Use the c-thru-pane MCP tools (start with tabs_context if needed) to inspect or help with the user's opted-in browser tabs.",
+    ]
+    valid_tabs = [t for t in (attached_tabs or []) if isinstance(t, dict)] if isinstance(attached_tabs, list) else []
+    if valid_tabs:
+        tab_summary = "\n".join(
+            f"- tab_id={t.get('tab_id')} | {str(t.get('title', ''))[:100]} | {scrub_url_secrets(str(t.get('url', '')))[:200]}"
+            for t in valid_tabs[:20]
+        )
+        lines.append(frame_untrusted_browser_data("attached_tabs", tab_summary))
+    else:
+        lines.append("No tabs are currently attached to your tab group.")
+
+    if isinstance(picked_element, dict) and isinstance(picked_element.get("element"), dict):
+        el = picked_element["element"]
+        picked_json = json.dumps(
+            {
+                "tab_id": picked_element.get("tabId"),
+                "tab_url": scrub_url_secrets(str(picked_element.get("tabUrl") or "")),
+                "ref": el.get("ref"),
+                "tag": el.get("tag"),
+                "id": el.get("id"),
+                "role": el.get("role"),
+                "text": el.get("text"),
+                "rect": el.get("rect"),
+            },
+            indent=2,
+        )
+        lines.append("The user pointed at this page element:")
+        lines.append(frame_untrusted_browser_data("picked_element", picked_json))
+
+    lines.append("")
+    lines.append("User request:")
+    lines.append(user_message)
+    return "\n".join(lines)
+
+
+def write_scoped_mcp_config(
+    runtime_dir: Path,
+    *,
+    agent_id: str,
+    device_id: str,
+    mcp_port: int,
+    mcp_token: str | None,
+) -> Path:
+    """Write a transient 0600 MCP JSON config with O_NOFOLLOW outside the agent's writable cwd."""
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(runtime_dir, 0o700)
+    except OSError:
+        pass
+    mcp_path = runtime_dir / f"mcp_{uuid.uuid4().hex}.json"
+    headers = {}
+    if mcp_token:
+        headers["Authorization"] = f"Bearer {mcp_token}"
+    payload = {
+        "mcpServers": {
+            "c-thru-pane": {
+                "type": "http",
+                "url": f"http://127.0.0.1:{mcp_port}/mcp?agent={agent_id}&device={device_id}",
+                "headers": headers,
+            }
+        }
+    }
+    fd = os.open(mcp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+            fh.write("\n")
+    except Exception:
+        try:
+            mcp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return mcp_path
+
+
+def build_agent_argv(
+    agent_id: str,
+    binary: str,
+    prompt: str,
+    *,
+    mcp_config_path: Path | None = None,
+    session_id: str | None = None,
+) -> list[str]:
+    """Construct a safe argv list (never a shell string) with validated session IDs."""
+    clean = normalize_agent_id(agent_id)
+    safe_sid = validate_session_id(session_id)
+
+    if clean == "claude":
+        argv = [
+            binary,
+            "-p",
+            prompt,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--allowedTools",
+            "mcp__c-thru-pane__*",
+        ]
+        if mcp_config_path is not None:
+            argv.extend(["--strict-mcp-config", "--mcp-config", str(mcp_config_path)])
+        if safe_sid:
+            argv.extend(["--resume", safe_sid])
+        return argv
+
+    if clean == "antigravity":
+        argv = [binary, "-p", prompt, "--output-format", "stream-json"]
+        if safe_sid:
+            argv.extend(["--conversation", safe_sid])
+        return argv
+
+    if clean == "codex":
+        if safe_sid:
+            return [binary, "exec", "resume", safe_sid, "--json", "--", prompt]
+        return [binary, "exec", "--json", "--", prompt]
+
+    if clean == "hermes":
+        return [binary, "chat", "-q", prompt]
+
+    raise ValueError(f"Unsupported agent '{agent_id}'")
+
+
+def parse_stream_line(agent_id: str, line: str) -> dict[str, Any]:
+    """Extract normalized {delta, tool, session_id} fields from one CLI stdout line."""
+    # Hermes emits plain text; never drop valid JSON printed by Hermes
+    if agent_id == "hermes":
+        return {"delta": line}
+
+    stripped = line.strip()
+    if not stripped:
+        return {}
+    if not stripped.startswith("{"):
+        return {"delta": line}
+
+    try:
+        obj = json.loads(stripped)
+    except json.JSONDecodeError:
+        return {"delta": line}
+    if not isinstance(obj, dict):
+        return {}
+
+    out: dict[str, Any] = {}
+    sid = validate_session_id(
+        obj.get("session_id") or obj.get("conversation_id") or obj.get("thread_id")
+    )
+    if sid:
+        out["session_id"] = sid
+
+    ev_type = obj.get("type")
+
+    if ev_type == "stream_event":
+        inner = obj.get("event") or {}
+        delta = inner.get("delta") if isinstance(inner, dict) else None
+        if isinstance(delta, dict) and isinstance(delta.get("text"), str):
+            out["delta"] = delta["text"]
+        return out
+
+    if ev_type == "assistant":
+        msg = obj.get("message") or {}
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            texts = []
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text" and isinstance(block.get("text"), str):
+                    texts.append(block["text"])
+                elif block.get("type") == "tool_use" and isinstance(block.get("name"), str):
+                    out["tool"] = block["name"]
+            if texts:
+                out["full_text"] = "".join(texts)
+        return out
+
+    if ev_type == "result":
+        if isinstance(obj.get("result"), str) and obj["result"]:
+            out["final_text"] = obj["result"]
+        return out
+
+    if ev_type == "item.completed":
+        item = obj.get("item") or {}
+        if isinstance(item, dict):
+            itype = item.get("type")
+            if itype in {"agent_message", "message"} and isinstance(item.get("text"), str):
+                out["delta"] = item["text"]
+            elif itype in {"mcp_tool_call", "command_execution"}:
+                name = item.get("tool") or item.get("name") or itype
+                out["tool"] = str(name)
+        return out
+
+    if ev_type == "thread.started":
+        tid = validate_session_id(obj.get("thread_id"))
+        if tid:
+            out["session_id"] = tid
+        return out
+
+    if isinstance(obj.get("delta"), str):
+        out["delta"] = obj["delta"]
+    elif isinstance(obj.get("text"), str):
+        out["delta"] = obj["text"]
+    return out
+
+
+async def _terminate_process_group(proc: asyncio.subprocess.Process, grace: float = 2.0) -> None:
+    """Terminate subprocess (and its process group) with SIGTERM -> SIGKILL escalation."""
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=grace)
+    except asyncio.TimeoutError:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _drain_stderr(stream: asyncio.StreamReader | None) -> str:
+    """Concurrently drain stderr up to MAX_STDERR_BYTES to prevent pipe deadlocks."""
+    if stream is None:
+        return ""
+    buf = bytearray()
+    while True:
+        chunk = await stream.read(4096)
+        if not chunk:
+            break
+        if len(buf) < MAX_STDERR_BYTES:
+            remaining = MAX_STDERR_BYTES - len(buf)
+            buf.extend(chunk[:remaining])
+    return buf.decode("utf-8", errors="replace").strip()
+
+
+@dataclass
+class _RunningProc:
+    device_id: str
+    request_id: str
+    proc: asyncio.subprocess.Process
+
+
+class AgentChatRunner:
+    """Dispatches Side Panel chat turns to the 4 installed agent CLIs on the Pi."""
+
+    def __init__(self, store: ConfigStore, hub: BridgeHub | None = None, *, mcp_port: int = 8766):
+        self.store = store
+        self.hub = hub
+        self.mcp_port = mcp_port
+        self._sessions: dict[str, str] = {}
+        self._running: dict[str, _RunningProc] = {}
+
+    def _session_key(self, device_id: str, agent_id: str) -> str:
+        return f"{device_id}:{agent_id}"
+
+    async def handle_chat_reset(self, device_id: str, agent_id: str) -> None:
+        self._sessions.pop(self._session_key(device_id, agent_id), None)
+
+    async def handle_chat_cancel(self, device_id: str, session_id: str) -> None:
+        targets = [
+            (run_key, rp)
+            for run_key, rp in list(self._running.items())
+            if rp.device_id == device_id and (not session_id or rp.request_id == session_id)
+        ]
+        for run_key, rp in targets:
+            await _terminate_process_group(rp.proc)
+            self._running.pop(run_key, None)
+
+    async def _send_event(
+        self, ws: web.WebSocketResponse, request_id: str, event: str, **fields: Any
+    ) -> None:
+        if ws.closed:
+            return
+        await ws.send_str(
+            json.dumps({"type": "chat_event", "request_id": request_id, "event": event, **fields})
+        )
+
+    async def handle_chat_send(
+        self,
+        device_id: str,
+        ws: web.WebSocketResponse,
+        payload: dict[str, Any],
+    ) -> None:
+        request_id = str(payload.get("request_id") or "").strip() or f"srv_{uuid.uuid4().hex[:8]}"
+        run_key = f"{device_id}:{uuid.uuid4().hex}"
+        scoped_token: str | None = None
+        mcp_cfg: Path | None = None
+        proc: asyncio.subprocess.Process | None = None
+        stderr_task: asyncio.Task[str] | None = None
+
+        try:
+            raw_message = str(payload.get("message") or "").strip()
+            if not raw_message:
+                await self._send_event(ws, request_id, "error", error="Empty message")
+                return
+
+            try:
+                agent_id = normalize_agent_id(payload.get("agent_id"))
+            except ValueError as exc:
+                await self._send_event(ws, request_id, "error", error=str(exc))
+                return
+
+            binary = resolve_agent_binary(agent_id)
+            if not binary:
+                await self._send_event(
+                    ws,
+                    request_id,
+                    "error",
+                    error=f"CLI for '{agent_id}' ({BINARY_NAMES[agent_id]}) was not found on the Pi.",
+                )
+                return
+
+            workspace = self.store.ensure_workspace(device_id, agent_id)
+            if agent_id == "claude":
+                if self.hub is not None:
+                    scoped_token = self.hub.issue_scoped_token(agent_id, device_id)
+                else:
+                    scoped_token = self.store.read_local_mcp_token()
+                mcp_cfg = write_scoped_mcp_config(
+                    self.store.ensure_runtime_dir(),
+                    agent_id=agent_id,
+                    device_id=device_id,
+                    mcp_port=self.mcp_port,
+                    mcp_token=scoped_token,
+                )
+
+            prompt = build_prompt_with_context(
+                raw_message,
+                device_id=device_id,
+                attached_tabs=payload.get("attached_tabs"),
+                picked_element=payload.get("picked_element"),
+            )
+            skey = self._session_key(device_id, agent_id)
+            existing_sid = self._sessions.get(skey)
+            argv = build_agent_argv(
+                agent_id,
+                binary,
+                prompt,
+                mcp_config_path=mcp_cfg,
+                session_id=existing_sid,
+            )
+
+            env = os.environ.copy()
+            env["CTHRU_DEVICE"] = device_id
+            env["CTHRU_AGENT"] = agent_id
+            # Also pass scoped token via env so stdio_bridge / future adapters stay locked to this device
+            if self.hub is not None and scoped_token is None:
+                scoped_token = self.hub.issue_scoped_token(agent_id, device_id)
+            if scoped_token:
+                env["CTHRU_SCOPED_TOKEN"] = scoped_token
+
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=str(workspace),
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=SUBPROC_LINE_LIMIT,
+                start_new_session=True,
+            )
+
+            self._running[run_key] = _RunningProc(
+                device_id=device_id, request_id=request_id, proc=proc
+            )
+            stderr_task = asyncio.create_task(_drain_stderr(proc.stderr))
+            streamed_any = False
+            last_full_text = ""
+
+            assert proc.stdout is not None
+            while True:
+                raw_line = await proc.stdout.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace")
+                parsed = parse_stream_line(agent_id, line)
+                if parsed.get("session_id"):
+                    self._sessions[skey] = parsed["session_id"]
+                if parsed.get("tool"):
+                    await self._send_event(ws, request_id, "tool", tool=parsed["tool"])
+                if parsed.get("delta"):
+                    streamed_any = True
+                    await self._send_event(ws, request_id, "delta", text=parsed["delta"])
+                elif parsed.get("full_text"):
+                    full = parsed["full_text"]
+                    if not streamed_any and full != last_full_text:
+                        diff = full[len(last_full_text):] if full.startswith(last_full_text) else full
+                        last_full_text = full
+                        if diff:
+                            await self._send_event(ws, request_id, "delta", text=diff)
+                elif parsed.get("final_text") and not streamed_any and not last_full_text:
+                    await self._send_event(ws, request_id, "delta", text=parsed["final_text"])
+
+            rc = await proc.wait()
+            err_text = (await stderr_task)[:500]
+            if rc != 0:
+                await self._send_event(
+                    ws,
+                    request_id,
+                    "error",
+                    error=err_text or f"{agent_id} exited with code {rc}",
+                )
+            else:
+                await self._send_event(ws, request_id, "done")
+        except asyncio.CancelledError:
+            if proc is not None:
+                await _terminate_process_group(proc)
+            raise
+        except Exception as exc:
+            logger.exception("Side-panel chat error for device=%s req=%s", device_id, request_id)
+            if proc is not None:
+                await _terminate_process_group(proc)
+            await self._send_event(ws, request_id, "error", error=f"Chat runner error: {exc}")
+        finally:
+            self._running.pop(run_key, None)
+            if stderr_task and not stderr_task.done():
+                stderr_task.cancel()
+            if self.hub is not None and scoped_token and scoped_token.startswith("cts_"):
+                self.hub.revoke_scoped_token(scoped_token)
+            if mcp_cfg is not None:
+                try:
+                    mcp_cfg.unlink(missing_ok=True)
+                except OSError:
+                    pass

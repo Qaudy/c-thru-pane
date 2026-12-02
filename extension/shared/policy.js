@@ -1,0 +1,367 @@
+// Zero-trust policy engine enforced locally inside the browser (never blindly trusts the Pi hub)
+
+import {
+  DEFAULT_BLOCKED_DOMAINS,
+  READ_ONLY_TOOLS,
+  SENSITIVE_HEADERS,
+} from "./constants.js";
+
+const SENSITIVE_HEADER_SUBSTRINGS = [
+  "authorization",
+  "cookie",
+  "token",
+  "secret",
+  "api-key",
+  "apikey",
+  "auth",
+  "session",
+  "credential",
+  "password",
+  "private-key",
+];
+
+const SENSITIVE_QUERY_KEYS = new Set([
+  "token",
+  "access_token",
+  "refresh_token",
+  "id_token",
+  "auth",
+  "authorization",
+  "api_key",
+  "apikey",
+  "key",
+  "secret",
+  "password",
+  "passwd",
+  "code",
+  "session",
+  "session_id",
+  "jwt",
+  "sig",
+  "signature",
+]);
+
+export function isBlankOrNewTabUrl(rawUrl) {
+  const u = String(rawUrl || "").trim().toLowerCase();
+  return (
+    u === "" ||
+    u === "about:blank" ||
+    u === "chrome://newtab/" ||
+    u === "chrome://newtab" ||
+    u === "vivaldi://startpage/" ||
+    u === "vivaldi://startpage" ||
+    u === "edge://newtab/" ||
+    u === "brave://newtab/"
+  );
+}
+
+/**
+ * Validate Hub WebSocket URL: reject plaintext ws:// for any non-localhost host.
+ */
+export function validateHubUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    return { ok: false, error: "Hub URL is required." };
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, error: "Invalid Hub URL syntax." };
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLocal = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  if (parsed.protocol === "wss:") {
+    return { ok: true, url: parsed.toString() };
+  }
+  if (parsed.protocol === "ws:" && isLocal) {
+    return { ok: true, url: parsed.toString() };
+  }
+  return {
+    ok: false,
+    error: "Security policy: remote Hub URLs must use wss:// (Tailscale Serve / TLS). Only localhost allows ws://.",
+  };
+}
+
+/**
+ * Check if a tab/navigation URL is permitted by hard-coded & user-configured domain blocklists.
+ */
+export function checkUrlAllowed(rawUrl, extraBlockedDomains = []) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    return { allowed: false, reason: "Empty URL" };
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { allowed: false, reason: "Malformed URL" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      allowed: false,
+      reason: `Blocked browser-internal or non-HTTP scheme '${parsed.protocol}'`,
+    };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  const allBlocked = new Set([
+    ...DEFAULT_BLOCKED_DOMAINS,
+    ...extraBlockedDomains
+      .map((d) => String(d || "").trim().toLowerCase().replace(/\.$/, ""))
+      .filter(Boolean),
+  ]);
+  for (const domain of allBlocked) {
+    if (host === domain || host.endsWith(`.${domain}`)) {
+      return { allowed: false, reason: `Domain '${host}' is on the sensitive blocklist` };
+    }
+  }
+  return { allowed: true, host, origin: parsed.origin };
+}
+
+/**
+ * Scrub sensitive auth/cookie/token headers BEFORE data leaves the browser.
+ */
+export function scrubHeaders(headersObj) {
+  if (!headersObj || typeof headersObj !== "object") return {};
+  const clean = {};
+  for (const [k, v] of Object.entries(headersObj)) {
+    const kl = k.toLowerCase();
+    if (SENSITIVE_HEADERS.has(kl) || SENSITIVE_HEADER_SUBSTRINGS.some((s) => kl.includes(s))) {
+      clean[k] = "[REDACTED]";
+    } else {
+      clean[k] = String(v).slice(0, 512);
+    }
+  }
+  return clean;
+}
+
+function scrubKvString(raw) {
+  if (!raw || !raw.includes("=")) return { value: raw, changed: false };
+  const params = new URLSearchParams(raw);
+  let changed = false;
+  for (const [k] of Array.from(params.entries())) {
+    const kl = k.toLowerCase();
+    if (
+      SENSITIVE_QUERY_KEYS.has(kl) ||
+      ["token", "secret", "password", "apikey", "api_key", "auth"].some((s) => kl.includes(s))
+    ) {
+      params.set(k, "[REDACTED]");
+      changed = true;
+    }
+  }
+  return { value: changed ? params.toString() : raw, changed };
+}
+
+/**
+ * Scrub sensitive query AND fragment params (#access_token, ?code=, etc.) before leaving browser.
+ */
+export function scrubUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return "";
+  try {
+    const parsed = new URL(rawUrl);
+    let changed = false;
+    if (parsed.search) {
+      const q = scrubKvString(parsed.search.slice(1));
+      if (q.changed) {
+        parsed.search = q.value ? `?${q.value}` : "";
+        changed = true;
+      }
+    }
+    if (parsed.hash && parsed.hash.includes("=")) {
+      const rawHash = parsed.hash.slice(1);
+      const qIdx = rawHash.indexOf("?");
+      if (qIdx >= 0) {
+        const prefix = rawHash.slice(0, qIdx + 1);
+        const f = scrubKvString(rawHash.slice(qIdx + 1));
+        if (f.changed) {
+          parsed.hash = `#${prefix}${f.value}`;
+          changed = true;
+        }
+      } else {
+        const f = scrubKvString(rawHash);
+        if (f.changed) {
+          parsed.hash = `#${f.value}`;
+          changed = true;
+        }
+      }
+    }
+    return (changed ? parsed.toString() : rawUrl).slice(0, 1024);
+  } catch {
+    return rawUrl.slice(0, 1024);
+  }
+}
+
+/**
+ * Classify an action against the active safety mode & per-agent session domain approvals.
+ * Returns: { decision: "allow" | "prompt" | "deny", reason: string, risk: "low" | "medium" | "high" }
+ */
+export function evaluateActionPolicy({
+  tool,
+  agentId = "antigravity",
+  safetyMode,
+  paused,
+  currentUrl,
+  targetUrl,
+  isSensitiveTarget = false,
+  approvedDomains = new Set(),
+  extraBlockedDomains = [],
+}) {
+  if (paused) {
+    return { decision: "deny", reason: "Device is PAUSED via Kill/Pause switch.", risk: "high" };
+  }
+
+  // Always allow checking/closing tabs regardless of current URL (subject to safetyMode below)
+  const allowBlankCurrent =
+    tool === "tabs_close" ||
+    (tool === "navigate" && isBlankOrNewTabUrl(currentUrl));
+
+  if (currentUrl && tool !== "tabs_context" && tool !== "tabs_create" && !allowBlankCurrent) {
+    const curCheck = checkUrlAllowed(currentUrl, extraBlockedDomains);
+    if (!curCheck.allowed) {
+      return { decision: "deny", reason: curCheck.reason, risk: "high" };
+    }
+  }
+
+  // Check target URL for navigate / tabs_create
+  if ((tool === "navigate" || tool === "tabs_create") && targetUrl) {
+    const low = String(targetUrl).toLowerCase();
+    if (!["back", "forward", "reload"].includes(low)) {
+      const targetCheck = checkUrlAllowed(targetUrl, extraBlockedDomains);
+      if (!targetCheck.allowed) {
+        return { decision: "deny", reason: targetCheck.reason, risk: "high" };
+      }
+    }
+  }
+
+  // Read-only tools are auto-allowed on opted-in tabs
+  if (READ_ONLY_TOOLS.has(tool)) {
+    return { decision: "allow", reason: "Read-only inspection on opted-in tab", risk: "low" };
+  }
+
+  if (safetyMode === "read_only") {
+    return {
+      decision: "deny",
+      reason: `Tool '${tool}' blocked in Read-Only safety mode.`,
+      risk: "high",
+    };
+  }
+
+  if (tool === "javascript_eval") {
+    if (safetyMode === "work_strict") {
+      return {
+        decision: "deny",
+        reason: "javascript_eval is hard-disabled in Work Strict mode.",
+        risk: "high",
+      };
+    }
+    return {
+      decision: "prompt",
+      reason: "Arbitrary JavaScript evaluation always requires explicit approval.",
+      risk: "high",
+    };
+  }
+
+  if (isSensitiveTarget) {
+    if (safetyMode === "work_strict") {
+      return {
+        decision: "deny",
+        reason: "Interacting with password/payment/OTP fields is blocked in Work Strict mode.",
+        risk: "high",
+      };
+    }
+    return {
+      decision: "prompt",
+      reason: "Target looks like a password, OTP, or payment field.",
+      risk: "high",
+    };
+  }
+
+  // History navigation (back/forward) can cross origins or hit blocked domains -> always prompt
+  if (tool === "navigate" && targetUrl) {
+    const low = String(targetUrl).toLowerCase();
+    if (low === "back" || low === "forward") {
+      return {
+        decision: "prompt",
+        reason: `History navigation ('${low}') may leave the current origin.`,
+        risk: "high",
+      };
+    }
+    if (low !== "reload" && currentUrl && !isBlankOrNewTabUrl(currentUrl)) {
+      try {
+        const curOrigin = new URL(currentUrl).origin;
+        const nextOrigin = new URL(targetUrl).origin;
+        if (curOrigin !== nextOrigin) {
+          return {
+            decision: "prompt",
+            reason: `Cross-origin navigation from ${curOrigin} to ${nextOrigin}.`,
+            risk: "high",
+          };
+        }
+      } catch {
+        return { decision: "prompt", reason: "Navigation requires confirmation.", risk: "medium" };
+      }
+    }
+  }
+
+  let currentHost = "";
+  if (currentUrl && !isBlankOrNewTabUrl(currentUrl)) {
+    try {
+      currentHost = new URL(currentUrl).hostname.toLowerCase().replace(/\.$/, "");
+    } catch {
+      currentHost = "";
+    }
+  }
+
+  if (tool === "scroll" && safetyMode === "home_balanced") {
+    return { decision: "allow", reason: "Scroll allowed in Home Balanced mode.", risk: "low" };
+  }
+
+  // Per-agent domain approval key: `${agentId}:${host}` (also accept legacy bare host for tests)
+  const scopedKey = currentHost ? `${agentId}:${currentHost}` : "";
+  const isApprovedDomain =
+    Boolean(currentHost) &&
+    (approvedDomains.has(scopedKey) || approvedDomains.has(currentHost));
+
+  if (safetyMode === "home_balanced" && isApprovedDomain && tool !== "tabs_create") {
+    return {
+      decision: "allow",
+      reason: `Domain '${currentHost}' approved for ${agentId} this session.`,
+      risk: "low",
+    };
+  }
+
+  return {
+    decision: "prompt",
+    reason:
+      safetyMode === "work_strict"
+        ? `Work Strict requires confirmation before '${tool}'.`
+        : `Confirm '${tool}' on ${currentHost || "this tab"}.`,
+    risk: tool === "tabs_close" || tool === "navigate" ? "high" : "medium",
+  };
+}
+
+/**
+ * Per-agent sliding-window rate limiter (circuit breaker) inside the browser.
+ */
+export class ExtensionRateLimiter {
+  constructor(maxPerMinute = 30) {
+    this.maxPerMinute = maxPerMinute;
+    this.buckets = new Map();
+  }
+
+  allow(agentId, nowMs = Date.now()) {
+    const list = this.buckets.get(agentId) || [];
+    const cutoff = nowMs - 60_000;
+    const recent = list.filter((ts) => ts >= cutoff);
+    if (recent.length >= this.maxPerMinute) {
+      this.buckets.set(agentId, recent);
+      return false;
+    }
+    recent.push(nowMs);
+    this.buckets.set(agentId, recent);
+    return true;
+  }
+
+  reset(agentId) {
+    if (agentId) this.buckets.delete(agentId);
+    else this.buckets.clear();
+  }
+}

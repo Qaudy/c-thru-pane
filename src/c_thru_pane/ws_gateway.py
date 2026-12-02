@@ -1,0 +1,278 @@
+"""WebSocket Gateway (port 8765, Tailscale Serve target): browser extension connections only."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from typing import Any, Protocol
+
+from aiohttp import WSMsgType, web
+
+from .config import ConfigStore
+from .hub import BridgeHub
+from .protocol import PROTOCOL_VERSION
+from .security import MAX_WS_PAYLOAD_BYTES, AuthRateLimiter, normalize_agent_id
+
+logger = logging.getLogger("c_thru_pane.ws")
+
+MAX_UNAUTHENTICATED_CONNS = 32
+FORBIDDEN_QUERY_KEYS = frozenset({"token", "auth", "key", "secret", "password"})
+
+
+class ChatHandler(Protocol):
+    async def handle_chat_send(
+        self,
+        device_id: str,
+        ws: web.WebSocketResponse,
+        payload: dict[str, Any],
+    ) -> None: ...
+
+    async def handle_chat_cancel(self, device_id: str, session_id: str) -> None: ...
+
+    async def handle_chat_reset(self, device_id: str, agent_id: str) -> None: ...
+
+
+def _peer_key(request: web.Request) -> str:
+    """Derive tamper-resistant peer key: only trust rightmost X-Forwarded-For from loopback proxy."""
+    remote = request.remote or "unknown"
+    if remote in {"127.0.0.1", "::1"}:
+        xff = request.headers.get("X-Forwarded-For", "")
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                return parts[-1]
+    return remote
+
+
+def _origin_allowed_for_ws(origin: str | None) -> bool:
+    """Allow extension origins or non-browser (no Origin) clients; reject arbitrary web origins."""
+    if origin is None:
+        return True
+    low = origin.strip().lower()
+    return low.startswith("chrome-extension://") or low.startswith("moz-extension://")
+
+
+def build_ws_gateway_app(
+    store: ConfigStore,
+    hub: BridgeHub,
+    *,
+    chat_handler: ChatHandler | None = None,
+    auth_timeout: float = 5.0,
+) -> web.Application:
+    app = web.Application(client_max_size=MAX_WS_PAYLOAD_BYTES)
+    rate_limiter = AuthRateLimiter(max_failures=5, window_seconds=60.0, lockout_seconds=300.0)
+    unauth_sem = asyncio.Semaphore(MAX_UNAUTHENTICATED_CONNS)
+
+    async def health(_request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "protocol": PROTOCOL_VERSION})
+
+    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+        origin = request.headers.get("Origin")
+        peer = _peer_key(request)
+        logger.info(
+            "WS upgrade request from peer=%s remote=%s origin=%r upgrade=%r",
+            peer,
+            request.remote,
+            origin,
+            request.headers.get("Upgrade"),
+        )
+        # Reject cross-site webpage WebSocket upgrades (prevents CSWSH & lockout DoS)
+        if not _origin_allowed_for_ws(origin):
+            logger.warning("Rejected WS upgrade: disallowed Origin=%r peer=%s", origin, peer)
+            raise web.HTTPForbidden(
+                text=json.dumps({"error": "WebSocket Origin rejected; only browser extension origins allowed"}),
+                content_type="application/json",
+            )
+
+        # Case-insensitive rejection of credentials in URL query string
+        for k in request.query.keys():
+            if k.lower() in FORBIDDEN_QUERY_KEYS:
+                logger.warning("Rejected WS upgrade: credential query key=%r peer=%s", k, peer)
+                raise web.HTTPBadRequest(
+                    text=json.dumps(
+                        {"error": "Do not pass token in query string; send it in the first WS auth frame"}
+                    ),
+                    content_type="application/json",
+                )
+
+        blocked, retry_after = rate_limiter.is_blocked(peer)
+        if blocked:
+            logger.warning("Rejected WS upgrade: rate-limited peer=%s retry_after=%ss", peer, int(retry_after))
+            raise web.HTTPTooManyRequests(
+                text=json.dumps({"error": "Too many failed auth attempts", "retry_after": int(retry_after)}),
+                content_type="application/json",
+            )
+
+        if unauth_sem.locked():
+            raise web.HTTPServiceUnavailable(
+                text=json.dumps({"error": "Too many pending connections"}),
+                content_type="application/json",
+            )
+
+        ws = web.WebSocketResponse(
+            heartbeat=25.0,
+            max_msg_size=MAX_WS_PAYLOAD_BYTES,
+            autoping=True,
+        )
+        await ws.prepare(request)
+
+        # First-frame authentication (bounded concurrency + strikes on malformed/timeout frames)
+        async with unauth_sem:
+            try:
+                first_msg = await asyncio.wait_for(ws.receive(), timeout=auth_timeout)
+            except asyncio.TimeoutError:
+                rate_limiter.record_failure(peer)
+                await ws.close(code=4001, message=b"Auth timeout")
+                return ws
+
+            if first_msg.type != WSMsgType.TEXT:
+                rate_limiter.record_failure(peer)
+                await ws.close(code=4001, message=b"Expected JSON auth frame")
+                return ws
+
+            try:
+                auth = json.loads(first_msg.data)
+            except json.JSONDecodeError:
+                rate_limiter.record_failure(peer)
+                await ws.close(code=4001, message=b"Invalid JSON in auth frame")
+                return ws
+
+            if not isinstance(auth, dict) or auth.get("type") != "auth":
+                rate_limiter.record_failure(peer)
+                await ws.close(code=4001, message=b"First frame must have type='auth'")
+                return ws
+
+            device_id = str(auth.get("device_id") or "").strip()[:64]
+            token = str(auth.get("token") or "").strip()
+            record = store.verify_device(device_id, token)
+            if not record:
+                # Rate-limit by peer IP only (never lock a device_id globally across peers!)
+                lock = rate_limiter.record_failure(peer)
+                logger.warning("Rejected WS auth for device=%r peer=%s lockout=%ss", device_id, peer, lock)
+                await ws.send_str(json.dumps({"type": "auth_error", "error": "Invalid or revoked device token"}))
+                await ws.close(code=4003, message=b"Unauthorized")
+                return ws
+
+            rate_limiter.record_success(peer)
+
+        conn = await hub.register_device(
+            record,
+            ws,
+            safety_mode=str(auth.get("safety_mode") or "work_strict")[:32],
+            paused=bool(auth.get("paused", False)),
+            extension_version=str(auth.get("extension_version") or "0.1.0")[:32],
+        )
+        await ws.send_str(
+            json.dumps(
+                {
+                    "type": "auth_ok",
+                    "device_id": conn.device_id,
+                    "label": record.label,
+                    "allow_chat": record.allow_chat,
+                    "allow_mcp": record.allow_mcp,
+                    "protocol_version": PROTOCOL_VERSION,
+                }
+            )
+        )
+        logger.info("Browser device connected: %s (mode=%s)", conn.device_id, conn.safety_mode)
+
+        # At most 1 active chat task per agent on this device socket
+        chat_tasks_by_agent: dict[str, asyncio.Task[Any]] = {}
+        try:
+            async for msg in ws:
+                if not hub.is_current_socket(conn.device_id, ws):
+                    break
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        data = json.loads(msg.data)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    mtype = data.get("type")
+                    if mtype == "rpc_result":
+                        hub.resolve_rpc(conn.device_id, data, ws=ws)
+                    elif mtype == "state_update":
+                        hub.update_device_state(conn.device_id, data, ws=ws)
+                    elif mtype == "ping":
+                        if not await hub.enforce_live_device_validity(conn.device_id):
+                            break
+                        conn.last_heartbeat = time.time()
+                        await ws.send_str(json.dumps({"type": "pong", "ts": data.get("ts")}))
+                    elif mtype == "chat_send":
+                        if not record.allow_chat or chat_handler is None:
+                            await ws.send_str(
+                                json.dumps(
+                                    {
+                                        "type": "chat_event",
+                                        "request_id": data.get("request_id"),
+                                        "event": "error",
+                                        "error": "Side-panel chat is disabled for this device on the Pi.",
+                                    }
+                                )
+                            )
+                        else:
+                            try:
+                                aid = normalize_agent_id(data.get("agent_id"))
+                            except ValueError as exc:
+                                await ws.send_str(
+                                    json.dumps(
+                                        {
+                                            "type": "chat_event",
+                                            "request_id": data.get("request_id"),
+                                            "event": "error",
+                                            "error": str(exc),
+                                        }
+                                    )
+                                )
+                                continue
+                            existing = chat_tasks_by_agent.get(aid)
+                            if existing and not existing.done():
+                                await ws.send_str(
+                                    json.dumps(
+                                        {
+                                            "type": "chat_event",
+                                            "request_id": data.get("request_id"),
+                                            "event": "error",
+                                            "error": f"{aid} is already handling a request. Click Stop first.",
+                                        }
+                                    )
+                                )
+                                continue
+                            task = asyncio.create_task(
+                                chat_handler.handle_chat_send(conn.device_id, ws, data)
+                            )
+                            chat_tasks_by_agent[aid] = task
+                            task.add_done_callback(
+                                lambda t, a=aid: chat_tasks_by_agent.pop(a, None)
+                                if chat_tasks_by_agent.get(a) is t
+                                else None
+                            )
+                    elif mtype == "chat_cancel" and chat_handler is not None:
+                        await chat_handler.handle_chat_cancel(
+                            conn.device_id, str(data.get("session_id") or "")
+                        )
+                    elif mtype == "chat_reset" and chat_handler is not None:
+                        try:
+                            aid = normalize_agent_id(data.get("agent_id"))
+                        except ValueError:
+                            aid = "antigravity"
+                        await chat_handler.handle_chat_reset(conn.device_id, aid)
+                elif msg.type in {WSMsgType.ERROR, WSMsgType.CLOSE}:
+                    break
+        finally:
+            for t in list(chat_tasks_by_agent.values()):
+                if not t.done():
+                    t.cancel()
+            if chat_tasks_by_agent:
+                await asyncio.gather(*chat_tasks_by_agent.values(), return_exceptions=True)
+            hub.unregister_device(conn.device_id, ws)
+            logger.info("Browser device disconnected: %s", conn.device_id)
+
+        return ws
+
+    app.router.add_get("/health", health)
+    app.router.add_get("/ws", ws_handler)
+    return app

@@ -1,0 +1,498 @@
+"""Central device hub: multi-device WebSocket registry, scoped tokens, RPC routing, security checks."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any
+
+from aiohttp import web
+
+from .config import ConfigStore, DeviceRecord
+from .protocol import AGENT_META, MUTATING_TOOLS, UNTRUSTED_OUTPUT_TOOLS
+from .security import (
+    ActionRateLimiter,
+    check_url_allowed,
+    frame_untrusted_browser_data,
+    generate_token,
+    hash_token,
+    normalize_agent_id,
+    scrub_headers,
+    scrub_url_secrets,
+)
+
+
+class HubError(RuntimeError):
+    """Structured error surfaced cleanly to MCP clients."""
+
+
+@dataclass
+class ScopedMcpToken:
+    token_hash: str
+    agent_id: str
+    locked_device_id: str
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass
+class ConnectedDevice:
+    device_id: str
+    record: DeviceRecord
+    ws: web.WebSocketResponse
+    connected_at: float = field(default_factory=time.time)
+    last_heartbeat: float = field(default_factory=time.time)
+    paused: bool = False
+    safety_mode: str = "work_strict"
+    attached_tabs: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    extension_version: str = "0.1.0"
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "device_id": self.device_id,
+            "label": self.record.label,
+            "online": True,
+            "paused": self.paused,
+            "safety_mode": self.safety_mode,
+            "allow_chat": self.record.allow_chat,
+            "allow_mcp": self.record.allow_mcp,
+            "attached_tabs_by_agent": {
+                agent: len(tabs) if isinstance(tabs, list) else 0
+                for agent, tabs in self.attached_tabs.items()
+            },
+            "connected_at": self.connected_at,
+            "last_heartbeat": self.last_heartbeat,
+        }
+
+
+class BridgeHub:
+    """Routes MCP tool calls & side-panel chat between Pi agents and connected browser devices."""
+
+    def __init__(self, store: ConfigStore):
+        self.store = store
+        self.devices: dict[str, ConnectedDevice] = {}
+        self._active_sockets: dict[str, set[web.WebSocketResponse]] = {}
+        self._device_locks: dict[str, asyncio.Lock] = {}
+        self._pending_rpcs: dict[str, tuple[web.WebSocketResponse, asyncio.Future[dict[str, Any]]]] = {}
+        self._scoped_tokens: dict[str, ScopedMcpToken] = {}  # hash -> ScopedMcpToken
+        self.action_limiter = ActionRateLimiter(max_actions_per_minute=40)
+        self.audit_log: deque[dict[str, Any]] = deque(maxlen=250)
+
+    def _lock_for(self, device_id: str) -> asyncio.Lock:
+        lock = self._device_locks.get(device_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._device_locks[device_id] = lock
+        return lock
+
+    def _audit(self, event: str, **fields: Any) -> None:
+        self.audit_log.append({"ts": time.time(), "event": event, **fields})
+
+    async def enforce_live_device_validity(self, device_id: str) -> bool:
+        """Re-check disk state so offline revokes or re-pairs disconnect stale live sockets."""
+        self.store.reload_if_changed()
+        conn = self.devices.get(device_id)
+        if not conn:
+            return False
+        disk_rec = self.store.config.devices.get(device_id)
+        if (
+            disk_rec is None
+            or disk_rec.revoked
+            or disk_rec.token_hash != conn.record.token_hash
+        ):
+            await self.disconnect_device(device_id, code=4003, reason=b"Device revoked or re-paired")
+            return False
+        return True
+
+    async def disconnect_device(self, device_id: str, *, code: int = 4003, reason: bytes = b"Disconnected") -> None:
+        to_close: list[web.WebSocketResponse] = []
+        async with self._lock_for(device_id):
+            sockets = self._active_sockets.pop(device_id, set())
+            for sock in sockets:
+                to_close.append(sock)
+                self._fail_rpcs_for_socket(sock, f"Device '{device_id}' disconnected")
+            conn = self.devices.pop(device_id, None)
+            if conn and conn.ws not in to_close:
+                to_close.append(conn.ws)
+                self._fail_rpcs_for_socket(conn.ws, f"Device '{device_id}' disconnected")
+            for digest, tok in list(self._scoped_tokens.items()):
+                if tok.locked_device_id == device_id:
+                    self._scoped_tokens.pop(digest, None)
+        for sock in to_close:
+            if not sock.closed:
+                try:
+                    await sock.close(code=code, message=reason)
+                except Exception:
+                    pass
+
+    # --- Ephemeral Scoped MCP Tokens (for side-panel chat isolation) ---
+
+    def issue_scoped_token(self, agent_id: str, device_id: str) -> str:
+        """Issue a short-lived MCP token immutably locked to (agent_id, device_id)."""
+        clean_agent = normalize_agent_id(agent_id)
+        raw = generate_token("cts")
+        digest = hash_token(raw)
+        self._scoped_tokens[digest] = ScopedMcpToken(
+            token_hash=digest,
+            agent_id=clean_agent,
+            locked_device_id=device_id,
+        )
+        return raw
+
+    def resolve_scoped_token(self, token: str | None) -> ScopedMcpToken | None:
+        if not token or not token.startswith("cts_"):
+            return None
+        return self._scoped_tokens.get(hash_token(token))
+
+    def revoke_scoped_token(self, token: str | None) -> None:
+        if not token:
+            return
+        self._scoped_tokens.pop(hash_token(token), None)
+
+    def _fail_rpcs_for_socket(self, ws: web.WebSocketResponse, message: str) -> None:
+        for req_id, (owner_ws, fut) in list(self._pending_rpcs.items()):
+            if owner_ws is ws:
+                self._pending_rpcs.pop(req_id, None)
+                if not fut.done():
+                    fut.set_exception(HubError(message))
+
+    async def register_device(
+        self,
+        record: DeviceRecord,
+        ws: web.WebSocketResponse,
+        *,
+        safety_mode: str = "work_strict",
+        paused: bool = False,
+        extension_version: str = "0.1.0",
+    ) -> ConnectedDevice:
+        """Atomically register a device socket, superseding and closing ALL prior sockets for that ID."""
+        to_close: list[web.WebSocketResponse] = []
+        async with self._lock_for(record.device_id):
+            sockets = self._active_sockets.setdefault(record.device_id, set())
+            for old_ws in list(sockets):
+                if old_ws is not ws:
+                    to_close.append(old_ws)
+                    sockets.discard(old_ws)
+                    self._fail_rpcs_for_socket(old_ws, f"Device '{record.device_id}' replaced by newer connection")
+            sockets.add(ws)
+            conn = ConnectedDevice(
+                device_id=record.device_id,
+                record=record,
+                ws=ws,
+                paused=paused,
+                safety_mode=safety_mode,
+                extension_version=extension_version,
+            )
+            self.devices[record.device_id] = conn
+            self._audit("device_connected", device_id=record.device_id, safety_mode=safety_mode)
+
+        for old_ws in to_close:
+            if not old_ws.closed:
+                try:
+                    await old_ws.close(code=4009, message=b"Replaced by newer connection")
+                except Exception:
+                    pass
+        return conn
+
+    def unregister_device(self, device_id: str, ws: web.WebSocketResponse | None = None) -> None:
+        sockets = self._active_sockets.get(device_id)
+        if sockets is not None:
+            if ws is not None:
+                sockets.discard(ws)
+            else:
+                sockets.clear()
+            if not sockets:
+                self._active_sockets.pop(device_id, None)
+
+        if ws is not None:
+            self._fail_rpcs_for_socket(ws, f"Device '{device_id}' disconnected")
+
+        conn = self.devices.get(device_id)
+        if not conn:
+            return
+        if ws is not None and conn.ws is not ws:
+            return
+        self.devices.pop(device_id, None)
+        if ws is None:
+            self._fail_rpcs_for_socket(conn.ws, f"Device '{device_id}' disconnected")
+        self._audit("device_disconnected", device_id=device_id)
+
+    async def revoke_and_disconnect(self, device_id: str) -> bool:
+        """Revoke device on disk and forcefully close EVERY active socket for that device_id."""
+        to_close: list[web.WebSocketResponse] = []
+        async with self._lock_for(device_id):
+            revoked = self.store.revoke_device(device_id)
+            sockets = self._active_sockets.pop(device_id, set())
+            for sock in sockets:
+                to_close.append(sock)
+                self._fail_rpcs_for_socket(sock, f"Device '{device_id}' revoked")
+            conn = self.devices.pop(device_id, None)
+            if conn and conn.ws not in to_close:
+                to_close.append(conn.ws)
+                self._fail_rpcs_for_socket(conn.ws, f"Device '{device_id}' revoked")
+            # Revoke any scoped chat tokens bound to this device
+            for digest, tok in list(self._scoped_tokens.items()):
+                if tok.locked_device_id == device_id:
+                    self._scoped_tokens.pop(digest, None)
+            if revoked:
+                self._audit("device_revoked", device_id=device_id)
+
+        for sock in to_close:
+            if not sock.closed:
+                try:
+                    await sock.close(code=4003, message=b"Device revoked")
+                except Exception:
+                    pass
+        return revoked
+
+    def update_device_state(
+        self,
+        device_id: str,
+        payload: dict[str, Any],
+        *,
+        ws: web.WebSocketResponse | None = None,
+    ) -> None:
+        conn = self.devices.get(device_id)
+        if not conn:
+            return
+        if ws is not None and conn.ws is not ws:
+            return
+        conn.last_heartbeat = time.time()
+        if "paused" in payload and isinstance(payload["paused"], bool):
+            conn.paused = payload["paused"]
+        if "safety_mode" in payload and isinstance(payload["safety_mode"], str):
+            conn.safety_mode = payload["safety_mode"][:32]
+        if "attached_tabs" in payload and isinstance(payload["attached_tabs"], dict):
+            sanitized: dict[str, list[dict[str, Any]]] = {}
+            for agent, tabs in payload["attached_tabs"].items():
+                if not isinstance(agent, str) or not isinstance(tabs, list):
+                    continue
+                sanitized[agent[:32]] = [t for t in tabs[:50] if isinstance(t, dict)]
+            conn.attached_tabs = sanitized
+
+    def resolve_rpc(
+        self,
+        device_id: str,
+        message: dict[str, Any],
+        *,
+        ws: web.WebSocketResponse | None = None,
+    ) -> None:
+        req_id = message.get("id")
+        if not isinstance(req_id, str):
+            return
+        entry = self._pending_rpcs.get(req_id)
+        if not entry:
+            return
+        owner_ws, fut = entry
+        # Validate exact owning socket BEFORE popping so another device cannot evict pending RPCs
+        if ws is not None and owner_ws is not ws:
+            return
+        conn = self.devices.get(device_id)
+        if ws is None and (not conn or conn.ws is not owner_ws):
+            return
+        self._pending_rpcs.pop(req_id, None)
+        if fut.done():
+            return
+        if message.get("ok"):
+            res = message.get("result")
+            fut.set_result(res if isinstance(res, dict) else {"value": res})
+        else:
+            err = message.get("error") or "Browser rejected the action"
+            fut.set_exception(HubError(str(err)))
+
+    def list_browsers(self, *, locked_device_id: str | None = None) -> list[dict[str, Any]]:
+        out = []
+        for conn in self.devices.values():
+            if conn.ws.closed:
+                continue
+            if locked_device_id and conn.device_id != locked_device_id:
+                continue
+            out.append(conn.summary())
+        return out
+
+    def _select_device(self, device_id: str | None) -> ConnectedDevice:
+        online = [c for c in self.devices.values() if not c.ws.closed]
+        if device_id:
+            conn = self.devices.get(device_id)
+            if not conn or conn.ws.closed:
+                available = ", ".join(c.device_id for c in online) or "none"
+                raise HubError(f"Browser device '{device_id}' is not connected. Online: {available}")
+            return conn
+        if not online:
+            raise HubError(
+                "No browser is connected. Open the C-Thru Pane side panel and click Connect."
+            )
+        if len(online) == 1:
+            return online[0]
+        names = ", ".join(c.device_id for c in online)
+        raise HubError(
+            f"Multiple browsers are connected ({names}). Pass device_id explicitly."
+        )
+
+    def is_current_socket(self, device_id: str, ws: web.WebSocketResponse) -> bool:
+        conn = self.devices.get(device_id)
+        return conn is not None and conn.ws is ws and not ws.closed
+
+    async def call_device(
+        self,
+        device_id: str | None,
+        *,
+        agent_id: str,
+        tool: str,
+        params: dict[str, Any],
+        timeout: float = 120.0,
+    ) -> tuple[ConnectedDevice, dict[str, Any]]:
+        conn = self._select_device(device_id)
+        if not await self.enforce_live_device_validity(conn.device_id):
+            raise HubError(f"Browser device '{conn.device_id}' was revoked or re-paired.")
+        if not conn.record.allow_mcp:
+            raise HubError(f"MCP control is disabled for device '{conn.device_id}'")
+        if conn.paused:
+            raise HubError(
+                f"Device '{conn.device_id}' is currently PAUSED via the browser's Kill/Pause switch."
+            )
+        if tool in MUTATING_TOOLS:
+            limiter_key = f"{conn.device_id}:{agent_id}"
+            if not self.action_limiter.allow(limiter_key):
+                raise HubError(
+                    f"Rate limit exceeded for {agent_id} on '{conn.device_id}'. Pausing to prevent runaway loop."
+                )
+
+        # Defense-in-depth URL validation before sending to browser
+        if tool in {"navigate", "tabs_create"}:
+            url = params.get("url")
+            if url and str(url).lower() not in {"back", "forward", "reload"}:
+                allowed, reason = check_url_allowed(
+                    str(url), tuple(self.store.config.extra_blocked_domains)
+                )
+                if not allowed:
+                    self._audit("url_blocked", device_id=conn.device_id, agent_id=agent_id, url=scrub_url_secrets(str(url)))
+                    raise HubError(f"Blocked by Pi security policy: {reason}")
+
+        req_id = uuid.uuid4().hex
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending_rpcs[req_id] = (conn.ws, fut)
+
+        payload = {
+            "type": "rpc_request",
+            "id": req_id,
+            "agent_id": agent_id,
+            "agent_meta": AGENT_META.get(agent_id, AGENT_META["antigravity"]),
+            "tool": tool,
+            "params": params,
+        }
+        try:
+            await conn.ws.send_str(json.dumps(payload, allow_nan=False))
+            result = await asyncio.wait_for(fut, timeout=timeout)
+            self._audit("tool_ok", device_id=conn.device_id, agent_id=agent_id, tool=tool)
+            return conn, result
+        except asyncio.TimeoutError as exc:
+            self._pending_rpcs.pop(req_id, None)
+            self._audit("tool_timeout", device_id=conn.device_id, agent_id=agent_id, tool=tool)
+            raise HubError(
+                f"Timed out waiting for '{tool}' on '{conn.device_id}' (approval may still be pending in browser)."
+            ) from exc
+        except Exception as exc:
+            self._pending_rpcs.pop(req_id, None)
+            self._audit(
+                "tool_error",
+                device_id=conn.device_id,
+                agent_id=agent_id,
+                tool=tool,
+                error=str(exc)[:200],
+            )
+            raise
+
+    async def execute_mcp_tool(
+        self,
+        agent_id: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None,
+        *,
+        default_device_id: str | None = None,
+        locked_device_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Execute an MCP tool and format safe MCP content blocks."""
+        clean_agent = normalize_agent_id(agent_id)
+        args = dict(arguments or {})
+
+        if tool_name == "browsers_list":
+            browsers = self.list_browsers(locked_device_id=locked_device_id)
+            return [{"type": "text", "text": json.dumps({"browsers": browsers}, indent=2)}]
+
+        requested_device = args.pop("device_id", None)
+        if locked_device_id:
+            if requested_device and requested_device != locked_device_id:
+                raise HubError(
+                    f"Access denied: this session is locked to device '{locked_device_id}'."
+                )
+            device_id = locked_device_id
+        else:
+            device_id = requested_device or default_device_id
+
+        needs_approval_budget = (
+            tool_name in MUTATING_TOOLS
+            or (tool_name == "tabs_context" and bool(args.get("create_if_empty")))
+        )
+        timeout = 120.0 if needs_approval_budget else 35.0
+        _, result = await self.call_device(
+            device_id,
+            agent_id=clean_agent,
+            tool=tool_name,
+            params=args,
+            timeout=timeout,
+        )
+
+        # Screenshot returns an MCP image block + framed metadata text
+        if tool_name == "screenshot" and isinstance(result.get("data_base64"), str):
+            mime = result.get("mime_type", "image/jpeg")
+            meta = {k: v for k, v in result.items() if k != "data_base64"}
+            if "url" in meta:
+                meta["url"] = scrub_url_secrets(meta["url"])
+            return [
+                {"type": "image", "data": result["data_base64"], "mimeType": mime},
+                {
+                    "type": "text",
+                    "text": frame_untrusted_browser_data(
+                        "screenshot_meta", json.dumps(meta), url=meta.get("url")
+                    ),
+                },
+            ]
+
+        # Defense-in-depth scrubbing of network headers & query secrets on the Pi side
+        if tool_name == "read_network_requests" and isinstance(result.get("requests"), list):
+            for entry in result["requests"]:
+                if isinstance(entry, dict):
+                    if "url" in entry:
+                        entry["url"] = scrub_url_secrets(entry.get("url"))
+                    if "requestHeaders" in entry:
+                        entry["requestHeaders"] = scrub_headers(entry.get("requestHeaders"))
+                    if "responseHeaders" in entry:
+                        entry["responseHeaders"] = scrub_headers(entry.get("responseHeaders"))
+
+        # Defense-in-depth scrubbing of URLs inside tabs_context results
+        if tool_name == "tabs_context" and isinstance(result.get("tabs"), list):
+            for t in result["tabs"]:
+                if isinstance(t, dict) and "url" in t:
+                    t["url"] = scrub_url_secrets(t.get("url"))
+
+        # Wrap all webpage-derived outputs (including title/url metadata!) inside untrusted boundaries
+        if tool_name in UNTRUSTED_OUTPUT_TOOLS:
+            page_url = result.get("url") if isinstance(result, dict) else None
+            if isinstance(result.get("text"), str) and tool_name in {"read_page", "get_page_text"}:
+                meta = {k: v for k, v in result.items() if k != "text"}
+                if "url" in meta:
+                    meta["url"] = scrub_url_secrets(meta["url"])
+                combined = f"{json.dumps(meta)}\n\n{result['text']}" if meta else result["text"]
+                body = frame_untrusted_browser_data(tool_name, combined, url=page_url)
+            else:
+                body = frame_untrusted_browser_data(
+                    tool_name, json.dumps(result, indent=2), url=page_url
+                )
+            return [{"type": "text", "text": body}]
+
+        return [{"type": "text", "text": json.dumps(result, indent=2)}]

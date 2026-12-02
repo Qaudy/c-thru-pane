@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>C-Thru Pane</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <div id="app" class="app">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <span id="statusDot" class="status-dot disconnected" title="Disconnected"></span>
+        <div class="brand-meta">
+          <strong id="deviceLabel">C-Thru Pane</strong>
+          <span id="statusText" class="status-text">Disconnected</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="killBtn" class="btn btn-kill" type="button" title="Immediately pause all agents and detach debugger">Pause All</button>
+        <button id="connectQuickBtn" class="btn btn-ghost" type="button">Connect</button>
+      </div>
+    </header>
+
+    <!-- Safety Mode Banner -->
+    <div class="mode-strip">
+      <span id="modeBadge" class="mode-pill">Work Strict</span>
+      <span id="errorBanner" class="error-inline hidden" role="alert" aria-live="polite"></span>
+    </div>
+
+    <!-- Pending Approvals Queue (pinned above everything) -->
+    <section id="approvalsSection" class="approvals hidden" aria-label="Pending Approvals" aria-live="assertive"></section>
+
+    <!-- Agent Switcher -->
+    <nav class="agent-bar" id="agentBar" aria-label="Select Agent"></nav>
+
+    <!-- Attached Tabs for Active Agent -->
+    <section class="tabs-bar" aria-label="Opted-In Tabs">
+      <div class="tabs-header">
+        <span class="section-label">Opted-In Tabs</span>
+        <div class="tabs-actions">
+          <button id="attachTabBtn" class="btn btn-sm btn-accent" type="button">+ Attach Tab</button>
+          <button id="pickElemBtn" class="btn btn-sm btn-ghost" type="button" title="Click an element on the active page to ask about it">Pick Element</button>
+        </div>
+      </div>
+      <div id="attachedTabsList" class="tab-chips"></div>
+    </section>
+
+    <!-- View Navigation -->
+    <div class="view-tabs" role="tablist" aria-label="Views">
+      <button class="view-tab active" data-view="chat" role="tab" aria-selected="true" type="button">Chat</button>
+      <button class="view-tab" data-view="audit" role="tab" aria-selected="false" type="button">Audit Log</button>
+      <button class="view-tab" data-view="settings" role="tab" aria-selected="false" type="button">Settings</button>
+    </div>
+
+    <!-- Main Content Container -->
+    <main class="view-container" style="display:flex;flex:1;min-height:0;overflow:hidden;">
+      <!-- View 1: Chat -->
+      <section id="view-chat" class="view active" role="tabpanel">
+        <div id="chatMessages" class="chat-messages"></div>
+        <div id="pickedChipWrap" class="picked-chip-wrap hidden"></div>
+        <form id="chatForm" class="chat-composer">
+          <textarea id="chatInput" rows="2" aria-label="Message to selected agent" placeholder="Ask this agent to help with your attached tabs..."></textarea>
+          <div class="composer-row">
+            <button id="resetChatBtn" class="btn btn-sm btn-ghost" type="button">New Chat</button>
+            <div class="composer-right">
+              <button id="cancelChatBtn" class="btn btn-sm btn-danger hidden" type="button">Stop</button>
+              <button id="sendChatBtn" class="btn btn-sm btn-accent" type="submit">Send</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- View 2: Audit Log -->
+      <section id="view-audit" class="view" role="tabpanel">
+        <div id="auditList" class="audit-list"></div>
+      </section>
+
+      <!-- View 3: Settings & Security -->
+      <section id="view-settings" class="view" role="tabpanel">
+        <form id="settingsForm" class="settings-form">
+          <label class="field">
+            <span>Pi Hub WebSocket URL (Tailscale WSS)</span>
+            <input id="hubUrlInput" type="url" placeholder="wss://pi.your-tailnet.ts.net:8765/ws" autocomplete="off">
+            <small class="hint">Remote hosts must use wss://. Only localhost allows ws://.</small>
+          </label>
+
+          <label class="field">
+            <span>Device Name</span>
+            <input id="deviceIdInput" type="text" placeholder="home-vivaldi or work-chrome" autocomplete="off">
+          </label>
+
+          <label class="field">
+            <span>Pairing Token <em id="tokenSavedHint" class="saved-hint"></em></span>
+            <input id="tokenInput" type="password" placeholder="Paste token from: cthru pair &lt;device&gt;" autocomplete="off">
+          </label>
+
+          <label class="field">
+            <span>Safety Mode (for this browser)</span>
+            <select id="safetyModeSelect">
+              <option value="work_strict">Work Strict — Prompt every action; JS eval disabled</option>
+              <option value="home_balanced">Home Balanced — Prompt once/domain; JS eval &amp; cross-origin ask</option>
+              <option value="read_only">Read-Only — Inspection only; all clicks/typing blocked</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Extra Blocked Domains (one per line)</span>
+            <textarea id="blockedDomainsInput" rows="3" placeholder="mybank.com&#10;admin.company.internal"></textarea>
+            <small class="hint">chrome://, extension pages, and major password managers are always blocked.</small>
+          </label>
+
+          <div class="settings-actions">
+            <button class="btn btn-accent" type="submit">Save Settings</button>
+            <button id="connectBtn" class="btn btn-ok" type="button">Connect</button>
+            <button id="disconnectBtn" class="btn btn-ghost" type="button">Disconnect</button>
+          </div>
+
+          <div class="session-domains">
+            <div class="tabs-header">
+              <span class="section-label">Session-Approved Domains</span>
+              <button id="clearDomainsBtn" class="btn btn-sm btn-ghost" type="button">Clear All</button>
+            </div>
+            <div id="approvedDomainsList" class="tab-chips"></div>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>

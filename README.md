@@ -1,0 +1,112 @@
+# C-Thru Pane (`cthru`)
+
+A lightweight, **security-first**, non-blocking multi-agent browser companion and Raspberry Pi hub that lets **Antigravity**, **Codex**, **Claude**, and **Hermes** work alongside you inside **Chrome, Vivaldi, Brave, Edge, and Arc** across your home and work devices.
+
+- **See-through & non-blocking:** All agent clicks, typing, scrolling, DOM reads, and screenshots run over per-tab background CDP (`chrome.debugger`)—never stealing focus or switching tabs while you browse.
+- **"Seeing them walk":** Live closed-Shadow-DOM visual overlay (`pointer-events: none`) renders an agent-colored glow border, gliding cursor, element highlights, click ripples, and a floating **Pause** pill while letting your own clicks pass right through.
+- **Chat + MCP in one:** Chat directly with any of the 4 agents inside the extension pane, **and** let your terminal/Pi sessions drive your browsers over Streamable HTTP (or `stdio`) MCP.
+- **Chrome + Vivaldi ready:** Uses native `chrome.sidePanel` and `chrome.tabGroups` where available, and falls back gracefully to a docked popup window and session-persisted opt-in tab sets on Vivaldi builds using Tab Stacks.
+- **Built for Raspberry Pi + Tailscale:** One async Python (`uv`) daemon (~35–60 MB RAM, ~0% idle CPU, bounded in-memory buffers so your SD card isn't thrashed). Zero-build MV3 extension—no Node required on any machine.
+
+Read [SECURITY.md](SECURITY.md) for the full threat model and security guarantees.
+
+---
+
+## 1. Install & Start the Pi Hub
+
+```bash
+cd /home/cameron/nova/projects/c-thru-pane
+uv sync
+```
+
+Start the Hub (WS Gateway on `127.0.0.1:8765`, strictly localhost-only MCP Server on `127.0.0.1:8766`):
+
+```bash
+uv run cthru serve
+```
+
+### Expose the Extension Gateway Privately via Tailscale Serve
+
+Only port `8765` (`/ws`) is exposed to your private tailnet—never expose port `8766` (`/mcp`)!
+
+```bash
+tailscale serve --bg --https=8765 http://127.0.0.1:8765
+```
+
+Check your tailnet hostname with `tailscale status`; your Hub URL will be:
+```
+wss://<your-pi-name>.<your-tailnet>.ts.net:8765/ws
+```
+
+### Optional: Run 24/7 with `systemd --user`
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp deploy/c-thru-pane.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now c-thru-pane
+```
+
+---
+
+## 2. Pair Each Browser (Home Vivaldi, Work Chrome, etc.)
+
+Create a unique, revocable 256-bit token per browser/device:
+
+```bash
+uv run cthru pair home-vivaldi --label "Home Vivaldi"
+uv run cthru pair work-chrome --label "Work Chrome"
+```
+
+Manage or instantly disconnect a device anytime:
+```bash
+uv run cthru devices
+uv run cthru status
+uv run cthru revoke work-chrome
+```
+
+---
+
+## 3. Load the Extension (Chrome, Vivaldi, Brave, Edge — Zero Build Step)
+
+1. Copy the [`extension/`](extension/) folder to your Mac, Windows, or Linux machine (no `npm install` or build step needed).
+2. Open your extensions page:
+   - **Chrome / Brave / Edge:** `chrome://extensions`
+   - **Vivaldi:** `vivaldi://extensions`
+3. Enable **Developer mode**, click **Load unpacked**, and select the `extension/` folder.
+4. Click the **C-Thru Pane** toolbar icon (opens the native Side Panel in Chrome, or a slim side window in Vivaldi if Side Panel isn't enabled; in Vivaldi you can also add it as a Web Panel!).
+5. Open the **Settings** tab:
+   - **Pi Hub WebSocket URL:** `wss://<your-pi>.<your-tailnet>.ts.net:8765/ws`
+   - **Device Name:** `home-vivaldi` (or `work-chrome`)
+   - **Pairing Token:** paste the token printed by `cthru pair`
+   - **Safety Mode:**
+     - **Work Strict** (recommended on work machines): read-only auto, every click/type/nav prompts, `javascript_eval` disabled.
+     - **Home Balanced:** reads & scrolls auto, prompt once per domain per session, `javascript_eval` & cross-origin nav always prompt.
+     - **Read-Only:** inspection only.
+6. Click **Save Settings** → **Connect**.
+7. Click **+ Attach Tab** (or drag any tab into an agent's color-coded Tab Group in Chrome) to opt a tab in!
+
+---
+
+## 4. Connect Your 4 Agents on the Pi
+
+Print ready-to-paste MCP configs (with your local `0600` MCP token filled in):
+
+```bash
+uv run cthru config-snippets
+```
+
+Each agent identifies itself via `?agent=<name>` so it gets its own isolated color-coded tab group/set:
+- **Antigravity** — Blue (`?agent=antigravity` or `uv run cthru stdio --agent antigravity`)
+- **Codex** — Emerald (`?agent=codex`)
+- **Claude Code** — Orange (`?agent=claude`)
+- **Hermes** — Purple (`?agent=hermes`)
+
+---
+
+## 5. Development & Tests
+
+```bash
+uv sync --extra dev
+uv run pytest
+```

@@ -1,0 +1,429 @@
+"""End-to-end tests: WS gateway auth, Origin/XFF guards, concurrent replacement race, MCP scoping, kill switch & revocation."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import aiohttp
+from aiohttp.test_utils import TestClient, TestServer
+
+from c_thru_pane.config import ConfigStore
+from c_thru_pane.hub import BridgeHub
+from c_thru_pane.mcp_server import build_mcp_app
+from c_thru_pane.ws_gateway import build_ws_gateway_app
+
+
+async def _mcp_call(
+    client: TestClient,
+    mcp_port: int,
+    token: str,
+    payload: dict,
+    *,
+    agent: str = "hermes",
+    extra_headers: dict | None = None,
+):
+    headers = {
+        "Host": f"127.0.0.1:{mcp_port}",
+        "Authorization": f"Bearer {token}",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    return await client.post(f"/mcp?agent={agent}", json=payload, headers=headers)
+
+
+async def test_full_ws_mcp_security_and_tool_flow(tmp_path: Path):
+    store = ConfigStore(tmp_path / "cfg")
+    mcp_token = store.ensure_mcp_token()
+    admin_token = store.ensure_admin_token()
+    assert mcp_token is not None and admin_token is not None
+    _, dev_token = store.pair_device("home-mac", label="Home Mac")
+    _, work_token = store.pair_device("work-vivaldi", label="Work Vivaldi")
+
+    hub = BridgeHub(store)
+    ws_server = TestServer(build_ws_gateway_app(store, hub))
+    await ws_server.start_server()
+
+    mcp_port = 8766
+    mcp_server = TestServer(build_mcp_app(store, hub, port=mcp_port))
+    await mcp_server.start_server()
+
+    ws_client = TestClient(ws_server)
+    mcp_client = TestClient(mcp_server)
+
+    try:
+        # 1. Reject query-string tokens (case-insensitive) & webpage Origin on /ws
+        assert (await ws_client.get(f"/ws?token={dev_token}")).status == 400
+        assert (await ws_client.get(f"/ws?Token={dev_token}")).status == 400
+        assert (
+            await ws_client.get("/ws", headers={"Origin": "https://evil.example"})
+        ).status == 403
+
+        # 2. X-Forwarded-For leftmost IP spoofing cannot bypass rate limit lockout,
+        # AND bad attempts from another tailnet peer MUST NOT lock out home-mac's real IP!
+        for i in range(5):
+            async with ws_client.ws_connect(
+                "/ws",
+                headers={
+                    "Origin": "chrome-extension://abcdefghijklmnop",
+                    "X-Forwarded-For": f"1.2.3.{i}, 100.64.0.77",
+                },
+            ) as bad_ws:
+                await bad_ws.send_json({"type": "auth", "device_id": "home-mac", "token": "wrong"})
+                err = await bad_ws.receive_json()
+                assert err["type"] == "auth_error"
+        locked_resp = await ws_client.get(
+            "/ws",
+            headers={"X-Forwarded-For": "9.9.9.9, 100.64.0.77"},
+        )
+        assert locked_resp.status == 429
+
+        # 3. Reject unauthenticated, Origin, non-dict params, and MCP token on /internal/*
+        no_auth = await mcp_client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers={"Host": f"127.0.0.1:{mcp_port}"},
+        )
+        assert no_auth.status == 401
+
+        # 3b. One bad local MCP client failing 12 times on 127.0.0.1 gets 429,
+        # while healthy agents with valid tokens still get 200!
+        for _ in range(12):
+            bad_mcp = await mcp_client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                headers={"Host": f"127.0.0.1:{mcp_port}", "Authorization": "Bearer wrong_stale_tok"},
+            )
+            assert bad_mcp.status in (401, 429)
+        assert bad_mcp.status == 429
+        good_mcp = await _mcp_call(
+            mcp_client, mcp_port, mcp_token, {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+        )
+        assert good_mcp.status == 200
+
+        origin_attack = await mcp_client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers={
+                "Host": f"127.0.0.1:{mcp_port}",
+                "Origin": "https://malicious.site",
+                "Authorization": f"Bearer {mcp_token}",
+            },
+        )
+        assert origin_attack.status == 403
+
+        # MCP token MUST NOT access /internal/* admin endpoints
+        adm_denied = await mcp_client.get(
+            "/internal/status",
+            headers={"Host": f"127.0.0.1:{mcp_port}", "Authorization": f"Bearer {mcp_token}"},
+        )
+        assert adm_denied.status == 401
+
+        # Non-dict params returns clean JSON-RPC -32602 (never HTTP 500)
+        bad_params = await _mcp_call(
+            mcp_client,
+            mcp_port,
+            mcp_token,
+            {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": ["not-a-dict"]},
+        )
+        assert bad_params.status == 400
+        assert (await bad_params.json())["error"]["code"] == -32602
+
+        # 4. Connect mock browser extension with first-frame auth
+        async with ws_client.ws_connect(
+            "/ws", headers={"Origin": "chrome-extension://abcdefghijklmnop"}
+        ) as ws:
+            await ws.send_json(
+                {
+                    "type": "auth",
+                    "device_id": "home-mac",
+                    "token": dev_token,
+                    "safety_mode": "home_balanced",
+                    "paused": False,
+                }
+            )
+            auth_ok = await ws.receive_json()
+            assert auth_ok["type"] == "auth_ok"
+            assert auth_ok["device_id"] == "home-mac"
+
+            # Malformed state_update must not crash /internal/status
+            await ws.send_json({"type": "state_update", "attached_tabs": {"claude": 123}})
+            await asyncio.sleep(0.03)
+            st_ok = await mcp_client.get(
+                "/internal/status",
+                headers={"Host": f"127.0.0.1:{mcp_port}", "Authorization": f"Bearer {admin_token}"},
+            )
+            assert st_ok.status == 200
+
+            async def mock_extension_loop():
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        break
+                    data = json.loads(msg.data)
+                    if data.get("type") != "rpc_request":
+                        continue
+                    req_id = data["id"]
+                    tool = data["tool"]
+                    if tool == "read_page":
+                        await ws.send_json(
+                            {
+                                "type": "rpc_result",
+                                "id": req_id,
+                                "ok": True,
+                                "result": {
+                                    "url": "https://example.com?access_token=topsecret",
+                                    "title": "Example",
+                                    "text": '[e1] button "Submit"\n[e2] input (type=password, value=[REDACTED])',
+                                },
+                            }
+                        )
+                    elif tool == "screenshot":
+                        await ws.send_json(
+                            {
+                                "type": "rpc_result",
+                                "id": req_id,
+                                "ok": True,
+                                "result": {
+                                    "url": "https://example.com",
+                                    "mime_type": "image/jpeg",
+                                    "data_base64": "AAAA",
+                                },
+                            }
+                        )
+                    elif tool == "read_network_requests":
+                        await ws.send_json(
+                            {
+                                "type": "rpc_result",
+                                "id": req_id,
+                                "ok": True,
+                                "result": {
+                                    "requests": [
+                                        {
+                                            "url": "https://api.example.com/me?token=leak_q",
+                                            "requestHeaders": {
+                                                "Authorization": "Bearer leak_attempt",
+                                                "Accept": "application/json",
+                                            },
+                                        }
+                                    ]
+                                },
+                            }
+                        )
+
+            loop_task = asyncio.create_task(mock_extension_loop())
+            try:
+                # 5. MCP initialize + browsers_list + DELETE session enforcement
+                init_resp = await _mcp_call(
+                    mcp_client,
+                    mcp_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "hermes"}},
+                    },
+                )
+                assert init_resp.status == 200
+                sid = init_resp.headers["Mcp-Session-Id"]
+
+                browsers_resp = await _mcp_call(
+                    mcp_client,
+                    mcp_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "browsers_list", "arguments": {}},
+                    },
+                    extra_headers={"Mcp-Session-Id": sid},
+                )
+                bjson = await browsers_resp.json()
+                assert bjson["result"]["isError"] is False
+                assert "home-mac" in bjson["result"]["content"][0]["text"]
+
+                # Scoped chat token locked to work-vivaldi cannot pivot to home-mac!
+                scoped = hub.issue_scoped_token("claude", "work-vivaldi")
+                pivot_resp = await _mcp_call(
+                    mcp_client,
+                    mcp_port,
+                    scoped,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 20,
+                        "method": "tools/call",
+                        "params": {"name": "read_page", "arguments": {"tab_id": 1, "device_id": "home-mac"}},
+                    },
+                )
+                pivot_json = await pivot_resp.json()
+                assert pivot_json["result"]["isError"] is True
+                assert "locked to device" in pivot_json["result"]["content"][0]["text"]
+                hub.revoke_scoped_token(scoped)
+
+                # Schema validation blocks scroll JS injection string
+                bad_scroll = await _mcp_call(
+                    mcp_client,
+                    mcp_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 21,
+                        "method": "tools/call",
+                        "params": {"name": "scroll", "arguments": {"tab_id": 42, "amount": "500}); alert(1)"}},
+                    },
+                )
+                assert (await bad_scroll.json())["error"]["code"] == -32602
+
+                # 6. read_page wraps ALL output (including title/url) inside nonce-tagged untrusted frame
+                rp_resp = await _mcp_call(
+                    mcp_client,
+                    mcp_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "read_page", "arguments": {"tab_id": 42}},
+                    },
+                )
+                rp_text = (await rp_resp.json())["result"]["content"][0]["text"]
+                assert rp_text.startswith("[BEGIN UNTRUSTED BROWSER DATA")
+                assert "topsecret" not in rp_text
+                assert "[REDACTED]" in rp_text
+
+                # 7. screenshot returns MCP image block + framed metadata
+                ss_resp = await _mcp_call(
+                    mcp_client,
+                    mcp_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": "screenshot", "arguments": {"tab_id": 42}},
+                    },
+                )
+                ss_content = (await ss_resp.json())["result"]["content"]
+                assert ss_content[0]["type"] == "image"
+                assert ss_content[0]["data"] == "AAAA"
+                assert "[BEGIN UNTRUSTED BROWSER DATA" in ss_content[1]["text"]
+
+                # 8. read_network_requests scrubs Authorization header & query token
+                net_resp = await _mcp_call(
+                    mcp_client,
+                    mcp_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {"name": "read_network_requests", "arguments": {"tab_id": 42}},
+                    },
+                )
+                net_text = (await net_resp.json())["result"]["content"][0]["text"]
+                assert "leak_attempt" not in net_text
+                assert "leak_q" not in net_text
+                assert "[REDACTED]" in net_text
+
+                # 9. Blocked URLs rejected at Pi Hub layer
+                nav_resp = await _mcp_call(
+                    mcp_client,
+                    mcp_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "navigate",
+                            "arguments": {"tab_id": 42, "url": "https://vault.bitwarden.com"},
+                        },
+                    },
+                )
+                nav_json = await nav_resp.json()
+                assert nav_json["result"]["isError"] is True
+                assert "Blocked" in nav_json["result"]["content"][0]["text"]
+
+                # 10. DELETE /mcp enforces 404 on subsequent reuse of deleted session
+                del_resp = await mcp_client.delete(
+                    "/mcp",
+                    headers={
+                        "Host": f"127.0.0.1:{mcp_port}",
+                        "Authorization": f"Bearer {mcp_token}",
+                        "Mcp-Session-Id": sid,
+                    },
+                )
+                assert del_resp.status == 204
+                reused = await _mcp_call(
+                    mcp_client,
+                    mcp_port,
+                    mcp_token,
+                    {"jsonrpc": "2.0", "id": 61, "method": "ping"},
+                    extra_headers={"Mcp-Session-Id": sid},
+                )
+                assert reused.status == 404
+
+                # 11. Kill Switch (paused=True) blocks further MCP actions
+                await ws.send_json({"type": "state_update", "paused": True})
+                await asyncio.sleep(0.05)
+                paused_resp = await _mcp_call(
+                    mcp_client,
+                    mcp_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {"name": "read_page", "arguments": {"tab_id": 42}},
+                    },
+                )
+                paused_json = await paused_resp.json()
+                assert paused_json["result"]["isError"] is True
+                assert "PAUSED" in paused_json["result"]["content"][0]["text"]
+
+                # 12. Revoking device via admin_token immediately drops active WebSocket
+                rev_resp = await mcp_client.post(
+                    "/internal/revoke/home-mac",
+                    headers={
+                        "Host": f"127.0.0.1:{mcp_port}",
+                        "Authorization": f"Bearer {admin_token}",
+                    },
+                )
+                assert rev_resp.status == 200
+                await asyncio.wait_for(loop_task, timeout=2.0)
+                assert ws.closed
+            finally:
+                if not loop_task.done():
+                    loop_task.cancel()
+
+        # 13. Regression C2: concurrent replacement connections cannot leave ghost socket after revoke
+        ws_a = await ws_client.ws_connect("/ws")
+        ws_b = await ws_client.ws_connect("/ws")
+        ws_c = await ws_client.ws_connect("/ws")
+        try:
+            await asyncio.gather(
+                ws_a.send_json({"type": "auth", "device_id": "work-vivaldi", "token": work_token}),
+                ws_b.send_json({"type": "auth", "device_id": "work-vivaldi", "token": work_token}),
+                ws_c.send_json({"type": "auth", "device_id": "work-vivaldi", "token": work_token}),
+            )
+            await asyncio.sleep(0.1)
+            await hub.revoke_and_disconnect("work-vivaldi")
+            await asyncio.sleep(0.1)
+            for sock in (ws_a, ws_b, ws_c):
+                # Drain any queued frames until close
+                while not sock.closed:
+                    m = await asyncio.wait_for(sock.receive(), timeout=1.0)
+                    if m.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING):
+                        break
+                assert sock.closed
+        finally:
+            await ws_a.close()
+            await ws_b.close()
+            await ws_c.close()
+    finally:
+        await ws_client.close()
+        await mcp_client.close()
+        await ws_server.close()
+        await mcp_server.close()
