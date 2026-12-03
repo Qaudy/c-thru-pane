@@ -185,4 +185,120 @@ assert.equal(lim.allow("claude", 2000), true);
 assert.equal(lim.allow("claude", 3000), false);
 assert.equal(lim.allow("claude", 65000), true);
 
+// 9. New v0.1.3 tools: wait, zoom_screenshot, hover, drag
+// Read-only tools (wait, zoom_screenshot) auto-allowed across all modes on opted-in tabs
+for (const roTool of ["wait", "zoom_screenshot"]) {
+  for (const mode of ["read_only", "work_strict", "home_balanced"]) {
+    assert.equal(
+      evaluateActionPolicy({
+        tool: roTool,
+        agentId: "claude",
+        safetyMode: mode,
+        paused: false,
+        currentUrl: "https://docs.example.com",
+      }).decision,
+      "allow"
+    );
+  }
+}
+
+// hover: auto-allowed in home_balanced, prompts in work_strict, denied in read_only, sensitive still prompts/denies
+assert.equal(
+  evaluateActionPolicy({
+    tool: "hover",
+    agentId: "claude",
+    safetyMode: "home_balanced",
+    paused: false,
+    currentUrl: "https://unapproved.example.com",
+  }).decision,
+  "allow"
+);
+assert.equal(
+  evaluateActionPolicy({
+    tool: "hover",
+    agentId: "claude",
+    safetyMode: "work_strict",
+    paused: false,
+    currentUrl: "https://docs.example.com",
+  }).decision,
+  "prompt"
+);
+assert.equal(
+  evaluateActionPolicy({
+    tool: "hover",
+    agentId: "claude",
+    safetyMode: "read_only",
+    paused: false,
+    currentUrl: "https://docs.example.com",
+  }).decision,
+  "deny"
+);
+assert.equal(
+  evaluateActionPolicy({
+    tool: "hover",
+    agentId: "claude",
+    safetyMode: "home_balanced",
+    paused: false,
+    currentUrl: "https://docs.example.com",
+    isSensitiveTarget: true,
+  }).decision,
+  "prompt"
+);
+
+// drag: normal mutating policy (deny in read_only, prompt in work_strict, prompt in home_balanced unless domain approved)
+assert.equal(
+  evaluateActionPolicy({
+    tool: "drag",
+    agentId: "claude",
+    safetyMode: "read_only",
+    paused: false,
+    currentUrl: "https://docs.example.com",
+  }).decision,
+  "deny"
+);
+assert.equal(
+  evaluateActionPolicy({
+    tool: "drag",
+    agentId: "claude",
+    safetyMode: "work_strict",
+    paused: false,
+    currentUrl: "https://docs.example.com",
+  }).decision,
+  "prompt"
+);
+assert.equal(
+  evaluateActionPolicy({
+    tool: "drag",
+    agentId: "claude",
+    safetyMode: "home_balanced",
+    paused: false,
+    currentUrl: "https://unapproved.example.com",
+    approvedDomains: approved,
+  }).decision,
+  "prompt"
+);
+assert.equal(
+  evaluateActionPolicy({
+    tool: "drag",
+    agentId: "claude",
+    safetyMode: "home_balanced",
+    paused: false,
+    currentUrl: "https://docs.example.com/board",
+    approvedDomains: approved,
+  }).decision,
+  "allow"
+);
+assert.equal(
+  evaluateActionPolicy({
+    tool: "drag",
+    agentId: "claude",
+    safetyMode: "home_balanced",
+    paused: false,
+    currentUrl: "https://docs.example.com/board",
+    approvedDomains: approved,
+    isSensitiveTarget: true,
+  }).decision,
+  "prompt"
+);
+
 console.log("All extension policy tests passed!");

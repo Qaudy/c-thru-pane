@@ -146,6 +146,10 @@ async def test_full_ws_mcp_security_and_tool_flow(tmp_path: Path):
             auth_ok = await ws.receive_json()
             assert auth_ok["type"] == "auth_ok"
             assert auth_ok["device_id"] == "home-mac"
+            assert isinstance(auth_ok.get("agents"), list)
+            assert len(auth_ok["agents"]) >= 1
+            for a in auth_ok["agents"]:
+                assert {"id", "name", "color", "btn_bg", "chrome_color", "adapter", "profile", "installed"} <= set(a)
 
             # Malformed state_update must not crash /internal/status
             await ws.send_json({"type": "state_update", "attached_tabs": {"claude": 123}})
@@ -191,6 +195,33 @@ async def test_full_ws_mcp_security_and_tool_flow(tmp_path: Path):
                                 },
                             }
                         )
+                    elif tool == "zoom_screenshot":
+                        await ws.send_json(
+                            {
+                                "type": "rpc_result",
+                                "id": req_id,
+                                "ok": True,
+                                "result": {
+                                    "url": "https://example.com/chart?api_key=secretzoom",
+                                    "mime_type": "image/jpeg",
+                                    "data_base64": "ZOOMDATA",
+                                    "clip": {"x": 10, "y": 20, "width": 200, "height": 150},
+                                },
+                            }
+                        )
+                    elif tool in {"hover", "drag"}:
+                        await ws.send_json(
+                            {
+                                "type": "rpc_result",
+                                "id": req_id,
+                                "ok": True,
+                                "result": {
+                                    "url": "https://example.com",
+                                    "ok": True,
+                                    "tool": tool,
+                                },
+                            }
+                        )
                     elif tool == "read_network_requests":
                         await ws.send_json(
                             {
@@ -226,6 +257,8 @@ async def test_full_ws_mcp_security_and_tool_flow(tmp_path: Path):
                     },
                 )
                 assert init_resp.status == 200
+                init_json = await init_resp.json()
+                assert init_json["result"]["serverInfo"]["version"] == "0.1.3"
                 sid = init_resp.headers["Mcp-Session-Id"]
 
                 browsers_resp = await _mcp_call(
@@ -309,6 +342,51 @@ async def test_full_ws_mcp_security_and_tool_flow(tmp_path: Path):
                 assert ss_content[0]["type"] == "image"
                 assert ss_content[0]["data"] == "AAAA"
                 assert "[BEGIN UNTRUSTED BROWSER DATA" in ss_content[1]["text"]
+
+                # 7b. zoom_screenshot returns MCP image block + nonce-framed zoom_screenshot_meta
+                zss_resp = await _mcp_call(
+                    mcp_client,
+                    mcp_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 41,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "zoom_screenshot",
+                            "arguments": {"tab_id": 42, "x": 10, "y": 20, "width": 200, "height": 150},
+                        },
+                    },
+                )
+                zss_content = (await zss_resp.json())["result"]["content"]
+                assert zss_content[0]["type"] == "image"
+                assert zss_content[0]["mimeType"] == "image/jpeg"
+                assert zss_content[0]["data"] == "ZOOMDATA"
+                assert zss_content[1]["type"] == "text"
+                assert "[BEGIN UNTRUSTED BROWSER DATA" in zss_content[1]["text"]
+                assert "source=zoom_screenshot_meta" in zss_content[1]["text"]
+                assert "nonce=" in zss_content[1]["text"]
+                assert "secretzoom" not in zss_content[1]["text"]
+
+                # 7c. hover & drag outputs are nonce-framed as untrusted browser data
+                for req_id, tool_name, args in (
+                    (42, "hover", {"tab_id": 42, "ref": "e1"}),
+                    (43, "drag", {"tab_id": 42, "from_ref": "e1", "to_ref": "e2"}),
+                ):
+                    act_resp = await _mcp_call(
+                        mcp_client,
+                        mcp_port,
+                        mcp_token,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": "tools/call",
+                            "params": {"name": tool_name, "arguments": args},
+                        },
+                    )
+                    act_text = (await act_resp.json())["result"]["content"][0]["text"]
+                    assert act_text.startswith("[BEGIN UNTRUSTED BROWSER DATA")
+                    assert f"source={tool_name}" in act_text
 
                 # 8. read_network_requests scrubs Authorization header & query token
                 net_resp = await _mcp_call(
@@ -422,6 +500,121 @@ async def test_full_ws_mcp_security_and_tool_flow(tmp_path: Path):
             await ws_a.close()
             await ws_b.close()
             await ws_c.close()
+    finally:
+        await ws_client.close()
+        await mcp_client.close()
+        await ws_server.close()
+        await mcp_server.close()
+
+
+async def test_dynamic_agents_auth_ok_and_unknown_mcp_slug_end_to_end(tmp_path: Path):
+    """Verify auth_ok.agents advertises Hermes profiles and unknown MCP slugs (`my-bot`) work end-to-end."""
+    profiles_dir = tmp_path / "hermes_profiles"
+    for name in ("ivy", "kei", "athena"):
+        (profiles_dir / name).mkdir(parents=True)
+        (profiles_dir / name / "config.yaml").write_text("model: test\n", encoding="utf-8")
+
+    store = ConfigStore(tmp_path / "cfg")
+    mcp_token = store.ensure_mcp_token()
+    assert mcp_token is not None
+    _, dev_token = store.pair_device("home-vivaldi", label="Home Vivaldi")
+
+    hub = BridgeHub(
+        store,
+        hermes_profiles_dir=profiles_dir,
+        which_fn=lambda b: f"/usr/local/bin/{b}" if b in {"claude", "hermes"} else None,
+    )
+    mcp_port = 8766
+    ws_server = TestServer(build_ws_gateway_app(store, hub))
+    mcp_server = TestServer(build_mcp_app(store, hub, port=mcp_port))
+    await ws_server.start_server()
+    await mcp_server.start_server()
+
+    ws_client = TestClient(ws_server)
+    mcp_client = TestClient(mcp_server)
+
+    seen_rpcs: list[dict] = []
+    try:
+        async with ws_client.ws_connect(
+            "/ws", headers={"Origin": "chrome-extension://abcdefghijklmnop"}
+        ) as ws:
+            await ws.send_json({"type": "auth", "device_id": "home-vivaldi", "token": dev_token})
+            auth_ok = await ws.receive_json()
+            assert auth_ok["type"] == "auth_ok"
+            agents_by_id = {a["id"]: a for a in auth_ok["agents"]}
+            assert set(agents_by_id) == {"claude", "hermes", "athena", "ivy", "kei"}
+            assert agents_by_id["ivy"]["adapter"] == "hermes"
+            assert agents_by_id["ivy"]["profile"] == "ivy"
+            assert agents_by_id["ivy"]["name"] == "Ivy"
+            assert agents_by_id["ivy"]["installed"] is True
+
+            async def mock_ext():
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        break
+                    data = json.loads(msg.data)
+                    if data.get("type") == "rpc_request":
+                        seen_rpcs.append(data)
+                        await ws.send_json(
+                            {
+                                "type": "rpc_result",
+                                "id": data["id"],
+                                "ok": True,
+                                "result": {"tabs": []},
+                            }
+                        )
+
+            loop_task = asyncio.create_task(mock_ext())
+            try:
+                # 1. Unknown MCP slug `my-bot` works end-to-end with dynamic agent_meta
+                bot_resp = await _mcp_call(
+                    mcp_client,
+                    mcp_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 101,
+                        "method": "tools/call",
+                        "params": {"name": "tabs_context", "arguments": {}},
+                    },
+                    agent="my-bot",
+                )
+                bot_json = await bot_resp.json()
+                assert bot_json["result"]["isError"] is False
+
+                # 2. Hermes profile `ivy` works end-to-end with Ivy's profile agent_meta
+                ivy_resp = await _mcp_call(
+                    mcp_client,
+                    mcp_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 102,
+                        "method": "tools/call",
+                        "params": {"name": "tabs_context", "arguments": {}},
+                    },
+                    agent="ivy",
+                )
+                ivy_json = await ivy_resp.json()
+                assert ivy_json["result"]["isError"] is False
+
+                assert len(seen_rpcs) == 2
+                bot_rpc, ivy_rpc = seen_rpcs
+                assert bot_rpc["agent_id"] == "my-bot"
+                assert bot_rpc["agent_meta"]["name"] == "My Bot"
+                assert bot_rpc["agent_meta"]["color"].startswith("#")
+                assert bot_rpc["agent_meta"]["btn_bg"].startswith("#")
+                assert bot_rpc["agent_meta"]["chrome_color"] in {
+                    "blue", "green", "orange", "purple", "pink", "cyan", "yellow", "red", "grey"
+                }
+
+                assert ivy_rpc["agent_id"] == "ivy"
+                assert ivy_rpc["agent_meta"]["name"] == "Ivy"
+                assert ivy_rpc["agent_meta"]["color"] == agents_by_id["ivy"]["color"]
+                assert ivy_rpc["agent_meta"]["btn_bg"] == agents_by_id["ivy"]["btn_bg"]
+                assert ivy_rpc["agent_meta"]["chrome_color"] == agents_by_id["ivy"]["chrome_color"]
+            finally:
+                loop_task.cancel()
     finally:
         await ws_client.close()
         await mcp_client.close()

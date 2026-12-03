@@ -14,6 +14,8 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 MAX_WS_PAYLOAD_BYTES = 4 * 1024 * 1024  # 4 MiB hard cap
 MAX_TEXT_OUTPUT_CHARS = 80_000
 DEVICE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+PROFILE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+AGENT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$")
 AGENT_IDS = frozenset({"antigravity", "codex", "claude", "hermes"})
 
@@ -112,6 +114,15 @@ def validate_device_id(device_id: str) -> str:
     return device_id
 
 
+def validate_profile_name(name: str) -> str:
+    """Validate a Hermes profile name against flag, path, or shell injection."""
+    if not isinstance(name, str) or not PROFILE_NAME_RE.match(name):
+        raise ValueError(
+            "Profile name must be 1-64 chars (letters, digits, '.', '_', '-') starting with alphanumeric"
+        )
+    return name
+
+
 def validate_session_id(session_id: str | None) -> str | None:
     """Validate CLI session/conversation/thread ID to prevent flag injection."""
     if not session_id or not isinstance(session_id, str):
@@ -123,10 +134,14 @@ def validate_session_id(session_id: str | None) -> str | None:
 
 
 def normalize_agent_id(agent: str | None) -> str:
-    """Normalize agent identifier strictly against allowlisted exact aliases (no loose substrings)."""
-    if not agent:
+    """Normalize agent identifier: canonical exact aliases + any safe lowercase slug (no loose substrings)."""
+    if agent is None:
         return "antigravity"
+    if not isinstance(agent, str):
+        raise ValueError("Agent ID must be a string")
     lowered = agent.strip().lower()
+    if not lowered:
+        raise ValueError("Agent ID cannot be empty")
     aliases = {
         "agy": "antigravity",
         "antigravity": "antigravity",
@@ -142,7 +157,11 @@ def normalize_agent_id(agent: str | None) -> str:
     }
     if lowered in aliases:
         return aliases[lowered]
-    raise ValueError(f"Unsupported agent '{agent}'. Expected one of: {sorted(AGENT_IDS)}")
+    if AGENT_SLUG_RE.match(lowered):
+        return lowered
+    raise ValueError(
+        f"Invalid agent ID '{agent}'. Must be 1-32 chars (a-z, 0-9, '.', '_', '-') starting with alphanumeric."
+    )
 
 
 def check_url_allowed(url: str, extra_blocked_domains: tuple[str, ...] = ()) -> tuple[bool, str]:

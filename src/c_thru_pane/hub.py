@@ -8,12 +8,14 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 from aiohttp import web
 
+from .agents import AgentSpec, discover_agents, resolve_agent_spec
 from .config import ConfigStore, DeviceRecord
-from .protocol import AGENT_META, MUTATING_TOOLS, UNTRUSTED_OUTPUT_TOOLS
+from .protocol import MUTATING_TOOLS, UNTRUSTED_OUTPUT_TOOLS
 from .security import (
     ActionRateLimiter,
     check_url_allowed,
@@ -71,8 +73,26 @@ class ConnectedDevice:
 class BridgeHub:
     """Routes MCP tool calls & side-panel chat between Pi agents and connected browser devices."""
 
-    def __init__(self, store: ConfigStore):
+    def __init__(
+        self,
+        store: ConfigStore,
+        *,
+        agents: dict[str, AgentSpec] | None = None,
+        hermes_profiles_dir: Path | None = None,
+        which_fn: Callable[[str], str | None] | None = None,
+    ):
         self.store = store
+        self._hermes_profiles_dir = hermes_profiles_dir
+        self._which_fn = which_fn
+        self.agents: dict[str, AgentSpec] = (
+            dict(agents)
+            if agents is not None
+            else discover_agents(
+                store,
+                hermes_profiles_dir=hermes_profiles_dir,
+                which_fn=which_fn,
+            )
+        )
         self.devices: dict[str, ConnectedDevice] = {}
         self._active_sockets: dict[str, set[web.WebSocketResponse]] = {}
         self._device_locks: dict[str, asyncio.Lock] = {}
@@ -80,6 +100,27 @@ class BridgeHub:
         self._scoped_tokens: dict[str, ScopedMcpToken] = {}  # hash -> ScopedMcpToken
         self.action_limiter = ActionRateLimiter(max_actions_per_minute=40)
         self.audit_log: deque[dict[str, Any]] = deque(maxlen=250)
+
+    def refresh_agents(self) -> dict[str, AgentSpec]:
+        """Re-run auto-discovery for built-in CLIs, Hermes profiles, and agents.json."""
+        self.agents = discover_agents(
+            self.store,
+            hermes_profiles_dir=self._hermes_profiles_dir,
+            which_fn=self._which_fn,
+        )
+        return self.agents
+
+    def list_agents(self) -> list[dict[str, Any]]:
+        """Return wire-formatted agent descriptors for auth_ok and status endpoints."""
+        return [spec.to_wire_dict() for spec in self.agents.values()]
+
+    def get_agent_spec(self, agent_id: str) -> AgentSpec:
+        """Look up an AgentSpec in the dynamic registry or synthesize a deterministic MCP spec."""
+        return resolve_agent_spec(agent_id, self.agents)
+
+    def get_agent_meta(self, agent_id: str) -> dict[str, Any]:
+        """Return visual metadata (id, name, color, btn_bg, chrome_color) for Chrome overlays & tab groups."""
+        return self.get_agent_spec(agent_id).to_agent_meta()
 
     def _lock_for(self, device_id: str) -> asyncio.Lock:
         lock = self._device_locks.get(device_id)
@@ -381,7 +422,7 @@ class BridgeHub:
             "type": "rpc_request",
             "id": req_id,
             "agent_id": agent_id,
-            "agent_meta": AGENT_META.get(agent_id, AGENT_META["antigravity"]),
+            "agent_meta": self.get_agent_meta(agent_id),
             "tool": tool,
             "params": params,
         }
@@ -447,18 +488,19 @@ class BridgeHub:
             timeout=timeout,
         )
 
-        # Screenshot returns an MCP image block + framed metadata text
-        if tool_name == "screenshot" and isinstance(result.get("data_base64"), str):
+        # Screenshot / zoom_screenshot returns an MCP image block + framed metadata text
+        if tool_name in {"screenshot", "zoom_screenshot"} and isinstance(result.get("data_base64"), str):
             mime = result.get("mime_type", "image/jpeg")
             meta = {k: v for k, v in result.items() if k != "data_base64"}
             if "url" in meta:
                 meta["url"] = scrub_url_secrets(meta["url"])
+            meta_label = "zoom_screenshot_meta" if tool_name == "zoom_screenshot" else "screenshot_meta"
             return [
                 {"type": "image", "data": result["data_base64"], "mimeType": mime},
                 {
                     "type": "text",
                     "text": frame_untrusted_browser_data(
-                        "screenshot_meta", json.dumps(meta), url=meta.get("url")
+                        meta_label, json.dumps(meta), url=meta.get("url")
                     ),
                 },
             ]

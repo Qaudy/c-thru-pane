@@ -173,6 +173,7 @@ def build_ws_gateway_app(
                     "allow_chat": record.allow_chat,
                     "allow_mcp": record.allow_mcp,
                     "protocol_version": PROTOCOL_VERSION,
+                    "agents": hub.list_agents(),
                 }
             )
         )

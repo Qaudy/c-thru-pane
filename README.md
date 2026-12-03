@@ -4,7 +4,8 @@ A lightweight, **security-first**, non-blocking multi-agent browser companion an
 
 - **See-through & non-blocking:** All agent clicks, typing, scrolling, DOM reads, and screenshots run over per-tab background CDP (`chrome.debugger`)—never stealing focus or switching tabs while you browse.
 - **"Seeing them walk":** Live closed-Shadow-DOM visual overlay (`pointer-events: none`) renders an agent-colored glow border, gliding cursor, element highlights, click ripples, and a floating **Pause** pill while letting your own clicks pass right through.
-- **Chat + MCP in one:** Chat directly with any of the 4 agents inside the extension pane, **and** let your terminal/Pi sessions drive your browsers over Streamable HTTP (or `stdio`) MCP.
+- **Chat + MCP in one:** Chat directly with your auto-discovered agents (including built-ins and `~/.hermes/profiles/*` profiles like `ivy`, `kei`, `athena`) inside the extension pane, **and** let any terminal/Pi agent drive your browsers over `stdio` or Streamable HTTP MCP.
+- **Zero-config auto-discovery + one-command wiring:** Detects installed CLIs (`agy`, `codex`, `claude`, `hermes`) and `~/.hermes/profiles/*` automatically, supports custom overrides in `~/.config/c-thru-pane/agents.json`, and wires MCP configs safely with `cthru wire` (creating `.bak` backups first).
 - **Chrome + Vivaldi ready:** Uses native `chrome.sidePanel` and `chrome.tabGroups` where available, and falls back gracefully to a docked popup window and session-persisted opt-in tab sets on Vivaldi builds using Tab Stacks.
 - **Built for Raspberry Pi + Tailscale:** One async Python (`uv`) daemon (~35–60 MB RAM, ~0% idle CPU, bounded in-memory buffers so your SD card isn't thrashed). Zero-build MV3 extension—no Node required on any machine.
 
@@ -88,19 +89,35 @@ uv run cthru revoke work-chrome
 
 ---
 
-## 4. Connect Your 4 Agents on the Pi
+## 4. Auto-Discover & Wire Your Agents on the Pi
 
-Print ready-to-paste MCP configs (with your local `0600` MCP token filled in):
+Inspect all auto-discovered built-ins, Hermes profiles (`~/.hermes/profiles/*`), and custom entries from `~/.config/c-thru-pane/agents.json`:
+
+```bash
+uv run cthru agents
+```
+
+Wire `c-thru-pane` into all detected configs (`~/.claude.json`, `~/.codex/config.toml`, `~/.hermes/config.yaml`, and every `~/.hermes/profiles/<profile>/config.yaml`) with one command (defaults to `--stdio` so side-panel chats inherit `CTHRU_SCOPED_TOKEN` device locking, and creates `.bak` backups before editing):
+
+```bash
+uv run cthru wire --dry-run   # preview changes without touching files
+uv run cthru wire             # wire all detected agents & Hermes profiles (stdio)
+uv run cthru wire --agent ivy # wire a single agent or Hermes profile
+uv run cthru wire --http      # alternatively wire localhost Streamable HTTP
+```
+
+Need a manual snippet for a specific agent, profile, or any custom MCP client (`cursor`, `goose`, `my-bot`)?
 
 ```bash
 uv run cthru config-snippets
+uv run cthru config-snippets --agent ivy
+uv run cthru config-snippets --agent my-bot
 ```
 
-Each agent identifies itself via `?agent=<name>` so it gets its own isolated color-coded tab group/set:
-- **Antigravity** — Blue (`?agent=antigravity` or `uv run cthru stdio --agent antigravity`)
-- **Codex** — Emerald (`?agent=codex`)
-- **Claude Code** — Orange (`?agent=claude`)
-- **Hermes** — Purple (`?agent=hermes`)
+Each agent identifies itself via `--agent <slug>` (or `?agent=<slug>`) so it gets its own isolated color-coded tab group/set:
+- **Built-ins:** **Antigravity** (Blue), **Codex** (Emerald), **Claude Code** (Orange), **Hermes** (Purple)
+- **Hermes Profiles (`~/.hermes/profiles/<name>`):** Automatically discovered with deterministic WCAG-AA palette colors and launched with `hermes -p <name> chat -q ...`
+- **Any Custom MCP Agent (`[a-z0-9][a-z0-9._-]{0,31}`):** Connect with `cthru stdio --agent <slug>` or `?agent=<slug>` for instant dynamic color & tab-group isolation — or customize names, colors, or `"hidden": true` in `~/.config/c-thru-pane/agents.json`.
 
 ---
 

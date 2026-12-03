@@ -310,8 +310,12 @@ export function evaluateActionPolicy({
     }
   }
 
-  if (tool === "scroll" && safetyMode === "home_balanced") {
-    return { decision: "allow", reason: "Scroll allowed in Home Balanced mode.", risk: "low" };
+  if ((tool === "scroll" || tool === "hover") && safetyMode === "home_balanced") {
+    return {
+      decision: "allow",
+      reason: `${tool === "hover" ? "Hover" : "Scroll"} allowed in Home Balanced mode.`,
+      risk: "low",
+    };
   }
 
   // Per-agent domain approval key: `${agentId}:${host}` (also accept legacy bare host for tests)

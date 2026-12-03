@@ -7,8 +7,14 @@ from pathlib import Path
 
 import pytest
 
+from c_thru_pane import __version__
 from c_thru_pane.config import ConfigStore
-from c_thru_pane.protocol import validate_tool_arguments
+from c_thru_pane.protocol import (
+    MCP_TOOLS_BY_NAME,
+    MUTATING_TOOLS,
+    UNTRUSTED_OUTPUT_TOOLS,
+    validate_tool_arguments,
+)
 from c_thru_pane.security import (
     ActionRateLimiter,
     AuthRateLimiter,
@@ -20,6 +26,7 @@ from c_thru_pane.security import (
     scrub_headers,
     scrub_url_secrets,
     validate_localhost_mcp_request,
+    validate_profile_name,
     validate_session_id,
     verify_token,
 )
@@ -192,6 +199,66 @@ def test_tool_argument_schema_validation_blocks_scroll_injection():
     assert validate_tool_arguments("read_page", "not-a-dict")[0] is False
 
 
+def test_v013_tool_schemas_and_sets():
+    assert __version__ == "0.1.3"
+
+    # MUTATING_TOOLS & UNTRUSTED_OUTPUT_TOOLS membership
+    assert "hover" in MUTATING_TOOLS
+    assert "drag" in MUTATING_TOOLS
+    assert "wait" not in MUTATING_TOOLS
+    assert "zoom_screenshot" not in MUTATING_TOOLS
+    assert "hover" in UNTRUSTED_OUTPUT_TOOLS
+    assert "drag" in UNTRUSTED_OUTPUT_TOOLS
+
+    # read_page: ref + viewport_only
+    rp_props = MCP_TOOLS_BY_NAME["read_page"]["inputSchema"]["properties"]
+    assert rp_props["viewport_only"]["default"] is True
+    assert validate_tool_arguments("read_page", {"tab_id": 1, "ref": "e12", "viewport_only": False})[0] is True
+    assert validate_tool_arguments("read_page", {"tab_id": 1, "ref": 123})[0] is False
+    assert validate_tool_arguments("read_page", {"tab_id": 1, "viewport_only": "yes"})[0] is False
+
+    # hover
+    assert validate_tool_arguments("hover", {"tab_id": 1, "ref": "e5"})[0] is True
+    assert validate_tool_arguments("hover", {"tab_id": 1, "x": 120.5, "y": 300})[0] is True
+    assert validate_tool_arguments("hover", {"ref": "e5"})[0] is False  # missing tab_id
+    assert validate_tool_arguments("hover", {"tab_id": 1, "x": float("nan")})[0] is False
+    assert validate_tool_arguments("hover", {"tab_id": 1, "extra": True})[0] is False
+
+    # drag
+    assert validate_tool_arguments("drag", {"tab_id": 1, "from_ref": "e1", "to_ref": "e2"})[0] is True
+    assert validate_tool_arguments(
+        "drag", {"tab_id": 1, "from_x": 10, "from_y": 20.5, "to_x": 200, "to_y": 300}
+    )[0] is True
+    assert validate_tool_arguments("drag", {"from_ref": "e1", "to_ref": "e2"})[0] is False
+    assert validate_tool_arguments("drag", {"tab_id": 1, "to_x": float("inf")})[0] is False
+    assert validate_tool_arguments("drag", {"tab_id": 1, "unknown": 1})[0] is False
+
+    # wait: seconds in [0.1, 10.0], rejects NaN / Inf / out-of-range
+    assert MCP_TOOLS_BY_NAME["wait"]["inputSchema"]["properties"]["seconds"]["default"] == 1.0
+    assert validate_tool_arguments("wait", {"tab_id": 1})[0] is True
+    assert validate_tool_arguments("wait", {"tab_id": 1, "seconds": 0.1})[0] is True
+    assert validate_tool_arguments("wait", {"tab_id": 1, "seconds": 10.0})[0] is True
+    assert validate_tool_arguments("wait", {"tab_id": 1, "seconds": 0.05})[0] is False
+    assert validate_tool_arguments("wait", {"tab_id": 1, "seconds": 10.1})[0] is False
+    assert validate_tool_arguments("wait", {"tab_id": 1, "seconds": float("nan")})[0] is False
+    assert validate_tool_arguments("wait", {"tab_id": 1, "seconds": float("inf")})[0] is False
+    assert validate_tool_arguments("wait", {"tab_id": 1, "seconds": "1.0"})[0] is False
+    assert validate_tool_arguments("wait", {"seconds": 1.0})[0] is False
+
+    # zoom_screenshot
+    assert MCP_TOOLS_BY_NAME["zoom_screenshot"]["inputSchema"]["properties"]["quality"]["default"] == 80
+    assert validate_tool_arguments("zoom_screenshot", {"tab_id": 1, "ref": "e7"})[0] is True
+    assert validate_tool_arguments(
+        "zoom_screenshot",
+        {"tab_id": 1, "x": 10, "y": 20, "width": 300, "height": 200, "quality": 85},
+    )[0] is True
+    assert validate_tool_arguments("zoom_screenshot", {"tab_id": 1, "quality": 19})[0] is False
+    assert validate_tool_arguments("zoom_screenshot", {"tab_id": 1, "quality": 91})[0] is False
+    assert validate_tool_arguments("zoom_screenshot", {"tab_id": 1, "x": float("nan")})[0] is False
+    assert validate_tool_arguments("zoom_screenshot", {"ref": "e7"})[0] is False
+    assert validate_tool_arguments("zoom_screenshot", {"tab_id": 1, "bogus": 1})[0] is False
+
+
 def test_auth_and_action_rate_limiters():
     auth_lim = AuthRateLimiter(max_failures=3, window_seconds=60.0, lockout_seconds=120.0, max_keys=4)
     assert auth_lim.is_blocked("100.64.0.5", now=10.0)[0] is False
@@ -224,10 +291,45 @@ def test_admin_auth_never_bypassed_when_require_mcp_auth_false(tmp_path: Path):
 
 
 def test_normalize_agent_id():
+    assert normalize_agent_id(None) == "antigravity"
     assert normalize_agent_id("agy") == "antigravity"
+    assert normalize_agent_id("gemini") == "antigravity"
     assert normalize_agent_id("claude-code") == "claude"
+    assert normalize_agent_id("anthropic") == "claude"
     assert normalize_agent_id("codex") == "codex"
+    assert normalize_agent_id("codex-cli") == "codex"
+    assert normalize_agent_id("openai") == "codex"
     assert normalize_agent_id("hermes-agent") == "hermes"
-    for bad in ("unknown-bot", "notclaude", "hermes-claude"):
+
+    # Arbitrary valid slugs are accepted & lowercased without loose substring aliasing
+    assert normalize_agent_id("Ivy") == "ivy"
+    assert normalize_agent_id("kei") == "kei"
+    assert normalize_agent_id("athena") == "athena"
+    assert normalize_agent_id("my-bot") == "my-bot"
+    assert normalize_agent_id("notclaude") == "notclaude"
+    assert normalize_agent_id("hermes-claude") == "hermes-claude"
+    assert normalize_agent_id("a" * 32) == "a" * 32
+
+    for bad in (
+        "",
+        "   ",
+        "-leading-hyphen",
+        ".leading-dot",
+        "_leading-underscore",
+        "has space",
+        "bad;id",
+        "$(whoami)",
+        "../escape",
+        "a" * 33,
+    ):
         with pytest.raises(ValueError):
             normalize_agent_id(bad)
+
+
+def test_validate_profile_name():
+    assert validate_profile_name("ivy") == "ivy"
+    assert validate_profile_name("Athena_01.prod-2") == "Athena_01.prod-2"
+    assert validate_profile_name("p" * 64) == "p" * 64
+    for bad in ("", "-p", "--flag", ".hidden", "ivy;rm", "a/b", "ivy space", "p" * 65):
+        with pytest.raises(ValueError):
+            validate_profile_name(bad)

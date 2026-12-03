@@ -9,6 +9,9 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
+from c_thru_pane.agents import AgentSpec
 from c_thru_pane.chat_runner import (
     AgentChatRunner,
     build_agent_argv,
@@ -59,6 +62,34 @@ def test_build_agent_argv_no_shell_or_flag_injection(tmp_path: Path):
     )
     assert codex_resume[:5] == ["/bin/codex", "exec", "resume", "thr_7", "--json"]
     assert "--" in codex_resume
+
+    # Hermes profile argv builds `hermes -p <profile> chat --format stream-json --source tool -q <prompt>` safely
+    ivy_argv = build_agent_argv(
+        "ivy", "/bin/hermes", evil_prompt, adapter="hermes", profile="ivy", session_id="local-abc123"
+    )
+    assert ivy_argv == [
+        "/bin/hermes",
+        "-p",
+        "ivy",
+        "chat",
+        "--format",
+        "stream-json",
+        "--source",
+        "tool",
+        "--resume",
+        "local-abc123",
+        "-q",
+        evil_prompt,
+    ]
+
+    # Flag/shell-injected Hermes profile names are strictly rejected
+    for bad_prof in ("--evil", "-p", "ivy;rm", "../etc"):
+        with pytest.raises(ValueError):
+            build_agent_argv("ivy", "/bin/hermes", "hi", adapter="hermes", profile=bad_prof)
+
+    # MCP-only adapter is rejected for side-panel chat
+    with pytest.raises(ValueError):
+        build_agent_argv("my-bot", "/bin/true", "hi", adapter="mcp")
 
 
 def test_write_scoped_mcp_config_permissions(tmp_path: Path):
@@ -118,9 +149,20 @@ def test_parse_stream_line_variants():
     )
     assert m == {"delta": "Done!"}
 
-    # Hermes preserves plain JSON lines too
-    h_json = parse_stream_line("hermes", '{"foo": "bar"}\n')
-    assert h_json == {"delta": '{"foo": "bar"}\n'}
+    # Hermes stream-json events (system/init, text, tool_use, tool_result, result)
+    assert parse_stream_line(
+        "hermes", json.dumps({"type": "system", "subtype": "init", "session_id": "local-99"})
+    ) == {"session_id": "local-99"}
+    assert parse_stream_line("hermes", json.dumps({"type": "text", "text": "Hello!"})) == {
+        "delta": "Hello!"
+    }
+    assert parse_stream_line("hermes", json.dumps({"type": "tool_use", "name": "read_page"})) == {
+        "tool": "read_page"
+    }
+    assert parse_stream_line("hermes", json.dumps({"type": "tool_result", "name": "read_page", "output": "ok"})) == {}
+    assert parse_stream_line(
+        "hermes", json.dumps({"type": "result", "session_id": "local-99", "text": "Done"})
+    ) == {"session_id": "local-99", "final_text": "Done"}
 
 
 class _FakeWS:
@@ -201,3 +243,89 @@ time.sleep(30)
         await asyncio.wait_for(runner.handle_chat_cancel("home-vivaldi", "r_kill"), timeout=4.0)
         await asyncio.wait_for(task, timeout=2.0)
     assert "r_kill" not in runner._running
+
+
+async def test_chat_runner_hermes_profile_argv_and_scoped_env(tmp_path: Path):
+    """Hermes profile (`ivy`) runs `[hermes_bin, '-p', 'ivy', 'chat', '-q', prompt]` with scoped env."""
+    profiles_dir = tmp_path / "profiles"
+    (profiles_dir / "ivy").mkdir(parents=True)
+    (profiles_dir / "ivy" / "config.yaml").write_text("model: test\n", encoding="utf-8")
+
+    mock_hermes = tmp_path / "mock_hermes.py"
+    mock_hermes.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+payload = json.dumps({{
+    "argv": sys.argv[1:],
+    "agent": os.environ.get("CTHRU_AGENT"),
+    "device": os.environ.get("CTHRU_DEVICE"),
+    "has_scoped_token": os.environ.get("CTHRU_SCOPED_TOKEN", "").startswith("cts_"),
+}})
+print(json.dumps({{"type": "system", "subtype": "init", "session_id": "local-ivy1"}}), flush=True)
+print(json.dumps({{"type": "text", "text": payload}}), flush=True)
+print(json.dumps({{"type": "result", "session_id": "local-ivy1", "text": payload}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    mock_hermes.chmod(0o755)
+
+    store = ConfigStore(tmp_path / "cfg")
+    hub = BridgeHub(
+        store,
+        hermes_profiles_dir=profiles_dir,
+        which_fn=lambda b: str(mock_hermes) if b == "hermes" else None,
+    )
+    runner = AgentChatRunner(store, hub=hub, mcp_port=8766)
+    ws = _FakeWS()
+
+    with patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=str(mock_hermes)):
+        await asyncio.wait_for(
+            runner.handle_chat_send(
+                "home-vivaldi",
+                ws,  # type: ignore[arg-type]
+                {"request_id": "r_ivy", "agent_id": "ivy", "message": "Check tabs"},
+            ),
+            timeout=5.0,
+        )
+
+    assert any(m.get("event") == "done" for m in ws.sent)
+    deltas = "".join(m["text"] for m in ws.sent if m.get("event") == "delta")
+    info = json.loads(deltas)
+    assert info["argv"][:8] == ["-p", "ivy", "chat", "--format", "stream-json", "--source", "tool", "-q"]
+    assert "Check tabs" in info["argv"][8]
+    assert info["agent"] == "ivy"
+    assert info["device"] == "home-vivaldi"
+    assert info["has_scoped_token"] is True
+    assert hub._scoped_tokens == {}
+
+
+async def test_chat_runner_rejects_mcp_only_agent_cleanly(tmp_path: Path):
+    """Unknown/MCP-only agents (`adapter='mcp'`) are cleanly rejected without spawning a subprocess."""
+    store = ConfigStore(tmp_path / "cfg")
+    hub = BridgeHub(
+        store,
+        agents={
+            "my-bot": AgentSpec(
+                id="my-bot",
+                name="My Bot",
+                adapter="mcp",
+                color="#EC4899",
+                btn_bg="#BE185D",
+                chrome_color="pink",
+                installed=True,
+                source="custom",
+            )
+        },
+    )
+    runner = AgentChatRunner(store, hub=hub, mcp_port=8766)
+    ws = _FakeWS()
+
+    await runner.handle_chat_send(
+        "home-vivaldi",
+        ws,  # type: ignore[arg-type]
+        {"request_id": "r_mcp", "agent_id": "my-bot", "message": "hello"},
+    )
+    assert len(ws.sent) == 1
+    assert ws.sent[0]["event"] == "error"
+    assert "mcp" in ws.sent[0]["error"].lower()
+    assert "cthru stdio --agent my-bot" in ws.sent[0]["error"]

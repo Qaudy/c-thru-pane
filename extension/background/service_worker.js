@@ -4,10 +4,14 @@
 // MV3 alarm-based reconnect, and non-blocking CDP execution.
 
 import {
-  AGENTS,
+  DEFAULT_AGENTS,
   EXTENSION_VERSION,
   MUTATING_TOOLS,
   PROTOCOL_VERSION,
+  applyColorOverrides,
+  buildDynamicAgentMeta,
+  getColorSwatch,
+  isValidAgentSlug,
 } from "../shared/constants.js";
 import {
   ExtensionRateLimiter,
@@ -27,12 +31,17 @@ const DEFAULT_SETTINGS = {
   safetyMode: "work_strict",
   blockedDomains: [],
   autoConnect: false,
+  agentColors: {},
 };
 
 const PANEL_WIN_SESSION_KEY = "cthru_panel_win_id";
 
+const INITIAL_BASE_AGENTS = DEFAULT_AGENTS.map((a) => buildDynamicAgentMeta(a.id, a));
+
 const state = {
-  settings: { ...DEFAULT_SETTINGS },
+  settings: { ...DEFAULT_SETTINGS, agentColors: {} },
+  baseAgents: INITIAL_BASE_AGENTS,
+  agents: applyColorOverrides(INITIAL_BASE_AGENTS, {}),
   wsStatus: "disconnected", // disconnected | connecting | connected | error
   wsError: "",
   allowChat: true,
@@ -43,8 +52,215 @@ const state = {
 };
 
 const tabGroups = new TabGroupManager();
+tabGroups.registerAgents(state.agents);
 const cdp = new CdpEngine();
 const rateLimiter = new ExtensionRateLimiter(30);
+
+// --- Zero-Flicker Overlay State Machine ---
+// Keep overlays continuously active between consecutive tool calls (7s grace window),
+// and clear immediately on chat completion, Kill Switch, tab detach/close, or blocked nav.
+const OVERLAY_IDLE_MS = 7_000;
+const MAX_CHAT_HISTORY_PER_AGENT = 80;
+const activeOverlays = new Map(); // tabId -> { agentMeta, action, idleTimer }
+const activeChatAgents = new Set(); // agentIds currently running a side-panel chat turn
+const chatHistoryByAgent = new Map(); // agentId -> Array<{ role, text, tools?, requestId? }>
+const activeChatRequests = new Map(); // agentId -> requestId
+let chatPersistTimer = null;
+
+function getBgChatHistory(agentId) {
+  let list = chatHistoryByAgent.get(agentId);
+  if (!list) {
+    list = [];
+    chatHistoryByAgent.set(agentId, list);
+  }
+  return list;
+}
+
+function scheduleChatHistoryPersist(immediate = false) {
+  const flush = () => {
+    chatPersistTimer = null;
+    const obj = {};
+    for (const [aid, entries] of chatHistoryByAgent.entries()) {
+      if (Array.isArray(entries) && entries.length > 0) {
+        obj[aid] = entries.slice(-MAX_CHAT_HISTORY_PER_AGENT).map((e) => ({
+          role: e.role,
+          text: e.text || "",
+          ...(Array.isArray(e.tools) && e.tools.length > 0 ? { tools: e.tools.slice(-60) } : {}),
+        }));
+      }
+    }
+    chrome.storage.local.set({ cthru_chat_history: obj }).catch(() => {});
+  };
+  if (immediate) {
+    if (chatPersistTimer) clearTimeout(chatPersistTimer);
+    flush();
+    return;
+  }
+  if (!chatPersistTimer) {
+    chatPersistTimer = setTimeout(flush, 350);
+  }
+}
+
+function applyChatEventToHistory(ev) {
+  const reqId = ev?.request_id;
+  if (!reqId) return;
+  let targetAgent = null;
+  let targetEntry = null;
+  for (const [aid, activeReq] of activeChatRequests.entries()) {
+    if (activeReq === reqId) {
+      targetAgent = aid;
+      const list = getBgChatHistory(aid);
+      for (let i = list.length - 1; i >= 0; i--) {
+        if (list[i].requestId === reqId) {
+          targetEntry = list[i];
+          break;
+        }
+      }
+      break;
+    }
+  }
+  if (!targetEntry) return;
+
+  if (ev.event === "delta" && typeof ev.text === "string") {
+    targetEntry.text = (targetEntry.text || "") + ev.text;
+    scheduleChatHistoryPersist(false);
+  } else if (ev.event === "tool" && ev.tool) {
+    if (!Array.isArray(targetEntry.tools)) targetEntry.tools = [];
+    targetEntry.tools.push(ev.tool);
+    scheduleChatHistoryPersist(false);
+  } else if (ev.event === "done") {
+    if (targetAgent) activeChatRequests.delete(targetAgent);
+    scheduleChatHistoryPersist(true);
+  } else if (ev.event === "error") {
+    targetEntry.text = (targetEntry.text ? `${targetEntry.text}\n\n` : "") + `Error: ${ev.error || "Unknown error"}`;
+    if (targetAgent) activeChatRequests.delete(targetAgent);
+    scheduleChatHistoryPersist(true);
+  }
+}
+
+async function markOverlayBusy(tabId, agentMeta, action) {
+  const existing = activeOverlays.get(tabId);
+  if (existing?.idleTimer) {
+    clearTimeout(existing.idleTimer);
+  }
+  activeOverlays.set(tabId, { agentMeta, action, idleTimer: null });
+  await cdp.notifyOverlay(tabId, {
+    type: "overlay:busy",
+    agent: agentMeta,
+    action,
+  });
+}
+
+function scheduleOverlayIdle(tabId, agentMeta) {
+  const entry = activeOverlays.get(tabId);
+  if (!entry) return;
+  if (entry.idleTimer) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = null;
+  }
+  entry.agentMeta = agentMeta || entry.agentMeta;
+  // Keep tab highlight continuously active while a side-panel chat turn is still running
+  if (entry.agentMeta?.id && activeChatAgents.has(entry.agentMeta.id)) {
+    return;
+  }
+  entry.idleTimer = setTimeout(() => {
+    const cur = activeOverlays.get(tabId);
+    if (cur && cur.idleTimer) {
+      activeOverlays.delete(tabId);
+      cdp.notifyOverlay(tabId, { type: "overlay:idle", agent: cur.agentMeta });
+    }
+  }, OVERLAY_IDLE_MS);
+}
+
+function clearOverlayState(tabId, { notify = "clear" } = {}) {
+  const entry = activeOverlays.get(tabId);
+  if (entry?.idleTimer) {
+    clearTimeout(entry.idleTimer);
+  }
+  activeOverlays.delete(tabId);
+  if (notify === "idle") {
+    return cdp.notifyOverlay(tabId, { type: "overlay:idle", agent: entry?.agentMeta });
+  }
+  if (notify === "clear") {
+    return cdp.notifyOverlay(tabId, { type: "overlay:clear" });
+  }
+  return Promise.resolve();
+}
+
+function clearAllActiveOverlays(notify = "idle") {
+  const tabIds = Array.from(activeOverlays.keys());
+  return Promise.all(tabIds.map((tid) => clearOverlayState(tid, { notify })));
+}
+
+function sanitizeAgentColors(raw) {
+  if (!raw || typeof raw !== "object") return {};
+  const clean = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (!isValidAgentSlug(key)) continue;
+    const swatch = getColorSwatch(val);
+    if (swatch) {
+      clean[key.trim().toLowerCase()] = swatch.id;
+    }
+  }
+  return clean;
+}
+
+function syncAgentsWithColorOverrides() {
+  state.agents = applyColorOverrides(state.baseAgents, state.settings.agentColors);
+  tabGroups.registerAgents(state.agents);
+  return state.agents;
+}
+
+function getLiveAgentIds() {
+  return state.agents.map((a) => a.id);
+}
+
+function applyAgentsList(rawList) {
+  if (!Array.isArray(rawList)) return;
+  const seen = new Set();
+  const next = [];
+  for (const item of rawList) {
+    const rawId = typeof item === "string" ? item : item?.id;
+    if (!isValidAgentSlug(rawId)) continue;
+    const id = rawId.trim().toLowerCase();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    next.push(buildDynamicAgentMeta(id, typeof item === "object" && item ? item : {}));
+  }
+  if (next.length > 0) {
+    state.baseAgents = next;
+    syncAgentsWithColorOverrides();
+  }
+}
+
+function resolveAgentMeta(rawAgent, overrideMeta = null) {
+  if (!isValidAgentSlug(rawAgent)) return null;
+  const id = rawAgent.trim().toLowerCase();
+  const idx = state.baseAgents.findIndex((a) => a.id === id);
+  const existing = idx >= 0 ? state.baseAgents[idx] : null;
+  const hasOverride = overrideMeta && typeof overrideMeta === "object";
+  const baseMeta = existing
+    ? hasOverride
+      ? buildDynamicAgentMeta(id, { ...existing, ...overrideMeta })
+      : existing
+    : buildDynamicAgentMeta(id, hasOverride ? overrideMeta : {});
+
+  const [meta] = applyColorOverrides([baseMeta], state.settings.agentColors);
+
+  if (idx < 0) {
+    state.baseAgents = [...state.baseAgents, baseMeta];
+    state.agents = [...state.agents, meta];
+    tabGroups.registerAgents([meta]);
+  } else if (hasOverride) {
+    state.baseAgents = state.baseAgents.map((a, i) => (i === idx ? baseMeta : a));
+    state.agents = state.agents.map((a, i) => (i === idx ? meta : a));
+    tabGroups.registerAgents([meta]);
+  } else if (state.agents[idx]?.color !== meta.color || state.agents[idx]?.chromeColor !== meta.chromeColor) {
+    state.agents = state.agents.map((a, i) => (i === idx ? meta : a));
+    tabGroups.registerAgents([meta]);
+  }
+  return meta;
+}
 
 let ws = null;
 let reconnectAttempt = 0;
@@ -140,20 +356,42 @@ chrome.action.onClicked.addListener((tab) => {
 // --- Persistent Settings (awaited before every handler to prevent cold-boot token wipe) ---
 
 async function loadSettings() {
-  const stored = await chrome.storage.local.get(["cthru_settings", "cthru_paused"]);
+  const stored = await chrome.storage.local.get(["cthru_settings", "cthru_paused", "cthru_chat_history"]);
   if (stored.cthru_settings) {
-    state.settings = { ...DEFAULT_SETTINGS, ...stored.cthru_settings };
+    state.settings = {
+      ...DEFAULT_SETTINGS,
+      ...stored.cthru_settings,
+      agentColors: sanitizeAgentColors(stored.cthru_settings.agentColors),
+    };
   }
   if (typeof stored.cthru_paused === "boolean") {
     state.paused = stored.cthru_paused;
   }
+  if (stored.cthru_chat_history && typeof stored.cthru_chat_history === "object") {
+    for (const [aid, entries] of Object.entries(stored.cthru_chat_history)) {
+      if (isValidAgentSlug(aid) && Array.isArray(entries)) {
+        chatHistoryByAgent.set(
+          aid.trim().toLowerCase(),
+          entries.slice(-MAX_CHAT_HISTORY_PER_AGENT).map((e) => ({
+            role: typeof e?.role === "string" ? e.role : "assistant",
+            text: typeof e?.text === "string" ? e.text : "",
+            ...(Array.isArray(e?.tools) ? { tools: e.tools.filter((t) => typeof t === "string") } : {}),
+          }))
+        );
+      }
+    }
+  }
+  syncAgentsWithColorOverrides();
 }
 
 const settingsReady = loadSettings();
 
 async function saveSettings(partial) {
   await settingsReady;
-  state.settings = { ...state.settings, ...partial };
+  const next = { ...state.settings, ...partial };
+  next.agentColors = sanitizeAgentColors(next.agentColors);
+  state.settings = next;
+  syncAgentsWithColorOverrides();
   await chrome.storage.local.set({ cthru_settings: state.settings });
   await broadcastUiState();
 }
@@ -189,13 +427,18 @@ function broadcastUi(msg) {
 
 async function buildUiStateSnapshot() {
   await settingsReady;
-  const attachedTabs = await tabGroups.getAllAttachedSummary(state.settings.blockedDomains);
+  const agents = syncAgentsWithColorOverrides();
+  const attachedTabs = await tabGroups.getAllAttachedSummary(
+    getLiveAgentIds(),
+    state.settings.blockedDomains
+  );
   return {
     settings: {
       ...state.settings,
       hasToken: Boolean(state.settings.token),
       token: "", // never echo raw token to UI
     },
+    agents,
     wsStatus: state.wsStatus,
     wsError: state.wsError,
     allowChat: state.allowChat,
@@ -286,7 +529,10 @@ function clearAllPendingApprovals(reason) {
 
 async function pushStateToHub() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  const attachedTabs = await tabGroups.getAllAttachedSummary(state.settings.blockedDomains);
+  const attachedTabs = await tabGroups.getAllAttachedSummary(
+    getLiveAgentIds(),
+    state.settings.blockedDomains
+  );
   ws.send(
     JSON.stringify({
       type: "state_update",
@@ -372,10 +618,19 @@ async function connectToHub({ reconnect = false } = {}) {
       state.wsStatus = "connected";
       state.wsError = "";
       state.allowChat = msg.allow_chat !== false;
+      if (Array.isArray(msg.agents)) {
+        applyAgentsList(msg.agents);
+      }
       await ensureOffscreenKeepalive();
       await pushStateToHub();
       addAudit({ agent: "system", tool: "connect", status: "ok", detail: `Connected as ${msg.device_id}` });
       await broadcastUiState();
+    } else if (msg.type === "agents_updated") {
+      if (Array.isArray(msg.agents)) {
+        applyAgentsList(msg.agents);
+        await pushStateToHub();
+        await broadcastUiState();
+      }
     } else if (msg.type === "auth_error") {
       authRejected = true;
       intentionalDisconnect = true;
@@ -386,6 +641,23 @@ async function connectToHub({ reconnect = false } = {}) {
     } else if (msg.type === "rpc_request") {
       handleRpcRequest(msg, socket);
     } else if (msg.type === "chat_event") {
+      applyChatEventToHistory(msg);
+      if (msg.event === "done" || msg.event === "error") {
+        // Only idle overlays owned by the finishing agent (never wipe another agent's active tab!)
+        if (msg.agent_id) {
+          activeChatAgents.delete(msg.agent_id);
+          activeChatRequests.delete(msg.agent_id);
+          for (const [tid, entry] of Array.from(activeOverlays.entries())) {
+            if (entry.agentMeta?.id === msg.agent_id) {
+              clearOverlayState(tid, { notify: "idle" });
+            }
+          }
+        } else {
+          activeChatAgents.clear();
+          activeChatRequests.clear();
+          clearAllActiveOverlays("idle");
+        }
+      }
       broadcastUi({ type: "ui:chat_event", event: msg });
     }
   });
@@ -400,7 +672,10 @@ async function connectToHub({ reconnect = false } = {}) {
   socket.addEventListener("close", (ev) => {
     if (ws !== socket) return; // stale socket close must not clobber a newer live socket
     ws = null;
+    activeChatAgents.clear();
+    activeChatRequests.clear();
     clearAllPendingApprovals("Disconnected from Pi Hub");
+    clearAllActiveOverlays("idle");
     stopOffscreenKeepalive();
 
     if (authRejected || ev.code === 4003) {
@@ -429,7 +704,9 @@ async function connectToHub({ reconnect = false } = {}) {
 async function disconnectFromHub() {
   intentionalDisconnect = true;
   chrome.alarms.clear("cthru_reconnect").catch(() => {});
+  activeChatAgents.clear();
   clearAllPendingApprovals("Disconnected by user");
+  await clearAllActiveOverlays("idle");
   if (ws) {
     const oldWs = ws;
     ws = null;
@@ -449,7 +726,9 @@ async function setPaused(nextPaused, reason = "User toggled Kill/Pause switch") 
   state.paused = Boolean(nextPaused);
   await chrome.storage.local.set({ cthru_paused: state.paused });
   if (state.paused) {
+    activeChatAgents.clear();
     clearAllPendingApprovals("Paused by Kill Switch");
+    await clearAllActiveOverlays("none");
     const allTabs = await chrome.tabs.query({});
     for (const t of allTabs) {
       cdp.notifyOverlay(t.id, { type: "overlay:clear" });
@@ -513,6 +792,36 @@ function summarizeParams(tool, params, probe = null) {
     const target = probe?.label ? `${probe.label}${probe.href ? ` (${scrubUrl(probe.href)})` : ""}` : params.ref || `(${params.x}, ${params.y})`;
     return `click ${target}`;
   }
+  if (tool === "hover") {
+    const target = probe?.label ? `${probe.label}${probe.href ? ` (${scrubUrl(probe.href)})` : ""}` : params.ref || `(${params.x}, ${params.y})`;
+    return `hover ${target}`;
+  }
+  if (tool === "drag") {
+    const fromTarget =
+      probe?.fromLabel ||
+      params.from_ref ||
+      (params.from_x !== undefined && params.from_y !== undefined
+        ? `(${params.from_x}, ${params.from_y})`
+        : "source");
+    const toTarget =
+      probe?.toLabel ||
+      params.to_ref ||
+      (params.to_x !== undefined && params.to_y !== undefined
+        ? `(${params.to_x}, ${params.to_y})`
+        : "target");
+    return `drag ${fromTarget} -> ${toTarget}`;
+  }
+  if (tool === "wait") {
+    const secs = params.seconds !== undefined ? Number(params.seconds) : 1;
+    return `wait ${Number.isFinite(secs) ? secs : 1}s`;
+  }
+  if (tool === "zoom_screenshot") {
+    if (params.ref) return `zoom_screenshot ${params.ref}`;
+    if (params.x !== undefined && params.y !== undefined && params.width !== undefined && params.height !== undefined) {
+      return `zoom_screenshot (${params.x}, ${params.y}, ${params.width}x${params.height})`;
+    }
+    return "zoom_screenshot";
+  }
   if (tool === "press_key") {
     return `${(params.modifiers || []).join("+")}${params.modifiers?.length ? "+" : ""}${params.key}`;
   }
@@ -523,7 +832,7 @@ function summarizeParams(tool, params, probe = null) {
 
 async function handleRpcRequest(msg, originSocket) {
   await settingsReady;
-  const { id, agent_id: rawAgent, tool, params = {} } = msg;
+  const { id, agent_id: rawAgent, agent_meta: rawAgentMeta, tool, params = {} } = msg;
 
   const reply = (ok, resultOrError) => {
     if (ws !== originSocket || !originSocket || originSocket.readyState !== WebSocket.OPEN) return;
@@ -536,12 +845,12 @@ async function handleRpcRequest(msg, originSocket) {
     );
   };
 
-  if (!AGENTS[rawAgent]) {
-    reply(false, `Unknown agent_id '${rawAgent}'`);
+  if (!isValidAgentSlug(rawAgent)) {
+    reply(false, `Invalid agent_id '${rawAgent}'`);
     return;
   }
-  const agentId = rawAgent;
-  const agentMeta = AGENTS[agentId];
+  const agentId = rawAgent.trim().toLowerCase();
+  const agentMeta = resolveAgentMeta(agentId, rawAgentMeta);
 
   try {
     if (state.paused) {
@@ -556,7 +865,7 @@ async function handleRpcRequest(msg, originSocket) {
 
     // 1. Handle tabs_context (read-only list of agent's opted-in tabs)
     if (tool === "tabs_context") {
-      let tabs = await tabGroups.getAgentTabs(agentId, state.settings.blockedDomains);
+      let tabs = await tabGroups.getAgentTabs(agentId, state.settings.blockedDomains, agentMeta);
       if (tabs.length === 0 && params.create_if_empty) {
         const policy = evaluateActionPolicy({
           tool: "tabs_create",
@@ -585,8 +894,8 @@ async function handleRpcRequest(msg, originSocket) {
           });
           if (!outcome.approved) throw new Error(outcome.reason || "Denied by user");
         }
-        await tabGroups.createBackgroundTab(agentId, "about:blank", lastNormalWindowId);
-        tabs = await tabGroups.getAgentTabs(agentId, state.settings.blockedDomains);
+        await tabGroups.createBackgroundTab(agentId, "about:blank", lastNormalWindowId, agentMeta);
+        tabs = await tabGroups.getAgentTabs(agentId, state.settings.blockedDomains, agentMeta);
         await pushStateToHub();
         await broadcastUiState();
       }
@@ -633,7 +942,7 @@ async function handleRpcRequest(msg, originSocket) {
           throw new Error(outcome.reason || "Action denied by user.");
         }
       }
-      const tab = await tabGroups.createBackgroundTab(agentId, targetUrl, lastNormalWindowId);
+      const tab = await tabGroups.createBackgroundTab(agentId, targetUrl, lastNormalWindowId, agentMeta);
       await pushStateToHub();
       await broadcastUiState();
       addAudit({ agent: agentId, tool, status: "ok", detail: `tab ${tab.id} (${scrubUrl(targetUrl)})` });
@@ -646,22 +955,44 @@ async function handleRpcRequest(msg, originSocket) {
     if (!Number.isInteger(tabId)) {
       throw new Error("Missing or invalid integer 'tab_id'. Call tabs_context first.");
     }
-    const tab = await tabGroups.assertTabOptedIn(agentId, tabId);
+    const tab = await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
     const currentUrl = tab.url || "";
 
     // Live DOM sensitivity probe BEFORE policy evaluation (prevents cold-cache/find_elements/x-y bypasses)
     let probe = { sensitive: false, label: "", href: "" };
     if (
-      ["click", "type_text", "form_input", "press_key"].includes(tool) &&
+      ["click", "hover", "drag", "type_text", "form_input", "press_key"].includes(tool) &&
       !isBlankOrNewTabUrl(currentUrl) &&
       checkUrlAllowed(currentUrl, state.settings.blockedDomains).allowed
     ) {
-      probe = await cdp.probeSensitiveTarget(tabId, {
-        ref: params.ref,
-        x: tool === "click" ? params.x : undefined,
-        y: tool === "click" ? params.y : undefined,
-        checkActive: (tool === "type_text" || tool === "press_key") && !params.ref,
-      });
+      if (tool === "drag") {
+        const [fromProbe, toProbe] = await Promise.all([
+          cdp.probeSensitiveTarget(tabId, {
+            ref: params.from_ref,
+            x: params.from_x,
+            y: params.from_y,
+          }),
+          cdp.probeSensitiveTarget(tabId, {
+            ref: params.to_ref,
+            x: params.to_x,
+            y: params.to_y,
+          }),
+        ]);
+        probe = {
+          sensitive: Boolean(fromProbe?.sensitive || toProbe?.sensitive),
+          label: [fromProbe?.label, toProbe?.label].filter(Boolean).join(" -> "),
+          href: fromProbe?.href || toProbe?.href || "",
+          fromLabel: fromProbe?.label || "",
+          toLabel: toProbe?.label || "",
+        };
+      } else {
+        probe = await cdp.probeSensitiveTarget(tabId, {
+          ref: params.ref,
+          x: tool === "click" || tool === "hover" ? params.x : undefined,
+          y: tool === "click" || tool === "hover" ? params.y : undefined,
+          checkActive: (tool === "type_text" || tool === "press_key") && !params.ref,
+        });
+      }
     }
 
     const policy = evaluateActionPolicy({
@@ -734,7 +1065,7 @@ async function handleRpcRequest(msg, originSocket) {
       if (state.paused) throw new Error("Paused by Kill Switch.");
 
       // TOCTOU defense: re-verify opt-in and live tab URL RIGHT before execution
-      const freshTab = await tabGroups.assertTabOptedIn(agentId, tabId);
+      const freshTab = await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
       const freshUrl = freshTab.url || "";
       const allowBlankFresh =
         tool === "tabs_close" || (tool === "navigate" && isBlankOrNewTabUrl(freshUrl));
@@ -743,6 +1074,7 @@ async function handleRpcRequest(msg, originSocket) {
         if (!freshCheck.allowed) {
           await cdp.detachTab(tabId);
           cdp.clearTabBuffers(tabId);
+          await clearOverlayState(tabId, { notify: "clear" });
           throw new Error(`Aborted before execution: tab navigated to blocked URL (${freshCheck.reason}).`);
         }
       }
@@ -756,14 +1088,11 @@ async function handleRpcRequest(msg, originSocket) {
         }
       }
 
-      await cdp.notifyOverlay(tabId, {
-        type: "overlay:busy",
-        agent: agentMeta,
-        action: `${agentMeta.name}: ${tool}`,
-      });
+      await markOverlayBusy(tabId, agentMeta, `${agentMeta.name}: ${tool}`);
       try {
         switch (tool) {
           case "tabs_close":
+            await clearOverlayState(tabId, { notify: "none" });
             await cdp.detachTab(tabId);
             cdp.clearTabBuffers(tabId);
             await chrome.tabs.remove(tabId);
@@ -778,6 +1107,8 @@ async function handleRpcRequest(msg, originSocket) {
             return await cdp.findElements(tabId, params.query);
           case "screenshot":
             return await cdp.screenshot(tabId, params);
+          case "zoom_screenshot":
+            return await cdp.zoomScreenshot(tabId, params);
           case "navigate":
             return await cdp.navigate(tabId, agentMeta, {
               ...params,
@@ -785,6 +1116,12 @@ async function handleRpcRequest(msg, originSocket) {
             });
           case "click":
             return await cdp.click(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive });
+          case "hover":
+            return await cdp.hover(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive });
+          case "drag":
+            return await cdp.drag(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive });
+          case "wait":
+            return await cdp.wait(tabId, params);
           case "type_text":
             return await cdp.typeText(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive });
           case "press_key":
@@ -805,7 +1142,7 @@ async function handleRpcRequest(msg, originSocket) {
             throw new Error(`Unsupported tool '${tool}'`);
         }
       } finally {
-        await cdp.notifyOverlay(tabId, { type: "overlay:idle", agent: agentMeta });
+        scheduleOverlayIdle(tabId, agentMeta);
       }
     });
 
@@ -835,14 +1172,14 @@ function scheduleTabSync() {
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   await settingsReady;
-  if (cdp.attachedTabs.has(tabId)) {
-    // 1. If attached tab navigates onto a blocked domain or internal scheme -> immediately detach & purge!
+  if (cdp.attachedTabs.has(tabId) || activeOverlays.has(tabId)) {
+    // 1. If attached/active tab navigates onto a blocked domain or internal scheme -> immediately detach & purge!
     if (changeInfo.url && !isBlankOrNewTabUrl(changeInfo.url)) {
       const check = checkUrlAllowed(changeInfo.url, state.settings.blockedDomains);
       if (!check.allowed) {
         await cdp.detachTab(tabId);
         cdp.clearTabBuffers(tabId);
-        await cdp.notifyOverlay(tabId, { type: "overlay:clear" });
+        await clearOverlayState(tabId, { notify: "clear" });
         addAudit({
           agent: "system",
           tool: "watchdog",
@@ -853,12 +1190,28 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     }
     // 2. If user manually dragged tab out of its agent Tab Group -> immediately detach & purge!
     if (changeInfo.groupId !== undefined) {
-      const stillOpted = await tabGroups.isTabOptedInAnyAgent(tabId);
+      const stillOpted = await tabGroups.isTabOptedInAnyAgent(tabId, getLiveAgentIds());
       if (!stillOpted) {
         await cdp.detachTab(tabId);
         cdp.clearTabBuffers(tabId);
-        await cdp.notifyOverlay(tabId, { type: "overlay:clear" });
+        await clearOverlayState(tabId, { notify: "clear" });
       }
+    }
+  }
+  // 3. Auto-reattach live overlay smoothly after page reload / navigation completes
+  if (changeInfo.status === "complete" && activeOverlays.has(tabId) && !state.paused) {
+    const url = tab?.url || "";
+    if (url && !isBlankOrNewTabUrl(url) && checkUrlAllowed(url, state.settings.blockedDomains).allowed) {
+      const entry = activeOverlays.get(tabId);
+      if (entry) {
+        await cdp.notifyOverlay(tabId, {
+          type: "overlay:busy",
+          agent: entry.agentMeta,
+          action: entry.action,
+        });
+      }
+    } else {
+      await clearOverlayState(tabId, { notify: "clear" });
     }
   }
   if (changeInfo.groupId !== undefined || changeInfo.title !== undefined || changeInfo.url !== undefined) {
@@ -866,7 +1219,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   }
 });
 
-chrome.tabs.onRemoved.addListener(scheduleTabSync);
+chrome.tabs.onRemoved.addListener((tabId) => {
+  clearOverlayState(tabId, { notify: "none" });
+  scheduleTabSync();
+});
 chrome.tabs.onAttached?.addListener(scheduleTabSync);
 chrome.tabs.onDetached?.addListener(scheduleTabSync);
 if (chrome.tabGroups?.onUpdated) {
@@ -928,6 +1284,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
 
+      case "ui:set_agent_color": {
+        if (!isValidAgentSlug(msg.agentId)) {
+          sendResponse({ ok: false, error: "Invalid agentId." });
+          return;
+        }
+        const agentId = msg.agentId.trim().toLowerCase();
+        const isReset = msg.colorId === null;
+        let swatch = null;
+        if (!isReset) {
+          swatch = getColorSwatch(msg.colorId);
+          if (!swatch) {
+            sendResponse({ ok: false, error: "Invalid colorId." });
+            return;
+          }
+        }
+        const nextAgentColors = { ...sanitizeAgentColors(state.settings.agentColors) };
+        if (isReset) {
+          delete nextAgentColors[agentId];
+        } else {
+          nextAgentColors[agentId] = swatch.id;
+        }
+        state.settings = { ...state.settings, agentColors: nextAgentColors };
+        await chrome.storage.local.set({ cthru_settings: state.settings });
+        syncAgentsWithColorOverrides();
+        const agentMeta = resolveAgentMeta(agentId);
+        await tabGroups.updateAgentColor(agentId, agentMeta.chromeColor);
+        await broadcastUiState();
+        sendResponse({ ok: true, agent: agentMeta });
+        return;
+      }
+
       case "ui:connect":
         await saveSettings({ autoConnect: true });
         await connectToHub({ reconnect: Boolean(msg.reconnect) });
@@ -964,8 +1351,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return;
           }
         }
-        const agentId = AGENTS[msg.agentId] ? msg.agentId : "antigravity";
-        await tabGroups.attachTab(agentId, active.id);
+        const fallbackId = state.agents[0]?.id || "antigravity";
+        const agentId = isValidAgentSlug(msg.agentId)
+          ? msg.agentId.trim().toLowerCase()
+          : fallbackId;
+        const agentMeta = resolveAgentMeta(agentId);
+        await tabGroups.attachTab(agentId, active.id, agentMeta);
         await pushStateToHub();
         await broadcastUiState();
         addAudit({
@@ -981,7 +1372,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case "ui:detach_tab":
         await cdp.detachTab(msg.tabId);
         cdp.clearTabBuffers(msg.tabId);
-        await cdp.notifyOverlay(msg.tabId, { type: "overlay:clear" });
+        await clearOverlayState(msg.tabId, { notify: "clear" });
         await tabGroups.detachTab(msg.tabId);
         await pushStateToHub();
         await broadcastUiState();
@@ -1018,10 +1409,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, error: `Element picker blocked on this page: ${check.reason}` });
           return;
         }
+        const fallbackId = state.agents[0]?.id || "antigravity";
+        const pickerAgentId = isValidAgentSlug(msg.agentId)
+          ? msg.agentId.trim().toLowerCase()
+          : fallbackId;
+        const pickerAgentMeta = resolveAgentMeta(pickerAgentId);
         try {
           await chrome.tabs.sendMessage(active.id, {
             type: "overlay:start_picker",
-            agent: AGENTS[msg.agentId] || AGENTS.antigravity,
+            agent: pickerAgentMeta,
           });
           sendResponse({ ok: true });
         } catch {
@@ -1044,7 +1440,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: true });
         return;
 
-      case "ui:chat_send":
+      case "ui:get_chat_history": {
+        const historyObj = {};
+        for (const [aid, entries] of chatHistoryByAgent.entries()) {
+          historyObj[aid] = entries;
+        }
+        const activeObj = {};
+        for (const [aid, reqId] of activeChatRequests.entries()) {
+          activeObj[aid] = reqId;
+        }
+        sendResponse({ ok: true, history: historyObj, activeRequests: activeObj });
+        return;
+      }
+
+      case "ui:chat_send": {
         if (!ws || ws.readyState !== WebSocket.OPEN) {
           sendResponse({ ok: false, error: "Not connected to Pi Hub." });
           return;
@@ -1053,35 +1462,75 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, error: "Side-panel chat is disabled for this device on the Pi." });
           return;
         }
+        const chatAgentId = isValidAgentSlug(msg.agentId)
+          ? msg.agentId.trim().toLowerCase()
+          : state.agents[0]?.id || "antigravity";
+        const chatAgentMeta = resolveAgentMeta(chatAgentId);
+        activeChatAgents.add(chatAgentId);
+        activeChatRequests.set(chatAgentId, msg.requestId);
+        const bgHist = getBgChatHistory(chatAgentId);
+        bgHist.push(
+          { role: "user", text: String(msg.message || "") },
+          { role: "assistant", text: "", tools: [], requestId: msg.requestId }
+        );
+        if (bgHist.length > MAX_CHAT_HISTORY_PER_AGENT) {
+          bgHist.splice(0, bgHist.length - MAX_CHAT_HISTORY_PER_AGENT);
+        }
+        scheduleChatHistoryPersist(true);
         ws.send(
           JSON.stringify({
             type: "chat_send",
             request_id: msg.requestId,
-            agent_id: msg.agentId,
+            agent_id: chatAgentId,
             message: msg.message,
             attached_tabs: await tabGroups.getAgentTabs(
-              msg.agentId,
-              state.settings.blockedDomains
+              chatAgentId,
+              state.settings.blockedDomains,
+              chatAgentMeta
             ),
             picked_element: msg.pickedElement || null,
           })
         );
         sendResponse({ ok: true });
         return;
+      }
 
       case "ui:chat_cancel":
+        if (msg.agentId && isValidAgentSlug(msg.agentId)) {
+          const aid = msg.agentId.trim().toLowerCase();
+          activeChatAgents.delete(aid);
+          activeChatRequests.delete(aid);
+          for (const [tid, entry] of Array.from(activeOverlays.entries())) {
+            if (entry.agentMeta?.id === aid) {
+              clearOverlayState(tid, { notify: "idle" });
+            }
+          }
+        } else {
+          activeChatAgents.clear();
+          activeChatRequests.clear();
+          clearAllActiveOverlays("idle");
+        }
+        scheduleChatHistoryPersist(true);
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "chat_cancel", session_id: msg.sessionId || "" }));
         }
         sendResponse({ ok: true });
         return;
 
-      case "ui:chat_reset":
+      case "ui:chat_reset": {
+        const resetAgentId = isValidAgentSlug(msg.agentId)
+          ? msg.agentId.trim().toLowerCase()
+          : state.agents[0]?.id || "antigravity";
+        activeChatAgents.delete(resetAgentId);
+        activeChatRequests.delete(resetAgentId);
+        chatHistoryByAgent.set(resetAgentId, []);
+        scheduleChatHistoryPersist(true);
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "chat_reset", agent_id: msg.agentId }));
+          ws.send(JSON.stringify({ type: "chat_reset", agent_id: resetAgentId }));
         }
         sendResponse({ ok: true });
         return;
+      }
 
       default:
         sendResponse({ ok: false, error: "Unknown message type" });

@@ -8,126 +8,317 @@
 </head>
 <body>
   <div id="app" class="app">
-    <!-- Top Header -->
+    <!-- Minimal Top Bar (46px, borderless ghost controls) -->
     <header class="topbar">
-      <div class="brand">
-        <span id="statusDot" class="status-dot disconnected" title="Disconnected"></span>
-        <div class="brand-meta">
-          <strong id="deviceLabel">C-Thru Pane</strong>
-          <span id="statusText" class="status-text">Disconnected</span>
-        </div>
+      <div class="topbar-left">
+        <button
+          id="agentSwitcherBtn"
+          class="ghost-btn agent-switcher"
+          type="button"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-controls="agentPopover"
+          title="Switch active agent"
+        >
+          <span id="activeAgentDot" class="agent-dot"></span>
+          <span id="activeAgentName" class="agent-switcher-name">Antigravity</span>
+          <span id="activeAgentTabCount" class="agent-tab-count hidden" aria-label="Attached tabs">0</span>
+          <svg class="icon icon-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="6 9 12 15 18 9"></polyline>
+          </svg>
+        </button>
       </div>
-      <div class="topbar-actions">
-        <button id="killBtn" class="btn btn-kill" type="button" title="Immediately pause all agents and detach debugger">Pause All</button>
-        <button id="connectQuickBtn" class="btn btn-ghost" type="button">Connect</button>
+
+      <div class="topbar-right">
+        <button
+          id="resetChatBtn"
+          class="icon-btn"
+          type="button"
+          aria-label="New chat"
+          title="New chat"
+        >
+          <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="12" y1="5" x2="12" y2="19"></line>
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+        </button>
+
+        <button
+          id="killBtn"
+          class="icon-btn kill-btn"
+          type="button"
+          aria-pressed="false"
+          aria-label="Pause all agents"
+          title="Pause all agents and detach debugger"
+        >
+          <svg id="killIconPause" class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="6" y="5" width="4" height="14" rx="1"></rect>
+            <rect x="14" y="5" width="4" height="14" rx="1"></rect>
+          </svg>
+          <svg id="killIconPlay" class="icon hidden" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="6 4 20 12 6 20 6 4"></polygon>
+          </svg>
+          <span id="killLabel" class="kill-label hidden">Resume</span>
+        </button>
+
+        <button
+          id="drawerNavBtn"
+          class="icon-btn settings-nav-btn"
+          type="button"
+          aria-label="Settings and Activity"
+          aria-pressed="false"
+          title="Settings &amp; Activity"
+        >
+          <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span id="statusDot" class="conn-dot disconnected" aria-hidden="true"></span>
+        </button>
       </div>
     </header>
 
-    <!-- Safety Mode Banner -->
-    <div class="mode-strip">
-      <span id="modeBadge" class="mode-pill">Work Strict</span>
-      <span id="errorBanner" class="error-inline hidden" role="alert" aria-live="polite"></span>
+    <!-- Dismissible Error Banner (zero height when no error) -->
+    <div id="errorToast" class="error-toast hidden" role="alert" aria-live="polite">
+      <span id="errorBannerText" class="error-toast-text"></span>
+      <button id="errorDismissBtn" class="icon-btn icon-btn-sm" type="button" aria-label="Dismiss error" title="Dismiss">
+        <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
     </div>
 
-    <!-- Pending Approvals Queue (pinned above everything) -->
-    <section id="approvalsSection" class="approvals hidden" aria-label="Pending Approvals" aria-live="assertive"></section>
-
-    <!-- Agent Switcher -->
-    <nav class="agent-bar" id="agentBar" aria-label="Select Agent"></nav>
-
-    <!-- Attached Tabs for Active Agent -->
-    <section class="tabs-bar" aria-label="Opted-In Tabs">
-      <div class="tabs-header">
-        <span class="section-label">Opted-In Tabs</span>
-        <div class="tabs-actions">
-          <button id="attachTabBtn" class="btn btn-sm btn-accent" type="button">+ Attach Tab</button>
-          <button id="pickElemBtn" class="btn btn-sm btn-ghost" type="button" title="Click an element on the active page to ask about it">Pick Element</button>
-        </div>
-      </div>
-      <div id="attachedTabsList" class="tab-chips"></div>
-    </section>
-
-    <!-- View Navigation -->
-    <div class="view-tabs" role="tablist" aria-label="Views">
-      <button class="view-tab active" data-view="chat" role="tab" aria-selected="true" type="button">Chat</button>
-      <button class="view-tab" data-view="audit" role="tab" aria-selected="false" type="button">Audit Log</button>
-      <button class="view-tab" data-view="settings" role="tab" aria-selected="false" type="button">Settings</button>
-    </div>
-
-    <!-- Main Content Container -->
-    <main class="view-container" style="display:flex;flex:1;min-height:0;overflow:hidden;">
-      <!-- View 1: Chat -->
-      <section id="view-chat" class="view active" role="tabpanel">
+    <!-- Main View Container -->
+    <main class="view-container">
+      <!-- View 1: Chat Workspace (Default) -->
+      <section id="view-chat" class="view active" aria-label="Chat Workspace">
         <div id="chatMessages" class="chat-messages"></div>
-        <div id="pickedChipWrap" class="picked-chip-wrap hidden"></div>
-        <form id="chatForm" class="chat-composer">
-          <textarea id="chatInput" rows="2" aria-label="Message to selected agent" placeholder="Ask this agent to help with your attached tabs..."></textarea>
-          <div class="composer-row">
-            <button id="resetChatBtn" class="btn btn-sm btn-ghost" type="button">New Chat</button>
-            <div class="composer-right">
-              <button id="cancelChatBtn" class="btn btn-sm btn-danger hidden" type="button">Stop</button>
-              <button id="sendChatBtn" class="btn btn-sm btn-accent" type="submit">Send</button>
-            </div>
+
+        <!-- Floating Approval Sheet (rendered only when pending) -->
+        <section
+          id="approvalsSection"
+          class="approval-dock hidden"
+          aria-label="Pending Approvals"
+          aria-live="assertive"
+        ></section>
+
+        <!-- Minimal Floating Composer -->
+        <div class="composer-dock">
+          <!-- Quiet Floating Context Chips (hidden completely when empty) -->
+          <div id="contextBar" class="context-bar hidden" aria-label="Attached context">
+            <div id="attachedTabsList" class="context-chips"></div>
+            <div id="pickedChipWrap" class="context-chips hidden"></div>
           </div>
-        </form>
+
+          <form id="chatForm" class="composer-shell">
+            <textarea
+              id="chatInput"
+              rows="1"
+              aria-label="Message to selected agent"
+              placeholder="Message Antigravity..."
+            ></textarea>
+
+            <div class="composer-footer">
+              <div class="composer-left">
+                <button
+                  id="attachTabBtn"
+                  class="icon-btn icon-btn-sm"
+                  type="button"
+                  aria-label="Attach current tab"
+                  title="Attach active browser tab to this agent"
+                >
+                  <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="12" y1="5" x2="12" y2="19"></line>
+                    <line x1="5" y1="12" x2="19" y2="12"></line>
+                  </svg>
+                </button>
+
+                <button
+                  id="pickElemBtn"
+                  class="icon-btn icon-btn-sm"
+                  type="button"
+                  aria-label="Pick element on page"
+                  title="Pick an element on the active page"
+                >
+                  <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="7"></circle>
+                    <line x1="12" y1="2" x2="12" y2="5"></line>
+                    <line x1="12" y1="19" x2="12" y2="22"></line>
+                    <line x1="2" y1="12" x2="5" y2="12"></line>
+                    <line x1="19" y1="12" x2="22" y2="12"></line>
+                  </svg>
+                </button>
+
+                <button
+                  id="modeBadgeBtn"
+                  class="mode-text-btn"
+                  type="button"
+                  title="Safety mode — click to configure"
+                >
+                  <span id="modeBadge">Strict</span>
+                </button>
+              </div>
+
+              <div class="composer-right">
+                <button
+                  id="cancelChatBtn"
+                  class="circle-action-btn stop-btn hidden"
+                  type="button"
+                  aria-label="Stop response"
+                  title="Stop response"
+                >
+                  <svg class="icon" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true">
+                    <rect x="5" y="5" width="14" height="14" rx="2"></rect>
+                  </svg>
+                </button>
+
+                <button
+                  id="sendChatBtn"
+                  class="circle-action-btn send-btn"
+                  type="submit"
+                  aria-label="Send message"
+                  title="Send message"
+                >
+                  <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="12" y1="19" x2="12" y2="5"></line>
+                    <polyline points="5 12 12 5 19 12"></polyline>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
       </section>
 
-      <!-- View 2: Audit Log -->
-      <section id="view-audit" class="view" role="tabpanel">
-        <div id="auditList" class="audit-list"></div>
-      </section>
+      <!-- View 2: Settings & Activity Drawer -->
+      <section id="view-drawer" class="view" aria-label="Settings and Activity">
+        <div class="drawer-header">
+          <button id="drawerBackBtn" class="ghost-btn back-btn" type="button">
+            <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="19" y1="12" x2="5" y2="12"></line>
+              <polyline points="12 19 5 12 12 5"></polyline>
+            </svg>
+            <span>Back</span>
+          </button>
 
-      <!-- View 3: Settings & Security -->
-      <section id="view-settings" class="view" role="tabpanel">
-        <form id="settingsForm" class="settings-form">
-          <label class="field">
-            <span>Pi Hub WebSocket URL (Tailscale WSS)</span>
-            <input id="hubUrlInput" type="url" placeholder="wss://pi.your-tailnet.ts.net:8765/ws" autocomplete="off">
-            <small class="hint">Remote hosts must use wss://. Only localhost allows ws://.</small>
-          </label>
-
-          <label class="field">
-            <span>Device Name</span>
-            <input id="deviceIdInput" type="text" placeholder="home-vivaldi or work-chrome" autocomplete="off">
-          </label>
-
-          <label class="field">
-            <span>Pairing Token <em id="tokenSavedHint" class="saved-hint"></em></span>
-            <input id="tokenInput" type="password" placeholder="Paste token from: cthru pair &lt;device&gt;" autocomplete="off">
-          </label>
-
-          <label class="field">
-            <span>Safety Mode (for this browser)</span>
-            <select id="safetyModeSelect">
-              <option value="work_strict">Work Strict — Prompt every action; JS eval disabled</option>
-              <option value="home_balanced">Home Balanced — Prompt once/domain; JS eval &amp; cross-origin ask</option>
-              <option value="read_only">Read-Only — Inspection only; all clicks/typing blocked</option>
-            </select>
-          </label>
-
-          <label class="field">
-            <span>Extra Blocked Domains (one per line)</span>
-            <textarea id="blockedDomainsInput" rows="3" placeholder="mybank.com&#10;admin.company.internal"></textarea>
-            <small class="hint">chrome://, extension pages, and major password managers are always blocked.</small>
-          </label>
-
-          <div class="settings-actions">
-            <button class="btn btn-accent" type="submit">Save Settings</button>
-            <button id="connectBtn" class="btn btn-ok" type="button">Connect</button>
-            <button id="disconnectBtn" class="btn btn-ghost" type="button">Disconnect</button>
-          </div>
-
-          <div class="session-domains">
-            <div class="tabs-header">
-              <span class="section-label">Session-Approved Domains</span>
-              <button id="clearDomainsBtn" class="btn btn-sm btn-ghost" type="button">Clear All</button>
+          <div class="drawer-header-right">
+            <button id="approvalJumpBtn" class="approval-jump-btn hidden" type="button"></button>
+            <div class="segmented" role="tablist" aria-label="Drawer sections">
+              <button
+                id="tabSettingsBtn"
+                class="segmented-btn active"
+                type="button"
+                role="tab"
+                aria-selected="true"
+                aria-controls="pane-settings"
+              >Settings</button>
+              <button
+                id="tabActivityBtn"
+                class="segmented-btn"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                aria-controls="pane-activity"
+              >Activity</button>
             </div>
-            <div id="approvedDomainsList" class="tab-chips"></div>
           </div>
-        </form>
+        </div>
+
+        <!-- Settings Pane (flat hairline-separated sections, zero nested cards) -->
+        <div id="pane-settings" class="drawer-pane active" role="tabpanel" aria-labelledby="tabSettingsBtn">
+          <form id="settingsForm" class="settings-form">
+            <section class="flat-section">
+              <div class="section-head">
+                <h2 class="section-title">Hub Connection</h2>
+                <span id="settingsConnBadge" class="conn-badge disconnected">
+                  <span class="conn-badge-dot" aria-hidden="true"></span>
+                  <span id="settingsConnMeta">Offline</span>
+                </span>
+              </div>
+
+              <label class="field">
+                <span class="field-label">Hub WebSocket URL</span>
+                <input id="hubUrlInput" type="url" placeholder="wss://pi.your-tailnet.ts.net:8765/ws" autocomplete="off">
+                <small class="hint">Remote hosts must use wss://. Localhost allows ws://.</small>
+              </label>
+
+              <label class="field">
+                <span class="field-label">Device Name</span>
+                <input id="deviceIdInput" type="text" placeholder="home-chrome or work-vivaldi" autocomplete="off">
+              </label>
+
+              <label class="field">
+                <span class="field-label">Pairing Token <em id="tokenSavedHint" class="saved-hint"></em></span>
+                <input id="tokenInput" type="password" placeholder="Paste token from: cthru pair &lt;device&gt;" autocomplete="off">
+              </label>
+
+              <div class="settings-actions">
+                <button id="connectBtn" class="btn btn-primary" type="button">Connect</button>
+                <button id="disconnectBtn" class="btn btn-danger-soft hidden" type="button">Disconnect</button>
+                <button class="btn btn-secondary" type="submit">Save</button>
+              </div>
+            </section>
+
+            <section class="flat-section">
+              <div class="section-head">
+                <h2 class="section-title">Safety &amp; Guardrails</h2>
+              </div>
+
+              <label class="field">
+                <span class="field-label">Safety Mode</span>
+                <select id="safetyModeSelect">
+                  <option value="work_strict">Work Strict — Prompt every action; JS eval disabled</option>
+                  <option value="home_balanced">Home Balanced — Prompt once/domain; JS eval asks</option>
+                  <option value="read_only">Read-Only — Inspection only; all clicks/typing blocked</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span class="field-label">Extra Blocked Domains</span>
+                <textarea id="blockedDomainsInput" rows="3" placeholder="mybank.com&#10;admin.company.internal"></textarea>
+                <small class="hint">One per line. Browser internals and password managers are always blocked.</small>
+              </label>
+
+              <div class="sub-block">
+                <div class="sub-block-head">
+                  <span class="field-label">Session-Approved Domains</span>
+                  <button id="clearDomainsBtn" class="text-action-btn" type="button">Clear</button>
+                </div>
+                <div id="approvedDomainsList" class="domain-chips"></div>
+              </div>
+            </section>
+
+            <section class="flat-section">
+              <div class="section-head">
+                <h2 class="section-title">Agent Colors</h2>
+              </div>
+              <div id="agentColorsList" class="agent-colors-list" role="list"></div>
+            </section>
+          </form>
+        </div>
+
+        <!-- Activity Pane (flat hairline-separated rows) -->
+        <div id="pane-activity" class="drawer-pane" role="tabpanel" aria-labelledby="tabActivityBtn">
+          <div class="activity-bar">
+            <span class="section-title">Recent Actions</span>
+            <span id="auditCount" class="section-meta">0 events</span>
+          </div>
+          <div id="auditList" class="audit-list"></div>
+        </div>
       </section>
     </main>
+
+    <!-- Floating Agent Switcher Popover (position: fixed to escape overflow) -->
+    <div id="agentPopover" class="agent-popover hidden" role="listbox" aria-label="Select Agent">
+      <div class="popover-header">
+        <span>Agents</span>
+        <span id="agentPopoverCount" class="popover-count">4</span>
+      </div>
+      <div id="agentPopoverList" class="popover-list"></div>
+    </div>
   </div>
+
   <script type="module" src="sidepanel.js"></script>
 </body>
 </html>

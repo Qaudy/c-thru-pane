@@ -25,12 +25,14 @@ from typing import Any
 
 from aiohttp import web
 
+from .agents import ADAPTER_BINARIES, CHAT_ADAPTERS, discover_agents, resolve_agent_spec
 from .config import ConfigStore
 from .hub import BridgeHub
 from .security import (
     frame_untrusted_browser_data,
     normalize_agent_id,
     scrub_url_secrets,
+    validate_profile_name,
     validate_session_id,
 )
 
@@ -39,18 +41,15 @@ logger = logging.getLogger("c_thru_pane.chat")
 SUBPROC_LINE_LIMIT = 8 * 1024 * 1024  # 8 MiB
 MAX_STDERR_BYTES = 32 * 1024
 
-BINARY_NAMES: dict[str, str] = {
-    "antigravity": "agy",
-    "claude": "claude",
-    "codex": "codex",
-    "hermes": "hermes",
-}
+BINARY_NAMES: dict[str, str] = dict(ADAPTER_BINARIES)
 
 
-def resolve_agent_binary(agent_id: str) -> str | None:
-    """Resolve an allowlisted agent CLI binary from ~/.local/bin or PATH."""
-    clean = normalize_agent_id(agent_id)
-    binary = BINARY_NAMES[clean]
+def resolve_agent_binary(agent_or_adapter: str) -> str | None:
+    """Resolve an allowlisted adapter CLI binary from ~/.local/bin or PATH (never arbitrary paths)."""
+    clean = normalize_agent_id(agent_or_adapter)
+    binary = BINARY_NAMES.get(clean)
+    if not binary:
+        return None
     local_candidate = Path.home() / ".local" / "bin" / binary
     if local_candidate.exists() and os.access(local_candidate, os.X_OK):
         return str(local_candidate)
@@ -152,12 +151,16 @@ def build_agent_argv(
     *,
     mcp_config_path: Path | None = None,
     session_id: str | None = None,
+    adapter: str | None = None,
+    profile: str | None = None,
 ) -> list[str]:
-    """Construct a safe argv list (never a shell string) with validated session IDs."""
-    clean = normalize_agent_id(agent_id)
+    """Construct a safe argv list (never a shell string) with validated session IDs & Hermes profiles."""
+    eff_adapter = (adapter or normalize_agent_id(agent_id)).strip().lower()
+    if eff_adapter not in CHAT_ADAPTERS:
+        raise ValueError(f"Unsupported chat adapter '{eff_adapter}' for agent '{agent_id}'")
     safe_sid = validate_session_id(session_id)
 
-    if clean == "claude":
+    if eff_adapter == "claude":
         argv = [
             binary,
             "-p",
@@ -174,29 +177,33 @@ def build_agent_argv(
             argv.extend(["--resume", safe_sid])
         return argv
 
-    if clean == "antigravity":
+    if eff_adapter == "antigravity":
         argv = [binary, "-p", prompt, "--output-format", "stream-json"]
         if safe_sid:
             argv.extend(["--conversation", safe_sid])
         return argv
 
-    if clean == "codex":
+    if eff_adapter == "codex":
         if safe_sid:
             return [binary, "exec", "resume", safe_sid, "--json", "--", prompt]
         return [binary, "exec", "--json", "--", prompt]
 
-    if clean == "hermes":
-        return [binary, "chat", "-q", prompt]
+    if eff_adapter == "hermes":
+        argv = [binary]
+        if profile:
+            safe_profile = validate_profile_name(profile)
+            argv.extend(["-p", safe_profile])
+        argv.extend(["chat", "--format", "stream-json", "--source", "tool"])
+        if safe_sid:
+            argv.extend(["--resume", safe_sid])
+        argv.extend(["-q", prompt])
+        return argv
 
     raise ValueError(f"Unsupported agent '{agent_id}'")
 
 
 def parse_stream_line(agent_id: str, line: str) -> dict[str, Any]:
     """Extract normalized {delta, tool, session_id} fields from one CLI stdout line."""
-    # Hermes emits plain text; never drop valid JSON printed by Hermes
-    if agent_id == "hermes":
-        return {"delta": line}
-
     stripped = line.strip()
     if not stripped:
         return {}
@@ -218,6 +225,18 @@ def parse_stream_line(agent_id: str, line: str) -> dict[str, Any]:
         out["session_id"] = sid
 
     ev_type = obj.get("type")
+
+    # Hermes stream-json shapes: system/init, text, tool_use, tool_result, result
+    if ev_type == "text" and isinstance(obj.get("text"), str):
+        out["delta"] = obj["text"]
+        return out
+
+    if ev_type == "tool_use" and isinstance(obj.get("name"), str):
+        out["tool"] = obj["name"]
+        return out
+
+    if ev_type in {"system", "tool_result"}:
+        return out
 
     if ev_type == "stream_event":
         inner = obj.get("event") or {}
@@ -243,8 +262,9 @@ def parse_stream_line(agent_id: str, line: str) -> dict[str, Any]:
         return out
 
     if ev_type == "result":
-        if isinstance(obj.get("result"), str) and obj["result"]:
-            out["final_text"] = obj["result"]
+        final = obj.get("result") if isinstance(obj.get("result"), str) else obj.get("text")
+        if isinstance(final, str) and final:
+            out["final_text"] = final
         return out
 
     if ev_type == "item.completed":
@@ -380,18 +400,35 @@ class AgentChatRunner:
                 await self._send_event(ws, request_id, "error", error=str(exc))
                 return
 
-            binary = resolve_agent_binary(agent_id)
+            if self.hub is not None:
+                spec = self.hub.get_agent_spec(agent_id)
+            else:
+                spec = resolve_agent_spec(agent_id, discover_agents(self.store))
+
+            if spec.adapter not in CHAT_ADAPTERS:
+                await self._send_event(
+                    ws,
+                    request_id,
+                    "error",
+                    error=(
+                        f"Agent '{spec.id}' uses the '{spec.adapter}' adapter and does not support "
+                        f"side-panel chat. Connect it over MCP instead (`cthru stdio --agent {spec.id}`)."
+                    ),
+                )
+                return
+
+            binary = resolve_agent_binary(spec.adapter)
             if not binary:
                 await self._send_event(
                     ws,
                     request_id,
                     "error",
-                    error=f"CLI for '{agent_id}' ({BINARY_NAMES[agent_id]}) was not found on the Pi.",
+                    error=f"CLI for '{spec.id}' ({BINARY_NAMES[spec.adapter]}) was not found on the Pi.",
                 )
                 return
 
             workspace = self.store.ensure_workspace(device_id, agent_id)
-            if agent_id == "claude":
+            if spec.adapter == "claude":
                 if self.hub is not None:
                     scoped_token = self.hub.issue_scoped_token(agent_id, device_id)
                 else:
@@ -418,6 +455,8 @@ class AgentChatRunner:
                 prompt,
                 mcp_config_path=mcp_cfg,
                 session_id=existing_sid,
+                adapter=spec.adapter,
+                profile=spec.profile,
             )
 
             env = os.environ.copy()
@@ -452,7 +491,7 @@ class AgentChatRunner:
                 if not raw_line:
                     break
                 line = raw_line.decode("utf-8", errors="replace")
-                parsed = parse_stream_line(agent_id, line)
+                parsed = parse_stream_line(spec.adapter, line)
                 if parsed.get("session_id"):
                     self._sessions[skey] = parsed["session_id"]
                 if parsed.get("tool"):
@@ -477,10 +516,11 @@ class AgentChatRunner:
                     ws,
                     request_id,
                     "error",
+                    agent_id=agent_id,
                     error=err_text or f"{agent_id} exited with code {rc}",
                 )
             else:
-                await self._send_event(ws, request_id, "done")
+                await self._send_event(ws, request_id, "done", agent_id=agent_id)
         except asyncio.CancelledError:
             if proc is not None:
                 await _terminate_process_group(proc)

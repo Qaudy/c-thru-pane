@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <defs>
+    <!-- Dark-graphite base gradient -->
+    <linearGradient id="bg16" x1="8" y1="0.5" x2="8" y2="15.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#222836"/>
+      <stop offset="100%" stop-color="#11141C"/>
+    </linearGradient>
+
+    <!-- Diagonal crystal sheen -->
+    <linearGradient id="sheen16" x1="1" y1="1" x2="9" y2="10" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Right-side pane tint -->
+    <linearGradient id="pane16" x1="10.5" y1="1" x2="15.5" y2="15" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#0EA5E9" stop-opacity="0.24"/>
+    </linearGradient>
+
+    <!-- Crisp glass outer rim over opaque graphite edge (clean on both dark and light toolbars) -->
+    <linearGradient id="rim16" x1="1" y1="0.5" x2="15" y2="15.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#CBD5E1" stop-opacity="0.88"/>
+      <stop offset="50%" stop-color="#60A5FA" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0.68"/>
+    </linearGradient>
+
+    <!-- Subtle glow behind cursor tip -->
+    <radialGradient id="glow16" cx="3.2" cy="3.6" r="4.2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.44"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+
+    <clipPath id="clip16">
+      <rect x="0.5" y="0.5" width="15" height="15" rx="3.5"/>
+    </clipPath>
+  </defs>
+
+  <!-- Opaque dark-graphite outer base so border is never washed out on light backgrounds -->
+  <rect x="0.5" y="0.5" width="15" height="15" rx="3.5" fill="url(#bg16)" stroke="#181D29" stroke-width="1"/>
+
+  <g clip-path="url(#clip16)">
+    <!-- Subtle under-glass cyan glow -->
+    <circle cx="3.2" cy="3.6" r="4.2" fill="url(#glow16)"/>
+
+    <!-- Diagonal glass reflection -->
+    <polygon points="0.5,0.5 8.5,0.5 0.5,9.5" fill="url(#sheen16)"/>
+
+    <!-- Right side-pane glass tint -->
+    <rect x="10.5" y="0.5" width="5" height="15" fill="url(#pane16)"/>
+
+    <!-- Pixel-snapped vertical divider at x=10.5 -->
+    <line x1="10.5" y1="0.5" x2="10.5" y2="15.5" stroke="#BAE6FD" stroke-opacity="0.78" stroke-width="1"/>
+
+    <!-- Crisp luminous side-pane status dot snapped to pixel center (13, 5) -->
+    <circle cx="13" cy="5" r="1.2" fill="#7DD3FC"/>
+  </g>
+
+  <!-- Crisp 1px luminous glass rim -->
+  <rect x="0.5" y="0.5" width="15" height="15" rx="3.5" stroke="url(#rim16)" stroke-width="1"/>
+
+  <!-- Subtle dark shadow behind pointer for contrast -->
+  <path d="M 2.8 3.1 L 4.0 12.1 L 5.9 9.7 L 8.7 8.9 Z" transform="translate(0.25, 0.75)" fill="#050810" fill-opacity="0.72"/>
+
+  <!-- Bold razor-sharp white pointer cursor with clean separation from divider -->
+  <path d="M 2.8 3.1 L 4.0 12.1 L 5.9 9.7 L 8.7 8.9 Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="0.35" stroke-linejoin="round"/>
+</svg>

@@ -1,29 +1,87 @@
-// C-Thru Pane Live Visual Overlay ("Seeing Them Walk") + Point & Ask Element Picker
+// C-Thru Pane Live Visual Overlay (Claude-in-Chrome-style top notch, soft edge frame,
+// Fitts's-law gliding agent-colored cursor with an anti-snooping action speech tag)
+// + Point & Ask Element Picker.
 // Mounted in a CLOSED Shadow DOM with pointer-events: none so:
-//   1. Webpage scripts cannot read, spoof, or click our Pause button.
+//   1. Webpage scripts cannot read, spoof, or click our Stop button.
 //   2. You can keep clicking, scrolling, and typing freely even on the same tab.
-//   3. Inactive HUD is visibility:hidden so it NEVER hijacks bottom-right webpage clicks.
+//   3. Inactive controls stay visibility: hidden so they never hijack webpage clicks.
+// The cursor's action label is painted with CSS `content: attr(data-label)` — it is never a
+// DOM text node, so the page's find-in-page (Ctrl+F) and text scrapers cannot see it.
+// No innerHTML anywhere: every node is built with createElement / createElementNS.
 
 (() => {
   if (window.__cthruOverlayInstalled) return;
   window.__cthruOverlayInstalled = true;
 
+  const IDLE_HOLD_MS = 2200;
+  const SHOT_RESTORE_FAILSAFE_MS = 5000;
+
+  // --- Cursor motion tuning (Fitts's law + human wrist sweep) ---
+  const MOVE_MIN_MS = 140;
+  const MOVE_MAX_MS = 380;
+  const FITTS_A_MS = 80; // intercept
+  const FITTS_B_MS = 70; // slope per bit of difficulty
+  const FITTS_TARGET_W = 24; // effective target width in px
+  const SNAP_DIST_PX = 0.5;
+  const BOW_RATIO = 0.1; // lateral bow up to 10% of distance...
+  const BOW_MAX_PX = 30; // ...capped at 30px
+  const OVERSHOOT_RATIO = 0.03; // ~3% overshoot...
+  const OVERSHOOT_MAX_PX = 4; // ...max 4px
+  const MAIN_END = 0.8; // main move finishes at 80% of the timeline
+  const CORR_START = 0.66; // correction runs 66% -> 100% (overlapping the main move)
+  const KEYFRAMES = 16;
+  const TILT_MAX_DEG = 9;
+  const TILT_VEL_SCALE = 1.1; // px/ms of sideways velocity that reaches ~76% of max tilt
+  const EDGE_MARGIN_PX = 4;
+  const REST_X = 18;
+  const REST_FROM_BOTTOM = 35;
+  const RING_MS = 650;
+  const LABEL_HOLD_MS = 1000;
+  // Label offsets relative to the arrow tip (the cursor's 0,0)
+  const LABEL_DX = 14;
+  const LABEL_DY = 20;
+  const LABEL_MAX_W = 240;
+
   let host = null;
   let shadow = null;
   let rootEl = null;
   let borderEl = null;
-  let cursorEl = null;
-  let cursorTagEl = null;
   let highlightEl = null;
-  let hudEl = null;
-  let hudDotEl = null;
-  let hudTextEl = null;
+  let cursorEl = null;
+  let cursorArrowEl = null;
+  let cursorRingEl = null;
+  let cursorLabelEl = null;
+  let notchEl = null;
+  let notchTextEl = null;
+  let srLiveEl = null;
   let idleTimer = null;
+  let clickAnimTimer = null;
+  let shotRestoreTimer = null;
+  let labelFadeTimer = null;
+  let cursorMoveAnim = null;
+  let arrowTiltAnim = null;
+  let ringAnim = null;
+
+  let isOverlayActive = false;
+  let activeAgentName = "Agent";
+  let shotHidden = false;
+
+  // Cursor state
+  let at = null; // logical {x, y} where the cursor is (or is heading); null = never shown
+  let travelling = false; // a glide animation is in flight
+  let placedAtRest = false; // parked in the bottom-left resting spot
+  let ringDue = false; // play the click ring when the cursor arrives
 
   let pickerActive = false;
   let pickerAgent = null;
   let pickerBoxEl = null;
   let pickerLabelEl = null;
+
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+  function prefersReducedMotion() {
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
 
   function isSensitiveEl(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
@@ -45,240 +103,739 @@
     );
   }
 
+  function formatActionPill(rawAction) {
+    if (!rawAction) return "Working...";
+    const s = String(rawAction).trim();
+    // Strip leading "<Agent>: " prefix if present so the label stays crisp like "Checking tabs"
+    const colon = s.indexOf(": ");
+    const clean = colon > 0 && colon < 24 ? s.slice(colon + 2) : s;
+    const map = {
+      tabs_context: "Checking tabs",
+      tabs_create: "Opening tab",
+      tabs_close: "Closing tab",
+      read_page: "Reading page",
+      get_page_text: "Reading text",
+      find_elements: "Finding elements",
+      screenshot: "Taking screenshot",
+      zoom_screenshot: "Zooming in",
+      hover: "Hovering",
+      drag: "Dragging",
+      wait: "Waiting",
+      read_console_messages: "Reading console",
+      read_network_requests: "Inspecting network",
+      javascript_eval: "Running script",
+    };
+    return (map[clean] || clean).slice(0, 42);
+  }
+
   function ensureOverlay() {
     if (host && document.documentElement.contains(host)) return;
+    // Remove any orphaned overlay host left over from a previous extension reload
+    const stale = document.getElementById("__cthru_overlay_host__");
+    if (stale && stale !== host) {
+      stale.remove();
+    }
     host = document.createElement("div");
     host.id = "__cthru_overlay_host__";
     host.style.cssText =
       "position:fixed;inset:0;z-index:2147483647;pointer-events:none !important;contain:layout style;";
-    // Closed Shadow DOM isolates our UI & Pause button from untrusted webpage scripts
     shadow = host.attachShadow({ mode: "closed" });
 
     const style = document.createElement("style");
     style.textContent = `
       :host { all: initial; }
       * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-      .cb-root {
+      .ct-root {
         position: fixed;
         inset: 0;
+        pointer-events: none;
+        --ct-color: #D97757;
+        --ct-pill-bg: #B85D3B;
+        --ct-glow: rgba(217, 119, 87, 0.36);
+        --ct-tint: rgba(217, 119, 87, 0.14);
+      }
+      .ct-root.shot-hidden {
+        opacity: 0 !important;
+        transition: none !important;
+      }
+      .ct-root.shot-hidden .ct-stop-btn {
+        pointer-events: none !important;
+      }
+      .ct-root.shot-hidden .ct-border,
+      .ct-root.shot-hidden .ct-sparkle {
+        animation-play-state: paused !important;
+      }
+      .ct-sr-only {
+        position: fixed;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
         pointer-events: none;
       }
-      .cb-root.shot-hidden { display: none !important; }
-      .cb-border {
+
+      /* Soft 4-edge viewport frame */
+      .ct-border {
         position: fixed;
         inset: 0;
         pointer-events: none;
-        border: 3px solid var(--ct-color, #3B82F6);
-        box-shadow: inset 0 0 20px var(--ct-glow, rgba(59, 130, 246, 0.35));
+        border: 2px solid var(--ct-color);
+        box-shadow: inset 0 0 36px 4px var(--ct-glow);
         opacity: 0;
-        transition: opacity 220ms ease;
+        transition: opacity 320ms ease;
       }
-      .cb-border.active { opacity: 1; }
-      .cb-highlight {
+      .ct-border.active {
+        opacity: 1;
+        animation: ctBreathe 3.2s ease-in-out infinite;
+      }
+      @keyframes ctBreathe {
+        0%, 100% { box-shadow: inset 0 0 30px 3px var(--ct-glow); }
+        50% { box-shadow: inset 0 0 42px 6px var(--ct-glow); }
+      }
+
+      /* Top-center docked working notch ("Claude is working here") */
+      .ct-notch {
+        position: fixed;
+        top: 0;
+        left: 50%;
+        transform: translateX(-50%) translateY(-100%);
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 14px 8px;
+        border-radius: 0 0 11px 11px;
+        background: var(--ct-pill-bg);
+        color: #FFFFFF;
+        font-size: 12.5px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.34);
+        opacity: 0;
+        visibility: hidden;
+        pointer-events: none;
+        transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease, visibility 200ms ease;
+      }
+      .ct-notch.active {
+        transform: translateX(-50%) translateY(0);
+        opacity: 1;
+        visibility: visible;
+      }
+      .ct-sparkle {
+        width: 14px;
+        height: 14px;
+        flex-shrink: 0;
+        animation: ctSpin 6s linear infinite;
+      }
+      @keyframes ctSpin {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+      }
+      .ct-stop-btn {
+        pointer-events: none;
+        cursor: pointer;
+        margin-left: 4px;
+        border: 1px solid rgba(255, 255, 255, 0.32);
+        border-radius: 999px;
+        padding: 2px 9px;
+        font-size: 11px;
+        font-weight: 600;
+        background: rgba(0, 0, 0, 0.24);
+        color: #FFFFFF;
+        transition: background 120ms ease;
+      }
+      .ct-notch.active .ct-stop-btn {
+        pointer-events: auto;
+      }
+      .ct-stop-btn:hover {
+        background: rgba(0, 0, 0, 0.44);
+      }
+
+      /* Target element highlight box */
+      .ct-highlight {
         position: fixed;
         pointer-events: none;
-        border: 2px solid var(--ct-color, #3B82F6);
-        background: var(--ct-tint, rgba(59, 130, 246, 0.12));
+        border: 2px solid var(--ct-color);
+        background: var(--ct-tint);
         border-radius: 6px;
         opacity: 0;
-        transition: all 140ms cubic-bezier(0.22, 1, 0.36, 1);
+        transition: left 200ms cubic-bezier(0.22, 1, 0.36, 1), top 200ms cubic-bezier(0.22, 1, 0.36, 1), width 200ms cubic-bezier(0.22, 1, 0.36, 1), height 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
       }
-      .cb-highlight.active { opacity: 1; }
-      .cb-cursor {
+      .ct-highlight.active { opacity: 1; }
+
+      /* Cursor: a zero-size anchor whose (0,0) IS the arrow tip. Position via transform only. */
+      .ct-cursor {
         position: fixed;
         top: 0;
         left: 0;
+        width: 0;
+        height: 0;
         pointer-events: none;
         opacity: 0;
-        transform: translate3d(-100px, -100px, 0);
-        transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
-        filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.35));
+        transform: translate3d(${REST_X}px, calc(100vh - ${REST_FROM_BOTTOM}px), 0);
+        transition: opacity 220ms ease;
+        will-change: transform, opacity;
       }
-      .cb-cursor.active { opacity: 1; }
-      .cb-cursor-tag {
-        display: inline-block;
-        margin-left: 14px;
-        margin-top: -4px;
-        padding: 2px 8px;
-        border-radius: 999px;
-        background: var(--ct-color, #3B82F6);
-        color: #fff;
-        font-size: 11px;
-        font-weight: 600;
-        letter-spacing: 0.01em;
+      .ct-cursor.active { opacity: 1; }
+      .ct-cursor-arrow {
+        position: absolute;
+        /* The path tip (4, 2.5) in a 24-unit viewBox at 19px lands exactly on (0,0) */
+        left: -3.17px;
+        top: -1.98px;
+        width: 19px;
+        height: 19px;
+        overflow: visible;
+        transform-origin: 3.17px 1.98px;
+        scale: 1;
+        transition: scale 200ms cubic-bezier(0.22, 1, 0.36, 1), filter 200ms ease;
+        filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.5));
+      }
+      .ct-cursor-arrow path {
+        fill: var(--ct-color);
+        fill-opacity: 1;
+        stroke: #FFFFFF;
+        stroke-opacity: 1;
+        transition: fill-opacity 200ms ease;
+      }
+      .ct-cursor.clicking .ct-cursor-arrow {
+        scale: 0.84;
+        transition-duration: 110ms;
+      }
+      /* Resting in the bottom-left: shrink to 80% around the tip, 55% fill, crisp outline */
+      .ct-cursor.resting .ct-cursor-arrow {
+        scale: 0.8;
+        filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.32));
+      }
+      .ct-cursor.resting .ct-cursor-arrow path {
+        fill-opacity: 0.55;
+      }
+
+      /* Click ring: 34px circle centred on the tip, grown 22% -> 100% by WAAPI */
+      .ct-ring {
+        position: absolute;
+        left: -17px;
+        top: -17px;
+        width: 34px;
+        height: 34px;
+        border-radius: 50%;
+        border: 2px solid var(--ct-color);
+        box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.55);
+        opacity: 0;
+        transform: scale(0.22);
+        pointer-events: none;
+      }
+
+      /* Action speech tag — text painted from data-label, never a DOM text node */
+      .ct-label {
+        position: absolute;
+        left: ${LABEL_DX}px;
+        top: ${LABEL_DY}px;
+        right: auto;
+        bottom: auto;
+        max-width: ${LABEL_MAX_W}px;
+        padding: 4px 9px;
+        border-radius: 3px 10px 10px 10px;
+        background: var(--ct-pill-bg);
+        color: #FFFFFF;
+        font: 500 12px/1.35 system-ui, sans-serif;
         white-space: nowrap;
-      }
-      .cb-ripple {
-        position: fixed;
-        pointer-events: none;
-        width: 28px;
-        height: 28px;
-        margin-left: -14px;
-        margin-top: -14px;
-        border-radius: 999px;
-        border: 2.5px solid var(--ct-color, #3B82F6);
-        animation: cbRipple 450ms ease-out forwards;
-      }
-      @keyframes cbRipple {
-        0% { transform: scale(0.4); opacity: 0.95; }
-        100% { transform: scale(2.1); opacity: 0; }
-      }
-      .cb-hud {
-        position: fixed;
-        right: 16px;
-        bottom: 16px;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        padding: 8px 12px;
-        border-radius: 999px;
-        background: rgba(15, 23, 42, 0.94);
-        color: #F8FAFC;
-        border: 1px solid rgba(148, 163, 184, 0.3);
-        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
-        font-size: 12px;
-        opacity: 0;
-        visibility: hidden;
-        transform: translateY(8px);
-        transition: opacity 180ms ease, transform 180ms ease, visibility 180ms ease;
-        pointer-events: none;
-      }
-      .cb-hud.active {
-        opacity: 1;
-        visibility: visible;
-        transform: translateY(0);
-      }
-      .cb-hud-dot {
-        width: 9px;
-        height: 9px;
-        border-radius: 999px;
-        background: var(--ct-color, #3B82F6);
-        flex-shrink: 0;
-      }
-      .cb-hud-text {
-        max-width: 260px;
         overflow: hidden;
         text-overflow: ellipsis;
-        white-space: nowrap;
+        box-shadow: 0 3px 10px rgba(0, 0, 0, 0.36);
+        opacity: 0;
+        transition: opacity 200ms ease;
+        user-select: none;
+        -webkit-user-select: none;
       }
-      .cb-pause-btn {
-        pointer-events: none;
-        cursor: pointer;
-        border: none;
-        border-radius: 999px;
-        padding: 4px 10px;
-        font-size: 11px;
-        font-weight: 600;
-        background: #B91C1C;
-        color: #fff;
-        transition: background 120ms ease;
+      .ct-label::after { content: attr(data-label); }
+      .ct-label.show { opacity: 1; }
+      /* Near the right edge: flip left, squared corner top-right */
+      .ct-label.flip-x {
+        left: auto;
+        right: 6px;
+        top: 8px;
+        border-radius: 10px 3px 10px 10px;
       }
-      .cb-hud.active .cb-pause-btn {
-        pointer-events: auto;
+      /* Near the bottom edge: flip up, squared corner bottom-left */
+      .ct-label.flip-y {
+        top: auto;
+        bottom: 6px;
+        left: 8px;
+        border-radius: 10px 10px 10px 3px;
       }
-      .cb-pause-btn:hover { background: #991B1B; }
-      .cb-picker-box {
+      .ct-label.flip-x.flip-y {
+        left: auto;
+        right: 6px;
+        top: auto;
+        bottom: 6px;
+        border-radius: 10px 10px 3px 10px;
+      }
+
+      /* Point & Ask Element Picker */
+      .ct-picker-box {
         position: fixed;
         pointer-events: none;
-        border: 2px dashed var(--ct-color, #3B82F6);
-        background: rgba(59, 130, 246, 0.14);
-        border-radius: 4px;
+        border: 2px dashed var(--ct-color);
+        background: var(--ct-tint);
+        border-radius: 5px;
         display: none;
       }
-      .cb-picker-label {
+      .ct-picker-label {
         position: fixed;
         pointer-events: none;
-        padding: 4px 9px;
+        padding: 4px 10px;
         border-radius: 6px;
-        background: #0F172A;
-        color: #F8FAFC;
-        font-size: 11px;
+        background: #14161B;
+        color: #F3F4F6;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        font-size: 11.5px;
         font-weight: 500;
         display: none;
-        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .ct-border.active, .ct-sparkle { animation: none !important; }
+        .ct-cursor, .ct-highlight, .ct-notch { transition-duration: 60ms !important; }
+        .ct-cursor-arrow, .ct-cursor-arrow path { transition: none !important; }
       }
     `;
     shadow.appendChild(style);
 
     rootEl = document.createElement("div");
-    rootEl.className = "cb-root";
+    rootEl.className = "ct-root";
     shadow.appendChild(rootEl);
 
     borderEl = document.createElement("div");
-    borderEl.className = "cb-border";
+    borderEl.className = "ct-border";
     rootEl.appendChild(borderEl);
 
     highlightEl = document.createElement("div");
-    highlightEl.className = "cb-highlight";
+    highlightEl.className = "ct-highlight";
     rootEl.appendChild(highlightEl);
 
-    cursorEl = document.createElement("div");
-    cursorEl.className = "cb-cursor";
+    // Top-center notch ("Claude is working here" + Stop button)
     const svgNS = "http://www.w3.org/2000/svg";
-    const svg = document.createElementNS(svgNS, "svg");
-    svg.setAttribute("width", "20");
-    svg.setAttribute("height", "20");
-    svg.setAttribute("viewBox", "0 0 24 24");
-    const path = document.createElementNS(svgNS, "path");
-    path.setAttribute("d", "M4 2 L4 20 L9.5 15 L14 22 L17 20.5 L12.5 13.5 L19.5 13.5 Z");
-    path.setAttribute("fill", "var(--ct-color, #3B82F6)");
-    path.setAttribute("stroke", "#FFFFFF");
-    path.setAttribute("stroke-width", "1.8");
-    path.setAttribute("stroke-linejoin", "round");
-    svg.appendChild(path);
-    cursorEl.appendChild(svg);
+    notchEl = document.createElement("div");
+    notchEl.className = "ct-notch";
 
-    cursorTagEl = document.createElement("div");
-    cursorTagEl.className = "cb-cursor-tag";
-    cursorTagEl.textContent = "Agent";
-    cursorEl.appendChild(cursorTagEl);
-    rootEl.appendChild(cursorEl);
+    const sparkleSvg = document.createElementNS(svgNS, "svg");
+    sparkleSvg.setAttribute("class", "ct-sparkle");
+    sparkleSvg.setAttribute("viewBox", "0 0 24 24");
+    sparkleSvg.setAttribute("fill", "none");
+    sparkleSvg.setAttribute("stroke", "#FFFFFF");
+    sparkleSvg.setAttribute("stroke-width", "2.1");
+    sparkleSvg.setAttribute("stroke-linecap", "round");
+    for (const [x1, y1, x2, y2] of [
+      [12, 3, 12, 21],
+      [3, 12, 21, 12],
+      [5.6, 5.6, 18.4, 18.4],
+      [18.4, 5.6, 5.6, 18.4],
+    ]) {
+      const ln = document.createElementNS(svgNS, "line");
+      ln.setAttribute("x1", String(x1));
+      ln.setAttribute("y1", String(y1));
+      ln.setAttribute("x2", String(x2));
+      ln.setAttribute("y2", String(y2));
+      sparkleSvg.appendChild(ln);
+    }
 
-    hudEl = document.createElement("div");
-    hudEl.className = "cb-hud";
-    hudDotEl = document.createElement("span");
-    hudDotEl.className = "cb-hud-dot";
-    hudTextEl = document.createElement("span");
-    hudTextEl.className = "cb-hud-text";
-    const pauseBtn = document.createElement("button");
-    pauseBtn.className = "cb-pause-btn";
-    pauseBtn.type = "button";
-    pauseBtn.textContent = "Pause";
-    pauseBtn.addEventListener("click", (e) => {
+    notchTextEl = document.createElement("span");
+    notchTextEl.textContent = "Agent is working here";
+
+    const stopBtn = document.createElement("button");
+    stopBtn.className = "ct-stop-btn";
+    stopBtn.type = "button";
+    stopBtn.textContent = "Stop";
+    stopBtn.addEventListener("click", (e) => {
       if (!e.isTrusted) return;
       e.stopPropagation();
       chrome.runtime.sendMessage({ type: "overlay:pause_clicked" }).catch(() => {});
       clearOverlay();
     });
-    hudEl.append(hudDotEl, hudTextEl, pauseBtn);
-    rootEl.appendChild(hudEl);
 
+    notchEl.append(sparkleSvg, notchTextEl, stopBtn);
+    rootEl.appendChild(notchEl);
+
+    // Cursor: click ring + agent-colored arrow + action speech tag
+    cursorEl = document.createElement("div");
+    cursorEl.className = "ct-cursor";
+
+    cursorRingEl = document.createElement("div");
+    cursorRingEl.className = "ct-ring";
+
+    cursorArrowEl = document.createElementNS(svgNS, "svg");
+    cursorArrowEl.setAttribute("class", "ct-cursor-arrow");
+    cursorArrowEl.setAttribute("viewBox", "0 0 24 24");
+    const arrowPath = document.createElementNS(svgNS, "path");
+    arrowPath.setAttribute("d", "M4 2.5 L4 19.5 L9.2 14.4 L14.5 14.4 Z");
+    arrowPath.setAttribute("fill", "var(--ct-color)");
+    arrowPath.setAttribute("stroke", "#FFFFFF");
+    arrowPath.setAttribute("stroke-width", "2");
+    arrowPath.setAttribute("stroke-linejoin", "round");
+    cursorArrowEl.appendChild(arrowPath);
+
+    // Deliberately EMPTY element: text lives only in data-label and is painted by CSS.
+    cursorLabelEl = document.createElement("div");
+    cursorLabelEl.className = "ct-label";
+    cursorLabelEl.setAttribute("aria-hidden", "true");
+    cursorLabelEl.setAttribute("data-label", "Working...");
+
+    cursorEl.append(cursorRingEl, cursorArrowEl, cursorLabelEl);
+    rootEl.appendChild(cursorEl);
+
+    // Element picker
     pickerBoxEl = document.createElement("div");
-    pickerBoxEl.className = "cb-picker-box";
+    pickerBoxEl.className = "ct-picker-box";
     pickerLabelEl = document.createElement("div");
-    pickerLabelEl.className = "cb-picker-label";
+    pickerLabelEl.className = "ct-picker-label";
     rootEl.append(pickerBoxEl, pickerLabelEl);
+
+    // Visually hidden screen-reader live region
+    srLiveEl = document.createElement("div");
+    srLiveEl.className = "ct-sr-only";
+    srLiveEl.setAttribute("role", "status");
+    srLiveEl.setAttribute("aria-live", "polite");
+    srLiveEl.setAttribute("aria-atomic", "true");
+    rootEl.appendChild(srLiveEl);
 
     document.documentElement.appendChild(host);
   }
 
-  function applyAgentTheme(agent) {
-    // Store CSS custom properties inside closed Shadow DOM (cannot be overridden by webpage CSS)
-    const color = agent?.color || "#3B82F6";
-    rootEl.style.setProperty("--ct-color", color);
-    rootEl.style.setProperty("--ct-glow", `${color}55`);
-    rootEl.style.setProperty("--ct-tint", `${color}22`);
-    cursorTagEl.textContent = agent?.name || "Agent";
+  function announceStatus(message) {
+    if (!srLiveEl) return;
+    // Clear then set so repeated announcements still trigger screen readers
+    srLiveEl.textContent = "";
+    if (message) {
+      srLiveEl.textContent = message;
+    }
   }
 
-  function spawnRipple(x, y) {
-    const r = document.createElement("div");
-    r.className = "cb-ripple";
-    r.style.left = `${x}px`;
-    r.style.top = `${y}px`;
-    rootEl.appendChild(r);
-    setTimeout(() => r.remove(), 480);
+  function applyAgentTheme(agent) {
+    const color = agent?.color || "#F97316";
+    const pillBg = agent?.btn_bg || agent?.btnBg || color;
+    rootEl.style.setProperty("--ct-color", color);
+    rootEl.style.setProperty("--ct-pill-bg", pillBg);
+    rootEl.style.setProperty("--ct-glow", `${color}58`);
+    rootEl.style.setProperty("--ct-tint", `${color}22`);
+    notchTextEl.textContent = `${agent?.name || "Agent"} is working here`;
   }
+
+  // --- Action speech tag ---
+
+  function placeLabelFor(pos) {
+    if (!cursorLabelEl || !pos) return;
+    const w = Math.min(LABEL_MAX_W, cursorLabelEl.offsetWidth || LABEL_MAX_W);
+    const h = cursorLabelEl.offsetHeight || 24;
+    cursorLabelEl.classList.toggle("flip-x", pos.x + LABEL_DX + w + 8 > window.innerWidth);
+    cursorLabelEl.classList.toggle("flip-y", pos.y + LABEL_DY + h + 8 > window.innerHeight);
+  }
+
+  function showActionLabel(text) {
+    if (!cursorLabelEl) return;
+    cursorLabelEl.setAttribute("data-label", text);
+    cursorLabelEl.classList.add("show");
+    if (labelFadeTimer) clearTimeout(labelFadeTimer);
+    labelFadeTimer = setTimeout(() => {
+      labelFadeTimer = null;
+      if (cursorLabelEl) cursorLabelEl.classList.remove("show");
+    }, LABEL_HOLD_MS);
+  }
+
+  function hideActionLabel() {
+    if (labelFadeTimer) {
+      clearTimeout(labelFadeTimer);
+      labelFadeTimer = null;
+    }
+    if (cursorLabelEl) cursorLabelEl.classList.remove("show");
+  }
+
+  // --- Cursor motion ---
+
+  function readAnimatedCursorPos() {
+    if (cursorEl && cursorMoveAnim && typeof DOMMatrixReadOnly === "function") {
+      try {
+        const tf = window.getComputedStyle(cursorEl).transform;
+        if (tf && tf !== "none") {
+          const m = new DOMMatrixReadOnly(tf);
+          if (Number.isFinite(m.m41) && Number.isFinite(m.m42)) {
+            return { x: m.m41, y: m.m42 };
+          }
+        }
+      } catch {
+        // fall through to stored coordinates
+      }
+    }
+    return at ? { x: at.x, y: at.y } : null;
+  }
+
+  function readAnimatedTiltDeg() {
+    if (cursorArrowEl && arrowTiltAnim && typeof DOMMatrixReadOnly === "function") {
+      try {
+        const tf = window.getComputedStyle(cursorArrowEl).transform;
+        if (tf && tf !== "none") {
+          const m = new DOMMatrixReadOnly(tf);
+          const deg = (Math.atan2(m.b, m.a) * 180) / Math.PI;
+          if (Number.isFinite(deg)) return clamp(deg, -TILT_MAX_DEG, TILT_MAX_DEG);
+        }
+      } catch {
+        // assume upright
+      }
+    }
+    return 0;
+  }
+
+  function cancelCursorAnims() {
+    if (cursorMoveAnim) {
+      try {
+        cursorMoveAnim.cancel();
+      } catch {}
+      cursorMoveAnim = null;
+    }
+    if (arrowTiltAnim) {
+      try {
+        arrowTiltAnim.cancel();
+      } catch {}
+      arrowTiltAnim = null;
+    }
+    travelling = false;
+  }
+
+  function cancelRing() {
+    ringDue = false;
+    if (ringAnim) {
+      try {
+        ringAnim.cancel();
+      } catch {}
+      ringAnim = null;
+    }
+    if (clickAnimTimer) {
+      clearTimeout(clickAnimTimer);
+      clickAnimTimer = null;
+    }
+    if (cursorEl) cursorEl.classList.remove("clicking");
+  }
+
+  function playRingIfDue() {
+    if (!ringDue) return;
+    ringDue = false;
+    if (shotHidden || !cursorEl || !cursorEl.classList.contains("active")) return;
+    if (ringAnim) {
+      try {
+        ringAnim.cancel();
+      } catch {}
+      ringAnim = null;
+    }
+    if (typeof cursorRingEl.animate === "function") {
+      const frames = prefersReducedMotion()
+        ? [
+            { transform: "scale(1)", opacity: 0.85 },
+            { transform: "scale(1)", opacity: 0 },
+          ]
+        : [
+            { transform: "scale(0.22)", opacity: 0.95 },
+            { transform: "scale(1)", opacity: 0 },
+          ];
+      ringAnim = cursorRingEl.animate(frames, {
+        duration: RING_MS,
+        easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+        fill: "none",
+      });
+      const ref = ringAnim;
+      ref.onfinish = () => {
+        if (ringAnim === ref) ringAnim = null;
+      };
+      ref.oncancel = () => {
+        if (ringAnim === ref) ringAnim = null;
+      };
+    }
+    if (!prefersReducedMotion()) {
+      if (clickAnimTimer) clearTimeout(clickAnimTimer);
+      cursorEl.classList.add("clicking");
+      clickAnimTimer = setTimeout(() => {
+        clickAnimTimer = null;
+        if (cursorEl) cursorEl.classList.remove("clicking");
+      }, 170);
+    }
+  }
+
+  function arrived() {
+    travelling = false;
+    playRingIfDue();
+  }
+
+  function clampToViewport(x, y) {
+    const m = EDGE_MARGIN_PX;
+    return {
+      x: clamp(Number(x) || 0, m, Math.max(m, window.innerWidth - m)),
+      y: clamp(Number(y) || 0, m, Math.max(m, window.innerHeight - m)),
+    };
+  }
+
+  function setCursorTransform(pos) {
+    cursorEl.style.transform = `translate3d(${pos.x}px, ${pos.y}px, 0)`;
+  }
+
+  function restPos() {
+    return { x: REST_X, y: Math.max(EDGE_MARGIN_PX, window.innerHeight - REST_FROM_BOTTOM) };
+  }
+
+  // Park in the bottom-left resting spot without animating.
+  function parkAtRest() {
+    cancelCursorAnims();
+    at = restPos();
+    placedAtRest = true;
+    cursorEl.classList.add("resting");
+    setCursorTransform(at);
+    placeLabelFor(at);
+    cursorEl.classList.add("active");
+  }
+
+  // Place directly on a target without animating (first appearance / reduced motion / snap).
+  function placeCursor(target) {
+    cancelCursorAnims();
+    at = target;
+    placedAtRest = false;
+    cursorEl.classList.remove("resting");
+    setCursorTransform(at);
+    placeLabelFor(at);
+    cursorEl.classList.add("active");
+    arrived();
+  }
+
+  // Minimum-jerk profile: the classic bell-shaped velocity of a human reach.
+  const minJerk = (t) => t * t * t * (10 + t * (-15 + 6 * t));
+
+  function glideCursor(x, y) {
+    const target = clampToViewport(x, y);
+    const visible = cursorEl.classList.contains("active");
+    const start = visible ? readAnimatedCursorPos() : null;
+
+    // First appearance: place without animating.
+    if (!start) {
+      placeCursor(target);
+      return 0;
+    }
+
+    const startTilt = readAnimatedTiltDeg();
+    cancelCursorAnims();
+
+    const dx = target.x - start.x;
+    const dy = target.y - start.y;
+    const d = Math.hypot(dx, dy);
+
+    at = target;
+    placedAtRest = false;
+    cursorEl.classList.remove("resting");
+    setCursorTransform(target); // final resting value underneath the animation
+    placeLabelFor(target);
+    cursorEl.classList.add("active");
+
+    if (d < SNAP_DIST_PX || prefersReducedMotion() || document.hidden || typeof cursorEl.animate !== "function") {
+      arrived();
+      return 0;
+    }
+
+    // Fitts's law: MT = a + b * log2(D / W + 1)
+    const duration = Math.round(
+      clamp(FITTS_A_MS + FITTS_B_MS * Math.log2(d / FITTS_TARGET_W + 1), MOVE_MIN_MS, MOVE_MAX_MS)
+    );
+
+    const ux = dx / d;
+    const uy = dy / d;
+
+    // Wrist-sweep bow: the hand pivots below the pointer, so horizontal sweeps arc upward and
+    // vertical sweeps bulge outward to the right. Pick the perpendicular that matches that.
+    let px = -uy;
+    let py = ux;
+    if (-py + 0.35 * px < 0) {
+      px = -px;
+      py = -py;
+    }
+    const bow = Math.min(BOW_MAX_PX, d * BOW_RATIO) * (0.55 + 0.45 * Math.abs(ux));
+
+    // Overshoot past the target along the travel direction, then correct back.
+    const os = Math.min(OVERSHOOT_MAX_PX, d * OVERSHOOT_RATIO);
+    const ox = ux * os;
+    const oy = uy * os;
+
+    const pts = [];
+    for (let i = 0; i < KEYFRAMES; i += 1) {
+      const t = i / (KEYFRAMES - 1);
+      const s = minJerk(Math.min(1, t / MAIN_END)); // main move: 0 -> 80%
+      const c = minJerk(clamp((t - CORR_START) / (1 - CORR_START), 0, 1)); // correction: 66% -> 100%
+      const lateral = Math.sin(Math.PI * s) * bow;
+      pts.push({
+        x: start.x + (dx + ox) * s + px * lateral - ox * c,
+        y: start.y + (dy + oy) * s + py * lateral - oy * c,
+        t,
+      });
+    }
+    pts[pts.length - 1].x = target.x;
+    pts[pts.length - 1].y = target.y;
+
+    const posKeyframes = pts.map((p) => ({
+      transform: `translate3d(${p.x.toFixed(2)}px, ${p.y.toFixed(2)}px, 0)`,
+      offset: p.t,
+    }));
+
+    // Tilt from sideways (horizontal) velocity, softened with tanh, capped at 9deg.
+    const tiltKeyframes = pts.map((p, i) => {
+      let deg = 0;
+      if (i === 0) {
+        deg = startTilt;
+      } else if (i < pts.length - 1) {
+        const prev = pts[i - 1];
+        const next = pts[i + 1];
+        const vx = (next.x - prev.x) / Math.max(1e-3, (next.t - prev.t) * duration); // px/ms
+        deg = TILT_MAX_DEG * Math.tanh(vx / TILT_VEL_SCALE);
+      }
+      return { transform: `rotate(${deg.toFixed(2)}deg)`, offset: p.t };
+    });
+
+    travelling = true;
+    cursorMoveAnim = cursorEl.animate(posKeyframes, { duration, easing: "linear", fill: "none" });
+    const moveRef = cursorMoveAnim;
+    moveRef.onfinish = () => {
+      if (cursorMoveAnim !== moveRef) return;
+      cursorMoveAnim = null;
+      arrived();
+    };
+    moveRef.oncancel = () => {
+      if (cursorMoveAnim === moveRef) cursorMoveAnim = null;
+    };
+
+    if (typeof cursorArrowEl.animate === "function") {
+      arrowTiltAnim = cursorArrowEl.animate(tiltKeyframes, { duration, easing: "linear", fill: "none" });
+      const tiltRef = arrowTiltAnim;
+      tiltRef.onfinish = () => {
+        if (arrowTiltAnim === tiltRef) arrowTiltAnim = null;
+      };
+      tiltRef.oncancel = () => {
+        if (arrowTiltAnim === tiltRef) arrowTiltAnim = null;
+      };
+    }
+    return duration;
+  }
+
+  window.addEventListener(
+    "resize",
+    () => {
+      if (!cursorEl || !at) return;
+      if (placedAtRest) {
+        at = restPos();
+        setCursorTransform(at);
+      } else if (!travelling) {
+        at = clampToViewport(at.x, at.y);
+        setCursorTransform(at);
+      }
+      placeLabelFor(at);
+    },
+    { passive: true }
+  );
 
   function clearOverlay() {
     if (!host) return;
@@ -286,13 +843,28 @@
       clearTimeout(idleTimer);
       idleTimer = null;
     }
+    if (shotRestoreTimer) {
+      clearTimeout(shotRestoreTimer);
+      shotRestoreTimer = null;
+    }
+    cancelCursorAnims();
+    cancelRing();
+    hideActionLabel();
+    shotHidden = false;
+    rootEl.classList.remove("shot-hidden");
     borderEl.classList.remove("active");
-    cursorEl.classList.remove("active");
+    notchEl.classList.remove("active");
+    cursorEl.classList.remove("active", "resting");
     highlightEl.classList.remove("active");
-    hudEl.classList.remove("active");
+    at = null;
+    placedAtRest = false;
+    if (isOverlayActive) {
+      isOverlayActive = false;
+      announceStatus(`${activeAgentName} finished`);
+    }
   }
 
-  // --- Point & Ask Element Picker (window capture-phase swallows pointerdown/mousedown/click) ---
+  // --- Point & Ask Element Picker ---
 
   function swallowPickerEvent(e) {
     if (!pickerActive) return;
@@ -399,27 +971,44 @@
 
   // --- Message Listener from Service Worker ---
 
-  chrome.runtime.onMessage.addListener((msg) => {
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg.type !== "string" || !msg.type.startsWith("overlay:")) return;
 
     if (msg.type === "overlay:clear") {
       stopPicker();
       clearOverlay();
+      sendResponse({ ok: true });
       return;
     }
 
     if (msg.type === "overlay:hide_for_shot") {
+      shotHidden = true;
+      cancelRing();
       if (rootEl) rootEl.classList.add("shot-hidden");
+      if (shotRestoreTimer) clearTimeout(shotRestoreTimer);
+      shotRestoreTimer = setTimeout(() => {
+        shotRestoreTimer = null;
+        shotHidden = false;
+        if (rootEl) rootEl.classList.remove("shot-hidden");
+      }, SHOT_RESTORE_FAILSAFE_MS);
+      sendResponse({ ok: true });
       return;
     }
 
     if (msg.type === "overlay:restore_after_shot") {
+      if (shotRestoreTimer) {
+        clearTimeout(shotRestoreTimer);
+        shotRestoreTimer = null;
+      }
+      shotHidden = false;
       if (rootEl) rootEl.classList.remove("shot-hidden");
+      sendResponse({ ok: true });
       return;
     }
 
     if (msg.type === "overlay:start_picker") {
       startPicker(msg.agent);
+      sendResponse({ ok: true });
       return;
     }
 
@@ -431,31 +1020,59 @@
     applyAgentTheme(msg.agent);
 
     if (msg.type === "overlay:busy" || msg.type === "overlay:action") {
+      if (!isOverlayActive) {
+        isOverlayActive = true;
+        activeAgentName = msg.agent?.name || "Agent";
+        announceStatus(`${activeAgentName} started working here`);
+      } else if (msg.agent?.name) {
+        activeAgentName = msg.agent.name;
+      }
       borderEl.classList.add("active");
-      hudEl.classList.add("active");
-      if (msg.action) {
-        hudTextEl.textContent = String(msg.action).slice(0, 90);
-      }
+      notchEl.classList.add("active");
+
+      // Set the label first so placement measures the new text width.
+      showActionLabel(formatActionPill(msg.action));
+
+      let moveDuration = 0;
       if (typeof msg.x === "number" && typeof msg.y === "number") {
+        ringDue = Boolean(msg.ripple);
+        moveDuration = glideCursor(msg.x, msg.y) || 0;
+      } else if (!at || !cursorEl.classList.contains("active")) {
+        // First appearance with no target (e.g. "Checking tabs"): park bottom-left, no animation.
+        parkAtRest();
+      } else {
         cursorEl.classList.add("active");
-        cursorEl.style.transform = `translate3d(${Math.round(msg.x)}px, ${Math.round(msg.y)}px, 0)`;
-        if (msg.ripple) {
-          spawnRipple(msg.x, msg.y);
-        }
+        placeLabelFor(at);
       }
+
       if (msg.rect) {
-        highlightEl.style.left = `${msg.rect.x}px`;
-        highlightEl.style.top = `${msg.rect.y}px`;
-        highlightEl.style.width = `${msg.rect.width}px`;
-        highlightEl.style.height = `${msg.rect.height}px`;
+        highlightEl.style.left = `${msg.rect.x - 2}px`;
+        highlightEl.style.top = `${msg.rect.y - 2}px`;
+        highlightEl.style.width = `${msg.rect.width + 4}px`;
+        highlightEl.style.height = `${msg.rect.height + 4}px`;
         highlightEl.classList.add("active");
       } else {
         highlightEl.classList.remove("active");
       }
+
+      if (msg.waitForArrive && !document.hidden && !shotHidden) {
+        const waitMs = Math.min(moveDuration, MOVE_MAX_MS) + (msg.ripple ? 50 : 0);
+        if (waitMs > 0) {
+          setTimeout(() => {
+            try {
+              sendResponse({ ok: true, duration: moveDuration });
+            } catch {}
+          }, waitMs);
+          return true;
+        }
+      }
+      sendResponse({ ok: true, duration: moveDuration });
+      return;
     } else if (msg.type === "overlay:idle") {
       idleTimer = setTimeout(() => {
         clearOverlay();
-      }, 1600);
+      }, IDLE_HOLD_MS);
+      sendResponse({ ok: true });
     }
   });
 })();

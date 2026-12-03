@@ -15,12 +15,14 @@ from datetime import datetime
 
 from aiohttp import web
 
+from .agents import discover_agents
 from .chat_runner import AgentChatRunner
 from .config import ConfigStore
 from .hub import BridgeHub
 from .mcp_server import build_mcp_app
 from .security import validate_device_id
 from .stdio_bridge import run_stdio_bridge
+from .wire import render_config_snippets, wire_agents
 from .ws_gateway import build_ws_gateway_app
 
 
@@ -172,43 +174,72 @@ def _cmd_mcp_token(store: ConfigStore, rotate: bool) -> int:
     return 0
 
 
-def _cmd_config_snippets(store: ConfigStore) -> int:
-    store.ensure_mcp_token(rotate=False)
-    port = store.config.mcp_port
-    token = store.read_local_mcp_token() or "<RUN cthru mcp-token>"
-    print(
-        f"""=== Tailscale Serve (run once on Pi) ===
-tailscale serve --bg --https=8765 http://127.0.0.1:{store.config.ws_port}
+def _cmd_agents(store: ConfigStore, *, as_json: bool = False) -> int:
+    registry = discover_agents(store)
+    if as_json:
+        print(json.dumps([spec.to_wire_dict() for spec in registry.values()], indent=2))
+        return 0
+    if not registry:
+        print("No agents discovered.")
+        return 0
+    print(f"{'ID':16s} {'NAME':16s} {'ADAPTER':12s} {'PROFILE':14s} {'COLOR':9s} {'INSTALLED':9s} SOURCE")
+    for spec in registry.values():
+        prof = spec.profile or "-"
+        inst = "yes" if spec.installed else "no"
+        print(
+            f"{spec.id:16s} {spec.name:16s} {spec.adapter:12s} {prof:14s} "
+            f"{spec.color:9s} {inst:9s} {spec.source}"
+        )
+    return 0
 
-=== Claude Code (~/.claude.json or project .mcp.json) ===
-{{
-  "mcpServers": {{
-    "c-thru-pane": {{
-      "type": "http",
-      "url": "http://127.0.0.1:{port}/mcp?agent=claude",
-      "headers": {{ "Authorization": "Bearer {token}" }}
-    }}
-  }}
-}}
 
-=== Codex (~/.codex/config.toml) ===
-[mcp_servers.c-thru-pane]
-url = "http://127.0.0.1:{port}/mcp?agent=codex"
-http_headers = {{ Authorization = "Bearer {token}" }}
+def _cmd_wire(store: ConfigStore, args: argparse.Namespace) -> int:
+    transport = "http" if args.http else "stdio"
+    try:
+        results = wire_agents(
+            store,
+            agent_filter=args.agent,
+            transport=transport,
+            dry_run=args.dry_run,
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
-=== Hermes (~/.hermes/config.yaml) ===
-mcp_servers:
-  c_thru_pane:
-    url: "http://127.0.0.1:{port}/mcp?agent=hermes"
-    headers:
-      Authorization: "Bearer {token}"
+    if not results:
+        print(
+            "No supported agent configs or CLIs detected (~/.claude.json, ~/.codex, ~/.hermes).\n"
+            "Pass --agent <claude|codex|hermes|<profile>> to wire a specific config, or run `cthru config-snippets`."
+        )
+        return 0
 
-=== Antigravity (stdio or Streamable HTTP MCP config) ===
-Stdio command: cthru stdio --agent antigravity
-HTTP URL:      http://127.0.0.1:{port}/mcp?agent=antigravity
-Header:        Authorization: Bearer {token}
-"""
-    )
+    mode_label = "DRY RUN — " if args.dry_run else ""
+    print(f"{mode_label}C-Thru Pane MCP wiring ({transport} transport):")
+    had_error = False
+    for r in results:
+        loc = str(r.path) if r.path is not None else "(manual)"
+        if r.status == "wired":
+            bak = f" (backup: {r.backup_path})" if r.backup_path else ""
+            print(f"  [wired]      {r.target:24s} -> {loc}{bak}")
+        elif r.status == "would_wire":
+            bak = f" (would backup to: {r.backup_path})" if r.backup_path else " (would create)"
+            print(f"  [would-wire] {r.target:24s} -> {loc}{bak}")
+        elif r.status == "unchanged":
+            print(f"  [unchanged]  {r.target:24s} -> {loc}")
+        elif r.status == "manual":
+            print(f"  [manual]     {r.target:24s} — {r.detail}")
+        else:
+            had_error = True
+            print(f"  [error]      {r.target:24s} -> {loc}: {r.detail}", file=sys.stderr)
+    return 1 if had_error else 0
+
+
+def _cmd_config_snippets(store: ConfigStore, *, agent_id: str | None = None) -> int:
+    try:
+        print(render_config_snippets(store, agent_id=agent_id), end="")
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     return 0
 
 
@@ -244,7 +275,28 @@ def main(argv: list[str] | None = None) -> int:
     p_stdio.add_argument("--device", default=None)
     p_stdio.add_argument("--mcp-port", type=int, default=None)
 
-    sub.add_parser("config-snippets", help="Print Tailscale and MCP configs for all 4 agents")
+    p_agents = sub.add_parser("agents", help="List auto-discovered and custom agents")
+    p_agents.add_argument("--json", action="store_true", dest="as_json", help="Output JSON")
+
+    p_wire = sub.add_parser(
+        "wire",
+        help="Safely wire c-thru-pane MCP config into Claude Code, Codex, Hermes, and Hermes profiles",
+    )
+    p_wire.add_argument("--agent", default=None, help="Wire only a specific agent or Hermes profile")
+    p_wire.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
+    wire_tx = p_wire.add_mutually_exclusive_group()
+    wire_tx.add_argument(
+        "--stdio",
+        action="store_true",
+        help="Use stdio bridge (default; inherits CTHRU_SCOPED_TOKEN device locking)",
+    )
+    wire_tx.add_argument("--http", action="store_true", help="Use localhost Streamable HTTP transport")
+
+    p_snippets = sub.add_parser(
+        "config-snippets",
+        help="Print Tailscale and MCP configs (all agents or a specific --agent)",
+    )
+    p_snippets.add_argument("--agent", default=None, help="Print snippet for a specific agent or profile")
 
     args = parser.parse_args(argv)
     logging.basicConfig(
@@ -271,8 +323,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "stdio":
         asyncio.run(run_stdio_bridge(agent=args.agent, device_id=args.device, mcp_port=args.mcp_port))
         return 0
+    if args.command == "agents":
+        return _cmd_agents(store, as_json=args.as_json)
+    if args.command == "wire":
+        return _cmd_wire(store, args)
     if args.command == "config-snippets":
-        return _cmd_config_snippets(store)
+        return _cmd_config_snippets(store, agent_id=args.agent)
     return 1
 
 

@@ -1,39 +1,167 @@
 // C-Thru Pane Side Panel Controller
-// Security: NEVER uses innerHTML for untrusted text (strict DOM creation & textContent).
+// Security: strictly uses safe DOM creation, createElementNS for SVG, and textContent.
 
-import { AGENT_ORDER, AGENTS, SAFETY_MODES } from "../shared/constants.js";
+import {
+  COLOR_PALETTE,
+  DEFAULT_AGENTS,
+  SAFETY_MODES,
+  buildDynamicAgentMeta,
+} from "../shared/constants.js";
 import { validateHubUrl } from "../shared/policy.js";
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+const SHORT_MODE_LABELS = {
+  work_strict: "Strict",
+  home_balanced: "Balanced",
+  read_only: "Read-only",
+};
+
+function formatToolStep(rawTool) {
+  if (!rawTool) return "Browser action";
+  const cleaned = String(rawTool)
+    .replace(/^mcp__c-thru-pane__/, "")
+    .replace(/^mcp__[^_]+__/, "");
+  const map = {
+    ToolSearch: "Loaded browser tools",
+    tabs_context: "Checked tabs",
+    tabs_create: "Opened tab",
+    tabs_close: "Closed tab",
+    read_page: "Read page",
+    get_page_text: "Read page text",
+    find_elements: "Searched page",
+    screenshot: "Took screenshot",
+    zoom_screenshot: "Zoomed screenshot",
+    navigate: "Navigated",
+    click: "Clicked element",
+    hover: "Hovered element",
+    drag: "Dragged element",
+    type_text: "Typed text",
+    press_key: "Pressed key",
+    scroll: "Scrolled page",
+    form_input: "Updated form field",
+    wait: "Waited",
+    read_console_messages: "Read console",
+    read_network_requests: "Inspected network",
+    javascript_eval: "Ran page script",
+  };
+  return map[cleaned] || cleaned.replace(/_/g, " ");
+}
+
 let currentState = null;
-let selectedAgent = "antigravity";
+let selectedAgent = DEFAULT_AGENTS[0].id;
+let activeView = "chat"; // chat | drawer
+let drawerTab = "settings"; // settings | activity
 let pickedElement = null;
 let settingsDirty = false;
 let localErrorText = "";
+let dismissedWsError = "";
+let lastSeenWsError = "";
+let approvalIndex = 0;
+let lastRenderedApprovalId = null;
+let lastAttachedAgentId = null;
+let lastAttachedTabIds = new Set();
+let popoverOpen = false;
 
-/** @type {Map<string, { requestId: string, agentId: string, entry: {role:string, text:string, tools:string[]}, bodyEl: HTMLElement|null, toolsEl: HTMLElement|null }>} */
+/** @type {Map<string, { requestId: string, agentId: string, entry: {role:string, text:string, tools:string[]}, bodyEl: HTMLElement|null, toolsEl: HTMLElement|null, streamingEl: HTMLElement|null }>} */
 const activeStreamsByAgent = new Map();
 
-/** @type {Record<string, Array<{role:string, text:string, tools?:string[]}>>} */
-const chatHistory = {
-  antigravity: [],
-  codex: [],
-  claude: [],
-  hermes: [],
-};
+/** @type {Map<string, Array<{role:string, text:string, tools?:string[]}>>} */
+const chatHistory = new Map();
 
 const $ = (id) => document.getElementById(id);
 
-const AGENT_BTN_BG = {
-  antigravity: "#1d4ed8",
-  codex: "#047857",
-  claude: "#c2410c",
-  hermes: "#7e22ce",
-};
+function getAgentsList() {
+  const list = currentState?.agents;
+  if (Array.isArray(list) && list.length > 0) {
+    return list;
+  }
+  return DEFAULT_AGENTS;
+}
+
+function getAgentMeta(agentId) {
+  const list = getAgentsList();
+  const found = list.find((a) => a.id === agentId);
+  if (found) return found;
+  return buildDynamicAgentMeta(agentId);
+}
+
+function getAgentHistory(agentId) {
+  let list = chatHistory.get(agentId);
+  if (!list) {
+    list = [];
+    chatHistory.set(agentId, list);
+  }
+  return list;
+}
+
+// --- Safe SVG Icon Factory (strict DOM creation, zero Unicode/emoji icons) ---
+
+function createSvgIcon(name, size = 14) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.75");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+
+  const add = (tag, attrs) => {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      el.setAttribute(k, String(v));
+    }
+    svg.appendChild(el);
+  };
+
+  switch (name) {
+    case "x":
+      add("line", { x1: 18, y1: 6, x2: 6, y2: 18 });
+      add("line", { x1: 6, y1: 6, x2: 18, y2: 18 });
+      break;
+    case "check":
+      add("polyline", { points: "20 6 9 17 4 12" });
+      break;
+    case "plus":
+      add("line", { x1: 12, y1: 5, x2: 12, y2: 19 });
+      add("line", { x1: 5, y1: 12, x2: 19, y2: 12 });
+      break;
+    case "globe":
+      add("circle", { cx: 12, cy: 12, r: 9 });
+      add("line", { x1: 3, y1: 12, x2: 21, y2: 12 });
+      add("path", { d: "M12 3a14 14 0 0 1 3.5 9A14 14 0 0 1 12 21a14 14 0 0 1-3.5-9A14 14 0 0 1 12 3z" });
+      break;
+    case "chevron-left":
+      add("polyline", { points: "15 18 9 12 15 6" });
+      break;
+    case "chevron-right":
+      add("polyline", { points: "9 18 15 12 9 6" });
+      break;
+    case "spinner":
+      add("path", { d: "M21 12a9 9 0 1 1-6.219-8.56" });
+      break;
+    case "crosshair":
+      add("circle", { cx: 12, cy: 12, r: 7 });
+      add("line", { x1: 12, y1: 2, x2: 12, y2: 5 });
+      add("line", { x1: 12, y1: 19, x2: 12, y2: 22 });
+      add("line", { x1: 2, y1: 12, x2: 5, y2: 12 });
+      add("line", { x1: 19, y1: 12, x2: 22, y2: 12 });
+      break;
+    default:
+      add("circle", { cx: 12, cy: 12, r: 8 });
+      break;
+  }
+  return svg;
+}
 
 function setAgentTheme(agentId) {
-  const meta = AGENTS[agentId] || AGENTS.antigravity;
+  const meta = getAgentMeta(agentId);
   document.documentElement.style.setProperty("--accent", meta.color);
-  document.documentElement.style.setProperty("--accent-btn", AGENT_BTN_BG[agentId] || "#1d4ed8");
+  document.documentElement.style.setProperty("--accent-btn", meta.btnBg || "#1D4ED8");
 }
 
 function sendBg(msg) {
@@ -42,60 +170,277 @@ function sendBg(msg) {
 
 function showLocalError(text) {
   localErrorText = text || "";
-  renderHeader();
+  renderErrorBanner();
 }
 
-function updateChatComposerControls() {
-  const stream = activeStreamsByAgent.get(selectedAgent);
-  const chatDisabled = currentState && currentState.allowChat === false;
-  $("cancelChatBtn").classList.toggle("hidden", !stream);
-  $("sendChatBtn").disabled = Boolean(stream || chatDisabled);
-  $("chatInput").disabled = Boolean(chatDisabled);
-  $("chatInput").placeholder = chatDisabled
-    ? "Side-panel chat is disabled for this device on the Pi."
-    : `Ask ${AGENTS[selectedAgent].name} to help with your attached tabs...`;
+function resizeChatInput() {
+  const el = $("chatInput");
+  if (!el) return;
+  el.style.height = "auto";
+  const next = Math.min(148, Math.max(36, el.scrollHeight));
+  el.style.height = `${next}px`;
+}
+
+// --- View & Drawer Navigation ---
+
+function setDrawerTab(tab) {
+  if (tab !== "settings" && tab !== "activity") return;
+  drawerTab = tab;
+
+  const isSettings = drawerTab === "settings";
+  $("tabSettingsBtn").classList.toggle("active", isSettings);
+  $("tabSettingsBtn").setAttribute("aria-selected", String(isSettings));
+  $("tabActivityBtn").classList.toggle("active", !isSettings);
+  $("tabActivityBtn").setAttribute("aria-selected", String(!isSettings));
+
+  $("pane-settings").classList.toggle("active", isSettings);
+  $("pane-activity").classList.toggle("active", !isSettings);
+}
+
+function switchView(nextView, targetDrawerTab = null) {
+  if (nextView !== "chat" && nextView !== "drawer") return;
+  activeView = nextView;
+  closeAgentPopover();
+
+  if (nextView === "drawer" && targetDrawerTab) {
+    setDrawerTab(targetDrawerTab);
+  }
+
+  $("view-chat").classList.toggle("active", activeView === "chat");
+  $("view-drawer").classList.toggle("active", activeView === "drawer");
+
+  const drawerBtn = $("drawerNavBtn");
+  drawerBtn.classList.toggle("active", activeView === "drawer");
+  drawerBtn.setAttribute("aria-pressed", String(activeView === "drawer"));
+}
+
+// --- Floating Agent Switcher Popover ---
+
+function positionAgentPopover() {
+  const btn = $("agentSwitcherBtn");
+  const pop = $("agentPopover");
+  if (!btn || !pop) return;
+  const rect = btn.getBoundingClientRect();
+  const margin = 12;
+  const popWidth = pop.offsetWidth || 248;
+  const left = Math.max(margin, Math.min(rect.left, window.innerWidth - popWidth - margin));
+  const top = rect.bottom + 6;
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+}
+
+function openAgentPopover() {
+  const pop = $("agentPopover");
+  const btn = $("agentSwitcherBtn");
+  renderAgentPopoverList();
+  pop.classList.remove("hidden");
+  btn.setAttribute("aria-expanded", "true");
+  popoverOpen = true;
+  positionAgentPopover();
+}
+
+function closeAgentPopover() {
+  if (!popoverOpen) return;
+  const pop = $("agentPopover");
+  const btn = $("agentSwitcherBtn");
+  pop.classList.add("hidden");
+  btn.setAttribute("aria-expanded", "false");
+  popoverOpen = false;
+}
+
+function toggleAgentPopover() {
+  if (popoverOpen) closeAgentPopover();
+  else openAgentPopover();
+}
+
+function selectAgent(agentId) {
+  selectedAgent = agentId;
+  chrome.storage.local.set({ cthru_selected_agent: selectedAgent }).catch(() => {});
+  setAgentTheme(selectedAgent);
+  closeAgentPopover();
+  renderTopBar();
+  renderContextBar();
+  renderChat();
+  updateChatComposerControls();
+  if (activeView !== "chat") {
+    switchView("chat");
+  }
 }
 
 // --- Renderers (strictly textContent / safe DOM nodes) ---
 
-function renderHeader() {
+function updateChatComposerControls() {
+  const meta = getAgentMeta(selectedAgent);
+  const stream = activeStreamsByAgent.get(selectedAgent);
+  const chatDisabled = currentState && currentState.allowChat === false;
+
+  const isStreaming = Boolean(stream);
+  $("cancelChatBtn").classList.toggle("hidden", !isStreaming);
+  $("sendChatBtn").classList.toggle("hidden", isStreaming);
+  $("sendChatBtn").disabled = Boolean(isStreaming || chatDisabled);
+  $("chatInput").disabled = Boolean(chatDisabled);
+  $("chatInput").placeholder = chatDisabled
+    ? "Side-panel chat is disabled for this device on the Pi."
+    : `Message ${meta.name}...`;
+}
+
+function renderTopBar() {
+  const meta = getAgentMeta(selectedAgent);
+  const attachedCount = (currentState?.attachedTabs?.[selectedAgent] || []).length;
+
+  $("activeAgentDot").style.background = meta.color;
+  $("activeAgentName").textContent = meta.name;
+
+  const tabCountEl = $("activeAgentTabCount");
+  if (attachedCount > 0) {
+    tabCountEl.textContent = String(attachedCount);
+    tabCountEl.classList.remove("hidden");
+  } else {
+    tabCountEl.textContent = "0";
+    tabCountEl.classList.add("hidden");
+  }
+
   if (!currentState) return;
-  const { settings, wsStatus, wsError, paused } = currentState;
+  const { settings, wsStatus, paused } = currentState;
 
-  $("deviceLabel").textContent = settings.deviceId || "C-Thru Pane";
   const dot = $("statusDot");
-  dot.className = `status-dot ${wsStatus}`;
-  dot.title = wsStatus;
+  dot.className = `conn-dot ${wsStatus}`;
 
-  const statusMap = {
-    connected: "Connected to Pi Hub",
-    connecting: "Connecting...",
-    disconnected: "Disconnected",
-    error: "Error",
+  const statusText = {
+    connected: "Connected",
+    connecting: "Connecting",
+    disconnected: "Offline",
+    error: "Connection error",
   };
-  $("statusText").textContent = paused ? "PAUSED (Kill Switch Active)" : statusMap[wsStatus] || wsStatus;
+  const deviceName = settings.deviceId || "C-Thru Pane";
+  $("drawerNavBtn").title = `Settings & Activity · ${statusText[wsStatus] || wsStatus} (${deviceName})`;
 
   const killBtn = $("killBtn");
-  killBtn.textContent = paused ? "Resume" : "Pause All";
   killBtn.classList.toggle("paused", paused);
+  killBtn.setAttribute("aria-pressed", String(paused));
+  killBtn.setAttribute("aria-label", paused ? "Resume agents" : "Pause all agents");
+  $("killLabel").classList.toggle("hidden", !paused);
+  $("killIconPause").classList.toggle("hidden", paused);
+  $("killIconPlay").classList.toggle("hidden", !paused);
+  killBtn.title = paused
+    ? "Agents are paused — click to resume"
+    : "Pause all agents and detach debugger";
 
-  const quickBtn = $("connectQuickBtn");
-  if (wsStatus === "connected") quickBtn.textContent = "Disconnect";
-  else if (wsStatus === "connecting") quickBtn.textContent = "Cancel";
-  else quickBtn.textContent = "Connect";
+  const modeKey = settings.safetyMode || "work_strict";
+  const mode = SAFETY_MODES[modeKey] || SAFETY_MODES.work_strict;
+  $("modeBadge").textContent = SHORT_MODE_LABELS[modeKey] || mode.label;
+  $("modeBadgeBtn").title = `${mode.label}: ${mode.description} (click to configure)`;
 
-  const mode = SAFETY_MODES[settings.safetyMode] || SAFETY_MODES.work_strict;
-  $("modeBadge").textContent = mode.label;
+  const settingsConnMeta = $("settingsConnMeta");
+  const settingsConnBadge = $("settingsConnBadge");
+  const connectBtn = $("connectBtn");
+  const disconnectBtn = $("disconnectBtn");
 
-  const errMsg = localErrorText || wsError || "";
-  const errBanner = $("errorBanner");
+  if (settingsConnMeta && settingsConnBadge) {
+    const badgeState = paused ? "paused" : wsStatus;
+    settingsConnBadge.className = `conn-badge ${badgeState}`;
+    settingsConnMeta.textContent = paused
+      ? "Paused"
+      : wsStatus === "connected"
+      ? `Connected · ${deviceName}`
+      : statusText[wsStatus] || wsStatus;
+  }
+
+  if (connectBtn && disconnectBtn) {
+    const isConnected = wsStatus === "connected";
+    const isConnecting = wsStatus === "connecting";
+    connectBtn.classList.toggle("hidden", isConnected);
+    connectBtn.disabled = isConnecting;
+    connectBtn.textContent = isConnecting ? "Connecting..." : "Connect";
+    disconnectBtn.classList.toggle("hidden", !isConnected && !isConnecting);
+    disconnectBtn.textContent = isConnecting ? "Cancel" : "Disconnect";
+  }
+
+  if (popoverOpen) {
+    renderAgentPopoverList();
+  }
+}
+
+function renderErrorBanner() {
+  const wsError = currentState?.wsError || "";
+  if (wsError !== lastSeenWsError) {
+    lastSeenWsError = wsError;
+    if (wsError && wsError !== dismissedWsError) {
+      dismissedWsError = "";
+    }
+  }
+  const activeWsError = wsError && wsError !== dismissedWsError ? wsError : "";
+  const errMsg = localErrorText || activeWsError;
+
+  const toast = $("errorToast");
+  const textEl = $("errorBannerText");
   if (errMsg) {
-    errBanner.textContent = errMsg;
-    errBanner.title = errMsg;
-    errBanner.classList.remove("hidden");
+    textEl.textContent = errMsg;
+    toast.classList.remove("hidden");
   } else {
-    errBanner.textContent = "";
-    errBanner.classList.add("hidden");
+    textEl.textContent = "";
+    toast.classList.add("hidden");
+  }
+}
+
+function renderAgentPopoverList() {
+  const listEl = $("agentPopoverList");
+  listEl.replaceChildren();
+  const agents = getAgentsList();
+  const attached = currentState?.attachedTabs || {};
+  $("agentPopoverCount").textContent = String(agents.length);
+
+  for (const agent of agents) {
+    const isSelected = agent.id === selectedAgent;
+    const count = (attached[agent.id] || []).length;
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `agent-option${isSelected ? " selected" : ""}`;
+    btn.setAttribute("role", "option");
+    btn.setAttribute("aria-selected", String(isSelected));
+
+    const left = document.createElement("div");
+    left.className = "agent-option-left";
+
+    const dot = document.createElement("span");
+    dot.className = "agent-dot";
+    dot.style.background = agent.color;
+
+    const metaWrap = document.createElement("div");
+    metaWrap.className = "agent-option-meta";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "agent-option-name";
+    nameEl.textContent = agent.name;
+
+    const subEl = document.createElement("span");
+    subEl.className = "agent-option-sub";
+    subEl.textContent = agent.adapter || "Agent";
+
+    metaWrap.append(nameEl, subEl);
+    left.append(dot, metaWrap);
+
+    const right = document.createElement("div");
+    right.className = "agent-option-right";
+
+    if (count > 0) {
+      const badge = document.createElement("span");
+      badge.className = "agent-option-tabs";
+      badge.textContent = count === 1 ? "1 tab" : `${count} tabs`;
+      right.appendChild(badge);
+    }
+
+    if (isSelected) {
+      const checkWrap = document.createElement("span");
+      checkWrap.className = "agent-option-check";
+      checkWrap.appendChild(createSvgIcon("check", 14));
+      right.appendChild(checkWrap);
+    }
+
+    btn.append(left, right);
+    btn.addEventListener("click", () => selectAgent(agent.id));
+    listEl.appendChild(btn);
   }
 }
 
@@ -103,228 +448,421 @@ function renderApprovals() {
   const container = $("approvalsSection");
   container.replaceChildren();
   const pending = currentState?.pendingApprovals || [];
+
+  const jumpBtn = $("approvalJumpBtn");
+  if (jumpBtn) {
+    if (pending.length > 0) {
+      jumpBtn.textContent = pending.length === 1 ? "1 approval" : `${pending.length} approvals`;
+      jumpBtn.classList.remove("hidden");
+    } else {
+      jumpBtn.textContent = "";
+      jumpBtn.classList.add("hidden");
+    }
+  }
+
   if (pending.length === 0) {
+    approvalIndex = 0;
+    lastRenderedApprovalId = null;
     container.classList.add("hidden");
     return;
   }
+
   container.classList.remove("hidden");
+  if (approvalIndex >= pending.length) approvalIndex = pending.length - 1;
+  if (approvalIndex < 0) approvalIndex = 0;
 
-  for (const item of pending) {
-    const card = document.createElement("div");
-    card.className = "approval-card";
+  const item = pending[approvalIndex];
+  const shouldAnimate = item.id !== lastRenderedApprovalId;
+  lastRenderedApprovalId = item.id;
+  const agentMeta = getAgentMeta(item.agentId);
 
-    const head = document.createElement("div");
-    head.className = "approval-head";
-    const title = document.createElement("span");
-    title.textContent = `${item.agentName} wants to run ${item.tool}`;
-    const risk = document.createElement("span");
-    risk.className = `risk-badge ${item.risk === "high" ? "high" : "medium"}`;
-    risk.textContent = item.risk || "medium";
-    head.append(title, risk);
+  const sheet = document.createElement("div");
+  sheet.className = shouldAnimate ? "approval-sheet sheet-enter" : "approval-sheet";
 
-    // Always surface the exact tab title + origin so risky prompts cannot hide their target
-    if (item.tabTitle || item.tabUrl) {
-      const targetMeta = document.createElement("div");
-      targetMeta.className = "approval-reason";
-      targetMeta.textContent = `Tab: ${item.tabTitle || "(untitled)"}${item.tabUrl ? ` — ${item.tabUrl}` : ""}`;
-      card.append(head, targetMeta);
-    } else {
-      card.append(head);
+  const head = document.createElement("div");
+  head.className = "approval-head";
+
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "approval-title-wrap";
+
+  const dot = document.createElement("span");
+  dot.className = "agent-dot";
+  dot.style.background = item.agentColor || agentMeta.color;
+
+  const title = document.createElement("span");
+  title.className = "approval-title";
+  title.textContent = `${item.agentName || agentMeta.name} wants to ${item.tool}`;
+  titleWrap.append(dot, title);
+  head.appendChild(titleWrap);
+
+  if (pending.length > 1) {
+    const queueNav = document.createElement("div");
+    queueNav.className = "queue-nav";
+
+    const prevBtn = document.createElement("button");
+    prevBtn.type = "button";
+    prevBtn.className = "queue-nav-btn";
+    prevBtn.setAttribute("aria-label", "Previous approval");
+    prevBtn.appendChild(createSvgIcon("chevron-left", 12));
+    prevBtn.addEventListener("click", () => {
+      approvalIndex = (approvalIndex - 1 + pending.length) % pending.length;
+      renderApprovals();
+    });
+
+    const countText = document.createElement("span");
+    countText.textContent = `${approvalIndex + 1}/${pending.length}`;
+
+    const nextBtn = document.createElement("button");
+    nextBtn.type = "button";
+    nextBtn.className = "queue-nav-btn";
+    nextBtn.setAttribute("aria-label", "Next approval");
+    nextBtn.appendChild(createSvgIcon("chevron-right", 12));
+    nextBtn.addEventListener("click", () => {
+      approvalIndex = (approvalIndex + 1) % pending.length;
+      renderApprovals();
+    });
+
+    queueNav.append(prevBtn, countText, nextBtn);
+    head.appendChild(queueNav);
+  }
+
+  sheet.appendChild(head);
+
+  if (item.tabTitle || item.tabUrl) {
+    const targetBox = document.createElement("div");
+    targetBox.className = "approval-target";
+
+    const iconWrap = document.createElement("span");
+    iconWrap.className = "approval-target-icon";
+    iconWrap.appendChild(createSvgIcon("globe", 13));
+
+    const metaCol = document.createElement("div");
+    metaCol.className = "approval-target-meta";
+
+    const tabTitleEl = document.createElement("div");
+    tabTitleEl.className = "approval-target-title";
+    tabTitleEl.textContent = item.tabTitle || "(untitled)";
+    tabTitleEl.title = item.tabTitle || "";
+    metaCol.appendChild(tabTitleEl);
+
+    if (item.tabUrl) {
+      const tabUrlEl = document.createElement("div");
+      tabUrlEl.className = "approval-target-url";
+      tabUrlEl.textContent = item.tabUrl;
+      tabUrlEl.title = item.tabUrl;
+      metaCol.appendChild(tabUrlEl);
     }
 
+    targetBox.append(iconWrap, metaCol);
+    sheet.appendChild(targetBox);
+  }
+
+  if (item.summary) {
     const summary = document.createElement("div");
     summary.className = "approval-summary";
-    summary.style.maxHeight = "120px";
-    summary.style.overflowY = "auto";
-    summary.textContent = item.summary || item.tool;
+    summary.textContent = item.summary;
+    sheet.appendChild(summary);
+  }
 
+  if (item.reason) {
     const reason = document.createElement("div");
     reason.className = "approval-reason";
-    reason.textContent = item.reason || "";
-
-    const btns = document.createElement("div");
-    btns.className = "approval-buttons";
-
-    const allowOnce = document.createElement("button");
-    allowOnce.type = "button";
-    allowOnce.className = "btn btn-sm btn-ok";
-    allowOnce.textContent = "Allow Once";
-    allowOnce.addEventListener("click", () => {
-      sendBg({ type: "ui:approval_response", id: item.id, approved: true, allowDomain: false });
-    });
-    btns.appendChild(allowOnce);
-
-    if (item.canAllowDomain && item.domain) {
-      const allowDomain = document.createElement("button");
-      allowDomain.type = "button";
-      allowDomain.className = "btn btn-sm btn-accent";
-      allowDomain.textContent = `Allow ${item.agentName} on ${item.domain} (session)`;
-      allowDomain.addEventListener("click", () => {
-        sendBg({ type: "ui:approval_response", id: item.id, approved: true, allowDomain: true });
-      });
-      btns.appendChild(allowDomain);
-    }
-
-    const deny = document.createElement("button");
-    deny.type = "button";
-    deny.className = "btn btn-sm btn-danger";
-    deny.textContent = "Deny";
-    deny.addEventListener("click", () => {
-      sendBg({ type: "ui:approval_response", id: item.id, approved: false });
-    });
-    btns.appendChild(deny);
-
-    card.append(summary, reason, btns);
-    container.appendChild(card);
+    reason.textContent = item.reason;
+    sheet.appendChild(reason);
   }
+
+  const actions = document.createElement("div");
+  actions.className = "approval-actions";
+
+  const primaryRow = document.createElement("div");
+  primaryRow.className = "approval-actions-row";
+
+  const allowOnce = document.createElement("button");
+  allowOnce.type = "button";
+  allowOnce.className = "btn btn-ok";
+  allowOnce.textContent = "Allow";
+  allowOnce.addEventListener("click", () => {
+    sendBg({ type: "ui:approval_response", id: item.id, approved: true, allowDomain: false });
+  });
+
+  const deny = document.createElement("button");
+  deny.type = "button";
+  deny.className = "btn btn-danger-soft";
+  deny.textContent = "Deny";
+  deny.addEventListener("click", () => {
+    sendBg({ type: "ui:approval_response", id: item.id, approved: false });
+  });
+
+  primaryRow.append(allowOnce, deny);
+  actions.appendChild(primaryRow);
+
+  if (item.canAllowDomain && item.domain) {
+    const allowDomain = document.createElement("button");
+    allowDomain.type = "button";
+    allowDomain.className = "approval-domain-link";
+    allowDomain.textContent = `Allow on ${item.domain} for this session`;
+    allowDomain.addEventListener("click", () => {
+      sendBg({ type: "ui:approval_response", id: item.id, approved: true, allowDomain: true });
+    });
+    actions.appendChild(allowDomain);
+  }
+
+  sheet.appendChild(actions);
+  container.appendChild(sheet);
 }
 
-function renderAgentBar() {
-  const bar = $("agentBar");
-  bar.replaceChildren();
-  const attached = currentState?.attachedTabs || {};
-  for (const agentId of AGENT_ORDER) {
-    const meta = AGENTS[agentId];
-    const count = (attached[agentId] || []).length;
-    const isActive = agentId === selectedAgent;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `agent-btn${isActive ? " active" : ""}`;
-    btn.setAttribute("aria-pressed", String(isActive));
-    const dot = document.createElement("span");
-    dot.className = "agent-dot";
-    dot.style.background = meta.color;
-    const label = document.createElement("span");
-    label.textContent = count > 0 ? `${meta.name} (${count})` : meta.name;
-    btn.append(dot, label);
-    btn.addEventListener("click", () => {
-      selectedAgent = agentId;
-      setAgentTheme(selectedAgent);
-      renderAgentBar();
-      renderAttachedTabs();
-      renderChat();
-      updateChatComposerControls();
-    });
-    bar.appendChild(btn);
-  }
-}
+function renderContextBar() {
+  const bar = $("contextBar");
+  const tabsList = $("attachedTabsList");
+  const pickedWrap = $("pickedChipWrap");
 
-function renderAttachedTabs() {
-  const list = $("attachedTabsList");
-  list.replaceChildren();
+  tabsList.replaceChildren();
+  pickedWrap.replaceChildren();
+
   const tabs = currentState?.attachedTabs?.[selectedAgent] || [];
-  if (tabs.length === 0) {
-    const hint = document.createElement("span");
-    hint.className = "empty-hint";
-    hint.textContent = `No tabs opted in for ${AGENTS[selectedAgent].name}. Click "+ Attach Tab" or drag a tab into its group.`;
-    list.appendChild(hint);
-    return;
+  const switchedAgent = selectedAgent !== lastAttachedAgentId;
+  if (switchedAgent) {
+    lastAttachedAgentId = selectedAgent;
+    lastAttachedTabIds = new Set(tabs.map((t) => t.tab_id));
   }
 
   for (const tab of tabs) {
+    const isNewChip = !switchedAgent && !lastAttachedTabIds.has(tab.tab_id);
     const chip = document.createElement("span");
-    chip.className = "tab-chip";
+    chip.className = `tab-chip${tab.blocked ? " blocked" : ""}${isNewChip ? " chip-enter" : ""}`;
     chip.title = tab.url || tab.title;
 
     const title = document.createElement("span");
     title.className = "tab-chip-title";
-    title.textContent = tab.blocked ? `[BLOCKED] ${tab.title}` : tab.title;
+    title.textContent = tab.blocked ? `[Blocked] ${tab.title}` : tab.title;
 
     const x = document.createElement("button");
     x.type = "button";
     x.className = "tab-chip-x";
-    x.title = "Detach tab from agent";
+    x.title = "Detach tab";
     x.setAttribute("aria-label", `Detach ${tab.title}`);
-    x.textContent = "×";
+    x.appendChild(createSvgIcon("x", 11));
     x.addEventListener("click", () => {
       sendBg({ type: "ui:detach_tab", tabId: tab.tab_id });
     });
 
     chip.append(title, x);
-    list.appendChild(chip);
+    tabsList.appendChild(chip);
   }
+  lastAttachedTabIds = new Set(tabs.map((t) => t.tab_id));
+
+  if (pickedElement) {
+    pickedWrap.classList.remove("hidden");
+    const chip = document.createElement("span");
+    chip.className = "tab-chip picked chip-enter";
+
+    const icon = createSvgIcon("crosshair", 12);
+
+    const label = document.createElement("span");
+    label.className = "tab-chip-title";
+    label.textContent = `<${pickedElement.element.tag}> ${pickedElement.element.text || pickedElement.element.ref}`;
+
+    const x = document.createElement("button");
+    x.type = "button";
+    x.className = "tab-chip-x";
+    x.setAttribute("aria-label", "Remove picked element");
+    x.appendChild(createSvgIcon("x", 11));
+    x.addEventListener("click", () => {
+      pickedElement = null;
+      renderContextBar();
+    });
+
+    chip.append(icon, label, x);
+    pickedWrap.appendChild(chip);
+  } else {
+    pickedWrap.classList.add("hidden");
+  }
+
+  bar.classList.toggle("hidden", tabs.length === 0 && !pickedElement);
 }
 
-function renderPickedElement() {
-  const wrap = $("pickedChipWrap");
-  wrap.replaceChildren();
-  if (!pickedElement) {
-    wrap.classList.add("hidden");
+function updateToolDisclosure(disclosureEl, summaryLabelEl, tools, isStreaming) {
+  const count = tools.length;
+  if (count === 0) {
+    disclosureEl.classList.add("hidden");
     return;
   }
-  wrap.classList.remove("hidden");
-  const chip = document.createElement("span");
-  chip.className = "tab-chip";
-  const label = document.createElement("span");
-  label.className = "tab-chip-title";
-  label.textContent = `Picked <${pickedElement.element.tag}> ${pickedElement.element.text || pickedElement.element.ref}`;
-  const x = document.createElement("button");
-  x.type = "button";
-  x.className = "tab-chip-x";
-  x.setAttribute("aria-label", "Remove picked element");
-  x.textContent = "×";
-  x.addEventListener("click", () => {
-    pickedElement = null;
-    renderPickedElement();
-  });
-  chip.append(label, x);
-  wrap.appendChild(chip);
+  disclosureEl.classList.remove("hidden");
+  const base = count === 1 ? "1 step" : `${count} steps`;
+  if (isStreaming) {
+    summaryLabelEl.textContent = `${base} · ${formatToolStep(tools[count - 1])}`;
+  } else {
+    summaryLabelEl.textContent = base;
+  }
 }
 
-function appendChatDom(entry) {
+function appendChatDom(entry, isStreaming = false) {
   const box = $("chatMessages");
+  const meta = getAgentMeta(selectedAgent);
+
   const msgEl = document.createElement("div");
-  msgEl.className = `msg ${entry.role}`;
+  const shouldAnimate = Boolean(entry._animate);
+  if (shouldAnimate) entry._animate = false;
+  msgEl.className = `msg ${entry.role}${shouldAnimate ? " msg-enter" : ""}`;
 
-  const roleEl = document.createElement("div");
-  roleEl.className = "msg-role";
-  roleEl.textContent =
-    entry.role === "user"
-      ? "You"
-      : entry.role === "error"
-      ? "Error"
-      : AGENTS[selectedAgent].name;
+  let workingEl = null;
+  let workingTextEl = null;
 
-  const bodyEl = document.createElement("div");
-  bodyEl.textContent = entry.text || "";
+  if (entry.role !== "user") {
+    const header = document.createElement("div");
+    header.className = "msg-header";
 
-  const toolsEl = document.createElement("div");
-  toolsEl.className = "msg-tools";
-  for (const t of entry.tools || []) {
-    const pill = document.createElement("span");
-    pill.className = "tool-pill";
-    pill.textContent = t;
-    toolsEl.appendChild(pill);
+    if (entry.role === "assistant") {
+      const dot = document.createElement("span");
+      dot.className = "agent-dot";
+      header.appendChild(dot);
+    }
+
+    const roleEl = document.createElement("span");
+    roleEl.textContent = entry.role === "error" ? "Notice" : meta.name;
+    header.appendChild(roleEl);
+
+    msgEl.appendChild(header);
   }
 
-  msgEl.append(roleEl, bodyEl, toolsEl);
+  const bodyEl = document.createElement("div");
+  bodyEl.className = "msg-body";
+  bodyEl.textContent = entry.text || "";
+
+  // Collapsible steps disclosure (collapsed by default)
+  const disclosureEl = document.createElement("details");
+  disclosureEl.className = "tool-disclosure hidden";
+
+  const summaryEl = document.createElement("summary");
+  summaryEl.className = "tool-summary";
+  const chev = createSvgIcon("chevron-right", 13);
+  chev.classList.add("tool-chevron");
+  const summaryLabelEl = document.createElement("span");
+  summaryEl.append(chev, summaryLabelEl);
+
+  const toolsEl = document.createElement("div");
+  toolsEl.className = "tool-list";
+  const tools = entry.tools || [];
+  for (const t of tools) {
+    const step = document.createElement("div");
+    step.className = "tool-step";
+    step.textContent = formatToolStep(t);
+    toolsEl.appendChild(step);
+  }
+  disclosureEl.append(summaryEl, toolsEl);
+  updateToolDisclosure(disclosureEl, summaryLabelEl, tools, isStreaming);
+
+  msgEl.append(bodyEl, disclosureEl);
+
+  if (entry.role === "assistant" && isStreaming) {
+    workingEl = document.createElement("div");
+    workingEl.className = "msg-working-bar";
+    const spin = createSvgIcon("spinner", 13);
+    spin.classList.add("working-spinner");
+    workingTextEl = document.createElement("span");
+    const lastTool = tools.length > 0 ? formatToolStep(tools[tools.length - 1]) : "";
+    workingTextEl.textContent = lastTool
+      ? `${meta.name} is working · ${lastTool}...`
+      : `${meta.name} is working...`;
+    workingEl.append(spin, workingTextEl);
+    msgEl.appendChild(workingEl);
+  }
+
   box.appendChild(msgEl);
   box.scrollTop = box.scrollHeight;
-  return { msgEl, bodyEl, toolsEl };
+  return { msgEl, bodyEl, toolsEl, disclosureEl, summaryLabelEl, workingEl, workingTextEl };
+}
+
+function renderChatEmptyState(box) {
+  const meta = getAgentMeta(selectedAgent);
+  const tabs = currentState?.attachedTabs?.[selectedAgent] || [];
+  const connected = currentState?.wsStatus === "connected";
+
+  const empty = document.createElement("div");
+  empty.className = "chat-empty";
+
+  const head = document.createElement("div");
+  head.className = "chat-empty-head";
+
+  const dot = document.createElement("span");
+  dot.className = "chat-empty-dot";
+  dot.style.background = meta.color;
+
+  const title = document.createElement("h1");
+  title.className = "chat-empty-title";
+  title.textContent = meta.name;
+
+  head.append(dot, title);
+
+  const desc = document.createElement("p");
+  desc.className = "chat-empty-desc";
+  desc.textContent =
+    tabs.length === 0
+      ? "Attach a browser tab to let this agent read and act while you keep browsing."
+      : `${tabs.length} ${tabs.length === 1 ? "tab" : "tabs"} attached. Ask ${meta.name} to inspect or take action.`;
+
+  empty.append(head, desc);
+
+  const actions = document.createElement("div");
+  actions.className = "chat-empty-actions";
+
+  if (tabs.length === 0) {
+    const attachBtn = document.createElement("button");
+    attachBtn.type = "button";
+    attachBtn.className = "btn btn-secondary";
+    attachBtn.append(createSvgIcon("plus", 14));
+    const label = document.createElement("span");
+    label.textContent = "Attach current tab";
+    attachBtn.appendChild(label);
+    attachBtn.addEventListener("click", () => attachCurrentTab());
+    actions.appendChild(attachBtn);
+  }
+
+  if (!connected) {
+    const settingsBtn = document.createElement("button");
+    settingsBtn.type = "button";
+    settingsBtn.className = "btn btn-ghost";
+    settingsBtn.textContent = "Connect Hub";
+    settingsBtn.addEventListener("click", () => switchView("drawer", "settings"));
+    actions.appendChild(settingsBtn);
+  }
+
+  if (actions.childNodes.length > 0) {
+    empty.appendChild(actions);
+  }
+
+  box.appendChild(empty);
 }
 
 function renderChat() {
   const box = $("chatMessages");
   box.replaceChildren();
-  const entries = chatHistory[selectedAgent] || [];
+  const entries = getAgentHistory(selectedAgent);
   const activeStream = activeStreamsByAgent.get(selectedAgent);
   if (activeStream) {
     activeStream.bodyEl = null;
     activeStream.toolsEl = null;
+    activeStream.disclosureEl = null;
+    activeStream.summaryLabelEl = null;
+    activeStream.workingEl = null;
+    activeStream.workingTextEl = null;
   }
+
   if (entries.length === 0) {
-    const hint = document.createElement("div");
-    hint.className = "empty-hint";
-    hint.textContent = `Chat with ${AGENTS[selectedAgent].name} about your attached tabs, or drive your browser from your terminal on the Pi. You can keep browsing other tabs freely while it works.`;
-    box.appendChild(hint);
+    renderChatEmptyState(box);
     return;
   }
+
   for (const e of entries) {
-    const refs = appendChatDom(e);
-    if (activeStream && activeStream.entry === e) {
-      // Re-bind live streaming DOM references after switching agents back and forth
+    const isStreamEntry = Boolean(activeStream && activeStream.entry === e);
+    const refs = appendChatDom(e, isStreamEntry);
+    if (isStreamEntry) {
       activeStream.bodyEl = refs.bodyEl;
       activeStream.toolsEl = refs.toolsEl;
+      activeStream.disclosureEl = refs.disclosureEl;
+      activeStream.summaryLabelEl = refs.summaryLabelEl;
+      activeStream.workingEl = refs.workingEl;
+      activeStream.workingTextEl = refs.workingTextEl;
     }
   }
 }
@@ -333,39 +871,134 @@ function renderAudit() {
   const list = $("auditList");
   list.replaceChildren();
   const entries = [...(currentState?.auditLog || [])].reverse();
+  $("auditCount").textContent =
+    entries.length === 1 ? "1 event" : `${entries.length} events`;
+
   if (entries.length === 0) {
-    const hint = document.createElement("div");
-    hint.className = "empty-hint";
-    hint.textContent = "No browser actions recorded yet.";
-    list.appendChild(hint);
+    const empty = document.createElement("div");
+    empty.className = "audit-empty";
+    empty.textContent = "No browser actions recorded yet.";
+    list.appendChild(empty);
     return;
   }
+
   for (const item of entries) {
     const el = document.createElement("div");
     el.className = "audit-item";
+
     const top = document.createElement("div");
     top.className = "audit-top";
-    const left = document.createElement("strong");
-    const ts = new Date(item.ts).toLocaleTimeString();
-    left.textContent = `${ts} · ${item.agent} · ${item.tool}`;
+
+    const left = document.createElement("div");
+    left.className = "audit-left";
+
+    const dot = document.createElement("span");
+    dot.className = "agent-dot";
+    dot.style.background =
+      item.agent === "system" ? "#8F8D85" : getAgentMeta(item.agent).color;
+
+    const agentSpan = document.createElement("span");
+    agentSpan.className = "audit-agent";
+    agentSpan.textContent =
+      item.agent === "system" ? "System" : getAgentMeta(item.agent).name;
+
+    const toolSpan = document.createElement("span");
+    toolSpan.className = "audit-tool";
+    toolSpan.textContent = item.tool || "";
+
+    left.append(dot, agentSpan, toolSpan);
+
+    const right = document.createElement("div");
+    right.className = "audit-right";
+
     const status = document.createElement("span");
-    status.className = `audit-status ${item.status}`;
-    status.textContent = item.status;
-    top.append(left, status);
+    status.className = `audit-status ${item.status || ""}`;
+    status.textContent = item.status || "";
 
-    const detail = document.createElement("div");
-    detail.className = "audit-detail";
-    detail.textContent = item.detail || "";
+    const time = document.createElement("span");
+    time.className = "audit-time";
+    time.textContent = new Date(item.ts).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
 
-    el.append(top, detail);
+    right.append(status, time);
+    top.append(left, right);
+    el.appendChild(top);
+
+    if (item.detail) {
+      const detail = document.createElement("div");
+      detail.className = "audit-detail";
+      detail.textContent = item.detail;
+      el.appendChild(detail);
+    }
+
     list.appendChild(el);
   }
 }
 
+function renderAgentColors() {
+  const list = $("agentColorsList");
+  if (!list) return;
+  list.replaceChildren();
+
+  const agents = getAgentsList();
+  const palette = Array.isArray(COLOR_PALETTE) ? COLOR_PALETTE : [];
+
+  for (const agent of agents) {
+    const row = document.createElement("div");
+    row.className = "agent-color-row";
+    row.setAttribute("role", "listitem");
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "agent-color-name";
+    nameEl.textContent = agent.name;
+    nameEl.title = agent.name;
+
+    const swatchesWrap = document.createElement("div");
+    swatchesWrap.className = "agent-color-swatches";
+    swatchesWrap.setAttribute("role", "group");
+    swatchesWrap.setAttribute("aria-label", `${agent.name} color`);
+
+    for (const swatch of palette) {
+      const isSelected = agent.colorId
+        ? agent.colorId === swatch.id
+        : (agent.color || "").toLowerCase() === (swatch.color || "").toLowerCase();
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `color-swatch${isSelected ? " active" : ""}`;
+      btn.style.background = swatch.color;
+      btn.title = swatch.label;
+      btn.setAttribute("aria-label", `Set ${agent.name} color to ${swatch.label}`);
+      btn.setAttribute("aria-pressed", String(isSelected));
+      btn.addEventListener("click", async () => {
+        const res = await sendBg({
+          type: "ui:set_agent_color",
+          agentId: agent.id,
+          colorId: swatch.id,
+        });
+        if (res?.state) {
+          currentState = res.state;
+          renderAll();
+        } else if (res && !res.ok && res.error) {
+          showLocalError(res.error);
+        }
+      });
+
+      swatchesWrap.appendChild(btn);
+    }
+
+    row.append(nameEl, swatchesWrap);
+    list.appendChild(row);
+  }
+}
+
 function renderSettings({ force = false } = {}) {
+  renderAgentColors();
   if (!currentState) return;
   const s = currentState.settings;
-  // Never overwrite unsaved user edits during background tab-update broadcasts
   if (force || !settingsDirty) {
     $("hubUrlInput").value = s.hubUrl || "";
     $("deviceIdInput").value = s.deviceId || "";
@@ -373,39 +1006,73 @@ function renderSettings({ force = false } = {}) {
     $("blockedDomainsInput").value = (s.blockedDomains || []).join("\n");
     settingsDirty = false;
   }
-  $("tokenSavedHint").textContent = s.hasToken ? "(saved — leave blank to keep)" : "";
+  $("tokenSavedHint").textContent = s.hasToken ? "(saved)" : "";
 
   const domList = $("approvedDomainsList");
   domList.replaceChildren();
   const approved = currentState.approvedDomains || [];
   if (approved.length === 0) {
     const hint = document.createElement("span");
-    hint.className = "empty-hint";
-    hint.textContent = "None (prompts active for all domains).";
+    hint.className = "empty-note";
+    hint.textContent = "None for this session.";
     domList.appendChild(hint);
   } else {
     for (const d of approved) {
       const chip = document.createElement("span");
-      chip.className = "tab-chip";
+      chip.className = "domain-chip";
       chip.textContent = d;
       domList.appendChild(chip);
     }
   }
 }
 
+function syncSelectedAgentWithState() {
+  const agents = getAgentsList();
+  if (agents.length === 0) return;
+  const stillExists = agents.some((a) => a.id === selectedAgent);
+  if (
+    !stillExists &&
+    !activeStreamsByAgent.has(selectedAgent) &&
+    getAgentHistory(selectedAgent).length === 0
+  ) {
+    selectedAgent = agents[0].id;
+  }
+  setAgentTheme(selectedAgent);
+}
+
 function renderAll({ forceSettings = false } = {}) {
-  renderHeader();
+  syncSelectedAgentWithState();
+  renderTopBar();
+  renderErrorBanner();
   renderApprovals();
-  renderAgentBar();
-  renderAttachedTabs();
+  renderContextBar();
   renderAudit();
   renderSettings({ force: forceSettings });
   updateChatComposerControls();
+
+  if (getAgentHistory(selectedAgent).length === 0) {
+    renderChat();
+  }
 }
 
-// --- Settings Save Helper (eliminates setTimeout race with Connect) ---
+// --- Actions ---
 
-for (const id of ["hubUrlInput", "deviceIdInput", "tokenInput", "safetyModeSelect", "blockedDomainsInput"]) {
+async function attachCurrentTab() {
+  const res = await sendBg({ type: "ui:attach_current_tab", agentId: selectedAgent });
+  if (res && !res.ok && res.error) {
+    showLocalError(res.error);
+  } else {
+    showLocalError("");
+  }
+}
+
+for (const id of [
+  "hubUrlInput",
+  "deviceIdInput",
+  "tokenInput",
+  "safetyModeSelect",
+  "blockedDomainsInput",
+]) {
   $(id).addEventListener("input", () => {
     settingsDirty = true;
     if (localErrorText) showLocalError("");
@@ -447,40 +1114,55 @@ async function saveSettingsFromForm() {
 
 // --- Event Listeners ---
 
-document.querySelectorAll(".view-tab").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const view = btn.dataset.view;
-    document.querySelectorAll(".view-tab").forEach((b) => {
-      const active = b === btn;
-      b.classList.toggle("active", active);
-      b.setAttribute("aria-selected", String(active));
-    });
-    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${view}`));
-  });
+$("agentSwitcherBtn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  toggleAgentPopover();
+});
+
+document.addEventListener("click", (e) => {
+  if (!popoverOpen) return;
+  const pop = $("agentPopover");
+  const btn = $("agentSwitcherBtn");
+  if (!pop.contains(e.target) && !btn.contains(e.target)) {
+    closeAgentPopover();
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && popoverOpen) {
+    closeAgentPopover();
+    $("agentSwitcherBtn").focus();
+  }
+});
+
+window.addEventListener("resize", () => {
+  if (popoverOpen) positionAgentPopover();
 });
 
 $("killBtn").addEventListener("click", () => sendBg({ type: "ui:toggle_pause" }));
 
-$("connectQuickBtn").addEventListener("click", () => {
-  if (currentState?.wsStatus === "connected" || currentState?.wsStatus === "connecting") {
-    sendBg({ type: "ui:disconnect" });
-  } else {
-    if (!currentState?.settings?.hubUrl || !currentState?.settings?.hasToken) {
-      document.querySelector('[data-view="settings"]').click();
-      return;
-    }
-    sendBg({ type: "ui:connect" });
-  }
+$("drawerNavBtn").addEventListener("click", () => {
+  switchView(activeView === "drawer" ? "chat" : "drawer");
 });
 
-$("attachTabBtn").addEventListener("click", async () => {
-  const res = await sendBg({ type: "ui:attach_current_tab", agentId: selectedAgent });
-  if (res && !res.ok && res.error) {
-    showLocalError(res.error);
-  } else {
-    showLocalError("");
-  }
+$("drawerBackBtn").addEventListener("click", () => switchView("chat"));
+$("approvalJumpBtn").addEventListener("click", () => switchView("chat"));
+
+$("tabSettingsBtn").addEventListener("click", () => setDrawerTab("settings"));
+$("tabActivityBtn").addEventListener("click", () => setDrawerTab("activity"));
+
+$("modeBadgeBtn").addEventListener("click", () => {
+  switchView("drawer", "settings");
+  $("safetyModeSelect").focus();
 });
+
+$("errorDismissBtn").addEventListener("click", () => {
+  localErrorText = "";
+  dismissedWsError = currentState?.wsError || "";
+  renderErrorBanner();
+});
+
+$("attachTabBtn").addEventListener("click", () => attachCurrentTab());
 
 $("pickElemBtn").addEventListener("click", async () => {
   const res = await sendBg({ type: "ui:start_element_picker", agentId: selectedAgent });
@@ -510,16 +1192,21 @@ $("disconnectBtn").addEventListener("click", () => sendBg({ type: "ui:disconnect
 
 // --- Chat Handling ---
 
+$("chatInput").addEventListener("input", resizeChatInput);
+
 $("chatForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (activeStreamsByAgent.has(selectedAgent)) return;
   const input = $("chatInput");
   const text = input.value.trim();
   if (!text) return;
+
+  const history = getAgentHistory(selectedAgent);
   if (currentState?.wsStatus !== "connected") {
-    chatHistory[selectedAgent].push({
+    history.push({
       role: "error",
       text: "Connect to your Pi Hub in Settings first.",
+      _animate: true,
     });
     renderChat();
     return;
@@ -527,21 +1214,24 @@ $("chatForm").addEventListener("submit", async (e) => {
 
   const agentForTurn = selectedAgent;
   const requestId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-  const userEntry = { role: "user", text };
-  const assistantEntry = { role: "assistant", text: "", tools: [] };
-  chatHistory[agentForTurn].push(userEntry, assistantEntry);
+  const userEntry = { role: "user", text, _animate: true };
+  const assistantEntry = { role: "assistant", text: "", tools: [], _animate: true };
+  history.push(userEntry, assistantEntry);
   input.value = "";
-  renderChat();
+  resizeChatInput();
 
-  const box = $("chatMessages");
-  const lastMsg = box.lastElementChild;
   activeStreamsByAgent.set(agentForTurn, {
     requestId,
     agentId: agentForTurn,
     entry: assistantEntry,
-    bodyEl: lastMsg?.children[1] || null,
-    toolsEl: lastMsg?.children[2] || null,
+    bodyEl: null,
+    toolsEl: null,
+    disclosureEl: null,
+    summaryLabelEl: null,
+    workingEl: null,
+    workingTextEl: null,
   });
+  renderChat();
   updateChatComposerControls();
 
   const payload = {
@@ -552,7 +1242,7 @@ $("chatForm").addEventListener("submit", async (e) => {
     pickedElement,
   };
   pickedElement = null;
-  renderPickedElement();
+  renderContextBar();
 
   const res = await sendBg(payload);
   if (!res?.ok) {
@@ -573,7 +1263,11 @@ $("chatInput").addEventListener("keydown", (e) => {
 $("cancelChatBtn").addEventListener("click", () => {
   const stream = activeStreamsByAgent.get(selectedAgent);
   if (stream) {
-    sendBg({ type: "ui:chat_cancel", sessionId: stream.requestId });
+    sendBg({ type: "ui:chat_cancel", sessionId: stream.requestId, agentId: selectedAgent });
+    if (stream.workingEl) stream.workingEl.remove();
+    if (stream.disclosureEl && stream.summaryLabelEl) {
+      updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, false);
+    }
     activeStreamsByAgent.delete(selectedAgent);
     updateChatComposerControls();
   }
@@ -582,10 +1276,10 @@ $("cancelChatBtn").addEventListener("click", () => {
 $("resetChatBtn").addEventListener("click", () => {
   const stream = activeStreamsByAgent.get(selectedAgent);
   if (stream) {
-    sendBg({ type: "ui:chat_cancel", sessionId: stream.requestId });
+    sendBg({ type: "ui:chat_cancel", sessionId: stream.requestId, agentId: selectedAgent });
     activeStreamsByAgent.delete(selectedAgent);
   }
-  chatHistory[selectedAgent] = [];
+  chatHistory.set(selectedAgent, []);
   renderChat();
   updateChatComposerControls();
   sendBg({ type: "ui:chat_reset", agentId: selectedAgent });
@@ -599,6 +1293,10 @@ function abortAllStreamsOnDisconnect() {
     stream.entry.text += (stream.entry.text ? "\n\n" : "") + "Disconnected from Pi Hub.";
     if (agentId === selectedAgent && stream.bodyEl) {
       stream.bodyEl.textContent = stream.entry.text;
+    }
+    if (stream.workingEl) stream.workingEl.remove();
+    if (stream.disclosureEl && stream.summaryLabelEl) {
+      updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, false);
     }
   }
   activeStreamsByAgent.clear();
@@ -621,8 +1319,8 @@ chrome.runtime.onMessage.addListener((msg) => {
     }
   } else if (msg.type === "ui:element_picked") {
     pickedElement = msg;
-    renderPickedElement();
-    document.querySelector('[data-view="chat"]').click();
+    renderContextBar();
+    switchView("chat");
     $("chatInput").focus();
   } else if (msg.type === "ui:chat_event" && msg.event) {
     const ev = msg.event;
@@ -643,13 +1341,28 @@ chrome.runtime.onMessage.addListener((msg) => {
       }
     } else if (ev.event === "tool" && ev.tool) {
       stream.entry.tools.push(ev.tool);
-      if (selectedAgent === stream.agentId && stream.toolsEl) {
-        const pill = document.createElement("span");
-        pill.className = "tool-pill";
-        pill.textContent = ev.tool;
-        stream.toolsEl.appendChild(pill);
+      if (selectedAgent === stream.agentId) {
+        const niceLabel = formatToolStep(ev.tool);
+        if (stream.toolsEl) {
+          const step = document.createElement("div");
+          step.className = "tool-step";
+          step.textContent = niceLabel;
+          stream.toolsEl.appendChild(step);
+        }
+        if (stream.disclosureEl && stream.summaryLabelEl) {
+          updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, true);
+        }
+        if (stream.workingTextEl) {
+          const meta = getAgentMeta(stream.agentId);
+          stream.workingTextEl.textContent = `${meta.name} is working · ${niceLabel}...`;
+        }
+        $("chatMessages").scrollTop = $("chatMessages").scrollHeight;
       }
     } else if (ev.event === "done") {
+      if (stream.workingEl) stream.workingEl.remove();
+      if (stream.disclosureEl && stream.summaryLabelEl) {
+        updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, false);
+      }
       activeStreamsByAgent.delete(stream.agentId);
       updateChatComposerControls();
     } else if (ev.event === "error") {
@@ -657,18 +1370,70 @@ chrome.runtime.onMessage.addListener((msg) => {
       if (selectedAgent === stream.agentId && stream.bodyEl) {
         stream.bodyEl.textContent = stream.entry.text;
       }
+      if (stream.workingEl) stream.workingEl.remove();
+      if (stream.disclosureEl && stream.summaryLabelEl) {
+        updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, false);
+      }
       activeStreamsByAgent.delete(stream.agentId);
       updateChatComposerControls();
     }
   }
 });
 
-// Boot
+// Boot: restore last selected agent + persistent chat history + active streams
 setAgentTheme(selectedAgent);
-sendBg({ type: "ui:get_state" }).then((res) => {
-  if (res?.state) {
-    currentState = res.state;
-    renderAll({ forceSettings: true });
-    renderChat();
+renderTopBar();
+renderContextBar();
+renderAgentColors();
+renderChat();
+updateChatComposerControls();
+
+Promise.all([
+  chrome.storage.local.get(["cthru_selected_agent"]).catch(() => ({})),
+  sendBg({ type: "ui:get_state" }).catch(() => null),
+  sendBg({ type: "ui:get_chat_history" }).catch(() => null),
+]).then(([savedUi, stateRes, histRes]) => {
+  if (typeof savedUi?.cthru_selected_agent === "string" && savedUi.cthru_selected_agent) {
+    selectedAgent = savedUi.cthru_selected_agent;
   }
+  if (histRes?.history && typeof histRes.history === "object") {
+    for (const [aid, entries] of Object.entries(histRes.history)) {
+      if (Array.isArray(entries)) {
+        chatHistory.set(
+          aid,
+          entries.map((e) => ({
+            role: e.role,
+            text: e.text || "",
+            tools: Array.isArray(e.tools) ? [...e.tools] : [],
+            requestId: e.requestId || "",
+          }))
+        );
+      }
+    }
+  }
+  if (histRes?.activeRequests && typeof histRes.activeRequests === "object") {
+    for (const [aid, reqId] of Object.entries(histRes.activeRequests)) {
+      const list = getAgentHistory(aid);
+      const entry = [...list].reverse().find((e) => e.requestId === reqId) || list[list.length - 1];
+      if (entry && entry.role === "assistant") {
+        activeStreamsByAgent.set(aid, {
+          requestId: reqId,
+          agentId: aid,
+          entry,
+          bodyEl: null,
+          toolsEl: null,
+          disclosureEl: null,
+          summaryLabelEl: null,
+          workingEl: null,
+          workingTextEl: null,
+        });
+      }
+    }
+  }
+  if (stateRes?.state) {
+    currentState = stateRes.state;
+    renderAll({ forceSettings: true });
+  }
+  renderChat();
+  updateChatComposerControls();
 });

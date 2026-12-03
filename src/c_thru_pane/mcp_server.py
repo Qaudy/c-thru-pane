@@ -207,7 +207,7 @@ def build_mcp_app(store: ConfigStore, hub: BridgeHub, *, port: int = 8766) -> we
                 {
                     "protocolVersion": requested_ver,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "c-thru-pane", "version": "0.1.0"},
+                    "serverInfo": {"name": "c-thru-pane", "version": "0.1.3"},
                     "instructions": (
                         "C-Thru Pane connects to the user's real browsers (Chrome, Vivaldi, Brave, Edge). "
                         "Always call tabs_context first to inspect the tabs opted in to your agent group. "
@@ -286,6 +286,7 @@ def build_mcp_app(store: ConfigStore, hub: BridgeHub, *, port: int = 8766) -> we
         return web.json_response(
             {
                 "browsers": hub.list_browsers(),
+                "agents": hub.list_agents(),
                 "recent_audit": list(hub.audit_log)[-25:],
             }
         )
