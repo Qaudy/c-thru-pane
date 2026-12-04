@@ -69,9 +69,11 @@ def _write_with_backup(
         if sensitive:
             bak_mode &= 0o600
         tmp_bak = bak_path.with_name(bak_path.name + ".tmp")
-        fd = os.open(tmp_bak, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, bak_mode)
+        bak_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_bak, bak_flags, bak_mode)
         try:
-            os.fchmod(fd, bak_mode)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, bak_mode)
             with os.fdopen(fd, "wb") as fh:
                 fh.write(raw_bytes)
         except Exception:
@@ -83,9 +85,11 @@ def _write_with_backup(
     if sensitive:
         target_mode &= 0o600
     tmp_path = path.with_name(path.name + ".cthru.tmp")
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, target_mode)
+    target_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, target_flags, target_mode)
     try:
-        os.fchmod(fd, target_mode)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, target_mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(new_content)
     except Exception:

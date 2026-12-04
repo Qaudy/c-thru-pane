@@ -73,9 +73,11 @@ async def _run_servers(
         except NotImplementedError:
             pass
 
-    await stop_event.wait()
-    await ws_runner.cleanup()
-    await mcp_runner.cleanup()
+    try:
+        await stop_event.wait()
+    finally:
+        await ws_runner.cleanup()
+        await mcp_runner.cleanup()
 
 
 def _local_admin_request(

@@ -19,6 +19,7 @@ import math
 import os
 import shutil
 import signal
+import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -132,9 +133,11 @@ def write_scoped_mcp_config(
             }
         }
     }
-    fd = os.open(mcp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(mcp_path, flags, 0o600)
     try:
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2)
             fh.write("\n")
@@ -295,24 +298,37 @@ def parse_stream_line(agent_id: str, line: str) -> dict[str, Any]:
 
 
 async def _terminate_process_group(proc: asyncio.subprocess.Process, grace: float = 2.0) -> None:
-    """Terminate subprocess (and its process group) with SIGTERM -> SIGKILL escalation."""
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    else:
-        # The group can outlive its leader, even after both output pipes close.
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + grace
-        while loop.time() < deadline:
-            await asyncio.sleep(0.05)
-            try:
-                os.killpg(proc.pid, 0)
-            except ProcessLookupError:
-                break
+    """Terminate subprocess (and its process group on POSIX) with graceful -> hard escalation."""
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
         else:
+            # The group can outlive its leader, even after both output pipes close.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + grace
+            while loop.time() < deadline:
+                await asyncio.sleep(0.05)
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    break
+            else:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    elif proc.returncode is None:
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=grace)
+        except asyncio.TimeoutError:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                proc.kill()
             except ProcessLookupError:
                 pass
 
@@ -527,6 +543,14 @@ class AgentChatRunner:
         if turn.scoped_token:
             env["CTHRU_SCOPED_TOKEN"] = turn.scoped_token
 
+        spawn_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            if creationflags:
+                spawn_kwargs["creationflags"] = creationflags
+        else:
+            spawn_kwargs["start_new_session"] = True
+
         turn.spawn_task = asyncio.create_task(asyncio.create_subprocess_exec(
             *argv,
             cwd=str(workspace),
@@ -534,7 +558,7 @@ class AgentChatRunner:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=SUBPROC_LINE_LIMIT,
-            start_new_session=True,
+            **spawn_kwargs,
         ))
         # Keep the spawn handle on cancellation so cleanup can reap a process
         # created before asyncio finishes setting up its pipes.
