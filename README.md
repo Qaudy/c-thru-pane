@@ -14,7 +14,7 @@ Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom pr
 [![Manifest V3](https://img.shields.io/badge/extension-Manifest%20V3-F59E0B?style=flat-square&labelColor=1A1A18)](extension/manifest.json)
 [![Security](https://img.shields.io/badge/security-zero--trust-EF4444?style=flat-square&labelColor=1A1A18)](SECURITY.md)
 
-[Quick Start](#quick-start) · [Architecture](#architecture) · [Safety Modes](#safety-modes) · [MCP Tools](#mcp-toolset) · [CLI Reference](#cli-reference) · [Security](SECURITY.md)
+[Quick Start](#quick-start) · [Safety Modes](#safety-modes) · [MCP Tools](#mcp-toolset) · [CLI Reference](#cli-reference) · [Security](SECURITY.md)
 
 </div>
 
@@ -33,36 +33,6 @@ Most browser automation tools hijack your window, steal focus, or run with all-o
 | **Lightweight & self-hosted** | One async Python (`uv`) daemon (~35–60 MB RAM, ~0% idle CPU, bounded in-memory buffers) that runs anywhere—locally or remotely over Tailscale—paired with a zero-build MV3 extension. |
 
 ---
-
-## Architecture
-
-```mermaid
-flowchart LR
-  subgraph Browsers["Your Browsers (Home / Work)"]
-    EXT["C-Thru Pane MV3 Extension<br/>Chrome · Vivaldi · Brave · Edge · Arc"]
-  end
-
-  subgraph Transport["Localhost or Encrypted Remote Transport"]
-    SERVE["ws://127.0.0.1:8765/ws (local / SSH tunnel)<br/>or wss:// via Tailscale · Caddy · Nginx · Cloudflare"]
-  end
-
-  subgraph Hub["Self-Hosted Hub (cthru serve)"]
-    WS["WS Gateway<br/>127.0.0.1:8765/ws"]
-    MCP["Local MCP Server<br/>127.0.0.1:8766/mcp<br/>(strictly localhost)"]
-    CHAT["Chat Runner<br/>Scoped Tokens &amp; Isolated Workspaces"]
-  end
-
-  subgraph Agents["Local &amp; MCP Agents"]
-    AG["Antigravity · Codex · Claude<br/>Hermes + Profiles · Custom MCP"]
-  end
-
-  EXT <-->|"256-bit device token"| SERVE
-  SERVE <--> WS
-  WS <--> MCP
-  WS <--> CHAT
-  MCP <-->|"stdio / Streamable HTTP"| AG
-  CHAT --> AG
-```
 
 > [!IMPORTANT]
 > Only port `8765` (`/ws`) should ever be tunneled or proxied for remote browsers. Port `8766` (`/mcp` and `/internal/*`) is strictly bound to `127.0.0.1`. See [SECURITY.md](SECURITY.md) for the full threat model.
