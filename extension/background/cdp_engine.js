@@ -255,28 +255,37 @@ export class CdpEngine {
 
   async setTabOwner(tabId, agentId, url = "") {
     await this._loadTabOwner(tabId);
-    if (this.tabOwners.get(tabId) === agentId) return;
+    const prevOwner = this.tabOwners.get(tabId) ?? null;
+    if (prevOwner === agentId) return;
     await this.detachTab(tabId);
     this.clearTabBuffers(tabId);
     if (agentId !== null && /^https?:/i.test(url)) {
       await this.checkOperation(tabId);
       this.operations.get(tabId)?.check();
-      const [frame] = await chrome.scripting.executeScript({
-        target: { tabId },
-        world: "MAIN",
-        func: () => {
-          delete window.__cthruReg;
-          function clear(root) {
-            for (const el of root.querySelectorAll("*")) {
-              if (el.hasAttribute("data-cthru-ref")) el.removeAttribute("data-cthru-ref");
-              if (el.shadowRoot) clear(el.shadowRoot);
+      let purged = false;
+      try {
+        const [frame] = await chrome.scripting.executeScript({
+          target: { tabId },
+          world: "MAIN",
+          func: () => {
+            delete window.__cthruReg;
+            function clear(root) {
+              for (const el of root.querySelectorAll("*")) {
+                if (el.hasAttribute("data-cthru-ref")) el.removeAttribute("data-cthru-ref");
+                if (el.shadowRoot) clear(el.shadowRoot);
+              }
             }
-          }
-          clear(document);
-          return true;
-        },
-      });
-      if (frame?.result !== true) throw new Error("Could not purge the previous agent's element refs.");
+            clear(document);
+            return true;
+          },
+        });
+        purged = frame?.result === true;
+      } catch (err) {
+        if (prevOwner !== null) throw err;
+      }
+      if (!purged && prevOwner !== null) {
+        throw new Error("Could not purge the previous agent's element refs.");
+      }
       // Ownership may have changed again while the purge was running.
       await this.checkOperation(tabId);
     }
