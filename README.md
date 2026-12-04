@@ -16,7 +16,8 @@ Read [SECURITY.md](SECURITY.md) for the full threat model and security guarantee
 ## 1. Install & Start the Pi Hub
 
 ```bash
-cd /home/cameron/nova/projects/c-thru-pane
+git clone https://github.com/Qaudy/c-thru-pane.git
+cd c-thru-pane
 uv sync
 ```
 
