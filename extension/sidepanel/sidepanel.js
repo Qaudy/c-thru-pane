@@ -141,6 +141,10 @@ function createSvgIcon(name, size = 14) {
     case "chevron-right":
       add("polyline", { points: "9 18 15 12 9 6" });
       break;
+    case "arrow-right":
+      add("line", { x1: 5, y1: 12, x2: 19, y2: 12 });
+      add("polyline", { points: "13 6 19 12 13 18" });
+      break;
     case "spinner":
       add("path", { d: "M21 12a9 9 0 1 1-6.219-8.56" });
       break;
@@ -273,11 +277,12 @@ function updateChatComposerControls() {
   const meta = getAgentMeta(selectedAgent);
   const stream = activeStreamsByAgent.get(selectedAgent);
   const chatDisabled = currentState && currentState.allowChat === false;
+  const hasInput = Boolean($("chatInput")?.value.trim());
 
   const isStreaming = Boolean(stream);
   $("cancelChatBtn").classList.toggle("hidden", !isStreaming);
   $("sendChatBtn").classList.toggle("hidden", isStreaming);
-  $("sendChatBtn").disabled = Boolean(isStreaming || chatDisabled);
+  $("sendChatBtn").disabled = Boolean(isStreaming || chatDisabled || !hasInput);
   $("chatInput").disabled = Boolean(chatDisabled);
   $("chatInput").placeholder = chatDisabled
     ? "Side-panel chat is disabled for this device on the Pi."
@@ -781,27 +786,22 @@ function renderChatEmptyState(box) {
   const empty = document.createElement("div");
   empty.className = "chat-empty";
 
-  const head = document.createElement("div");
-  head.className = "chat-empty-head";
-
-  const dot = document.createElement("span");
-  dot.className = "chat-empty-dot";
-  dot.style.background = meta.color;
+  const emblem = document.createElement("div");
+  emblem.className = "chat-empty-emblem";
+  emblem.textContent = (meta.name || "A").trim().charAt(0).toUpperCase();
 
   const title = document.createElement("h1");
   title.className = "chat-empty-title";
-  title.textContent = meta.name;
-
-  head.append(dot, title);
+  title.textContent = `How can ${meta.name} help?`;
 
   const desc = document.createElement("p");
   desc.className = "chat-empty-desc";
   desc.textContent =
     tabs.length === 0
-      ? "Attach a browser tab to let this agent read and act while you keep browsing."
-      : `${tabs.length} ${tabs.length === 1 ? "tab" : "tabs"} attached. Ask ${meta.name} to inspect or take action.`;
+      ? "Attach a tab so this agent can read, click, and navigate alongside you."
+      : `${tabs.length} ${tabs.length === 1 ? "tab" : "tabs"} ready. Ask anything or pick a quick start below.`;
 
-  empty.append(head, desc);
+  empty.append(emblem, title, desc);
 
   const actions = document.createElement("div");
   actions.className = "chat-empty-actions";
@@ -809,7 +809,7 @@ function renderChatEmptyState(box) {
   if (tabs.length === 0) {
     const attachBtn = document.createElement("button");
     attachBtn.type = "button";
-    attachBtn.className = "btn btn-secondary";
+    attachBtn.className = "btn btn-primary";
     attachBtn.append(createSvgIcon("plus", 14));
     const label = document.createElement("span");
     label.textContent = "Attach current tab";
@@ -821,7 +821,7 @@ function renderChatEmptyState(box) {
   if (!connected) {
     const settingsBtn = document.createElement("button");
     settingsBtn.type = "button";
-    settingsBtn.className = "btn btn-ghost";
+    settingsBtn.className = "btn btn-secondary";
     settingsBtn.textContent = "Connect Hub";
     settingsBtn.addEventListener("click", () => switchView("drawer", "settings"));
     actions.appendChild(settingsBtn);
@@ -829,6 +829,33 @@ function renderChatEmptyState(box) {
 
   if (actions.childNodes.length > 0) {
     empty.appendChild(actions);
+  }
+
+  if (connected && currentState?.allowChat !== false) {
+    const starters = [
+      { label: "Summarize this page", prompt: "Summarize the main points of the attached page." },
+      { label: "Find key links or actions", prompt: "List the main interactive controls and links on this page." },
+      { label: "Check for issues on this page", prompt: "Inspect this page and check the console for any errors." },
+    ];
+    const starterList = document.createElement("div");
+    starterList.className = "starter-list";
+    for (const s of starters) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "starter-btn";
+      const txt = document.createElement("span");
+      txt.textContent = s.label;
+      btn.append(txt, createSvgIcon("arrow-right", 13));
+      btn.addEventListener("click", () => {
+        const input = $("chatInput");
+        input.value = s.prompt;
+        resizeChatInput();
+        updateChatComposerControls();
+        input.focus();
+      });
+      starterList.appendChild(btn);
+    }
+    empty.appendChild(starterList);
   }
 
   box.appendChild(empty);
@@ -1192,7 +1219,10 @@ $("disconnectBtn").addEventListener("click", () => sendBg({ type: "ui:disconnect
 
 // --- Chat Handling ---
 
-$("chatInput").addEventListener("input", resizeChatInput);
+$("chatInput").addEventListener("input", () => {
+  resizeChatInput();
+  updateChatComposerControls();
+});
 
 $("chatForm").addEventListener("submit", async (e) => {
   e.preventDefault();

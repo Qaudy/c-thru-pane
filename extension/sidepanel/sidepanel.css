@@ -2,16 +2,18 @@
    See DESIGN.md for tokens, typography scale, spacing grid, and craft rules. */
 
 :root {
-  --bg: #151514;
-  --surface: #1E1E1C;
-  --surface-hover: #272724;
-  --surface-user: #252522;
-  --code-bg: #111110;
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --text: #F2F1EE;
-  --muted: #A5A39B;
-  --subtle: #8F8D85;
+  --bg: #111110;
+  --surface: #1A1A18;
+  --surface-elevated: #20201E;
+  --surface-hover: #262623;
+  --surface-user: #242421;
+  --code-bg: #0D0D0C;
+  --border: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --text: #F3F2EE;
+  --muted: #A6A49C;
+  --subtle: #8C8A82;
   --ok: #34D399;
   --ok-fill: #15803D;
   --warn: #F59E0B;
@@ -21,8 +23,9 @@
   --accent: #3B82F6;
   --accent-btn: #1D4ED8;
 
+  --radius-lg: 14px;
   --radius-md: 10px;
-  --radius-sm: 6px;
+  --radius-sm: 8px;
   --radius-pill: 999px;
 
   --font: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
@@ -90,20 +93,23 @@ textarea:focus-visible {
   height: 100vh;
   width: 100%;
   overflow: hidden;
-  background: var(--bg);
+  background:
+    radial-gradient(ellipse 90% 34% at 50% 0%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 72%),
+    var(--bg);
 }
 
-/* --- Minimal Top Bar (46px) --- */
+/* --- Minimal Top Bar (48px) --- */
 
 .topbar {
-  height: 46px;
+  height: 48px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 0 12px;
   border-bottom: 1px solid var(--border);
-  background: var(--bg);
+  background: rgba(17, 17, 16, 0.72);
+  backdrop-filter: blur(12px);
 }
 
 .topbar-left,
@@ -310,35 +316,40 @@ textarea:focus-visible {
   background: transparent;
 }
 
-/* Calm Empty State */
+/* Crafted Empty State */
 .chat-empty {
   margin: auto 0;
-  padding: 24px 8px;
+  padding: 20px 6px 12px;
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 10px;
-}
-
-.chat-empty-head {
-  display: flex;
   align-items: center;
-  gap: 8px;
+  text-align: center;
+  gap: 12px;
 }
 
-.chat-empty-dot {
-  width: 9px;
-  height: 9px;
-  border-radius: var(--radius-pill);
-  flex-shrink: 0;
+.chat-empty-emblem {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--accent) 18%, var(--surface-elevated)), var(--surface));
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border-strong));
+  box-shadow: var(--specular), 0 8px 20px rgba(0, 0, 0, 0.34);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text);
 }
 
 .chat-empty-title {
   margin: 0;
-  font-size: 16px;
+  font-size: 19px;
   font-weight: 600;
-  line-height: 1.35;
-  letter-spacing: -0.01em;
+  line-height: 1.3;
+  letter-spacing: -0.025em;
   color: var(--text);
 }
 
@@ -347,14 +358,57 @@ textarea:focus-visible {
   font-size: 13px;
   line-height: 1.5;
   color: var(--muted);
-  max-width: 300px;
+  max-width: 276px;
 }
 
 .chat-empty-actions {
   display: flex;
   flex-wrap: wrap;
+  justify-content: center;
   gap: 8px;
-  margin-top: 6px;
+  margin-top: 4px;
+}
+
+.starter-list {
+  width: 100%;
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.starter-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--specular);
+  text-align: left;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease), transform 140ms var(--ease);
+}
+
+.starter-btn:hover {
+  background: var(--surface-elevated);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.starter-btn .icon {
+  color: var(--subtle);
+  transition: transform 140ms var(--ease), color 140ms var(--ease);
+}
+
+.starter-btn:hover .icon {
+  color: var(--text);
+  transform: translateX(2px);
 }
 
 /* Chat Messages */
@@ -735,16 +789,18 @@ textarea:focus-visible {
 .composer-shell {
   background: var(--surface);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   padding: 12px 14px 10px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  transition: border-color 150ms var(--ease);
+  box-shadow: var(--specular), 0 8px 24px rgba(0, 0, 0, 0.32);
+  transition: border-color 160ms var(--ease), background-color 160ms var(--ease);
 }
 
 .composer-shell:focus-within {
-  border-color: rgba(255, 255, 255, 0.24);
+  background: var(--surface-elevated);
+  border-color: rgba(255, 255, 255, 0.22);
 }
 
 #chatInput {
@@ -784,13 +840,23 @@ textarea:focus-visible {
   gap: 4px;
 }
 
+.composer-divider {
+  width: 1px;
+  height: 14px;
+  background: var(--border-strong);
+  margin: 0 4px;
+}
+
 .mode-text-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   height: 28px;
   padding: 0 8px;
   border-radius: var(--radius-sm);
   font-size: 12px;
   font-weight: 500;
-  color: var(--subtle);
+  color: var(--muted);
   transition: color 140ms var(--ease), background-color 140ms var(--ease);
 }
 
@@ -800,13 +866,14 @@ textarea:focus-visible {
 }
 
 .circle-action-btn {
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   border-radius: var(--radius-pill);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: #FFFFFF;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
   transition: opacity 140ms var(--ease), transform 120ms var(--ease);
 }
 
@@ -848,25 +915,28 @@ textarea:focus-visible {
   font-size: 13px;
   font-weight: 500;
   line-height: 1.2;
-  transition: background-color 140ms var(--ease), color 140ms var(--ease), opacity 140ms var(--ease);
+  transition: background-color 140ms var(--ease), color 140ms var(--ease), opacity 140ms var(--ease), border-color 140ms var(--ease);
 }
 
 .btn-primary {
   background: var(--text);
   color: var(--bg);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
 }
 
 .btn-primary:hover {
-  opacity: 0.9;
+  opacity: 0.92;
 }
 
 .btn-secondary {
-  background: var(--surface-hover);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--specular);
   color: var(--text);
 }
 
 .btn-secondary:hover {
-  background: #30302C;
+  background: var(--surface-hover);
 }
 
 .btn-ok {
