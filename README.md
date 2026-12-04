@@ -10,11 +10,11 @@ Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom pr
 
 [![Version](https://img.shields.io/badge/version-0.2.0-111110?style=flat-square&labelColor=1A1A18)](https://github.com/Qaudy/c-thru-pane)
 [![License: MIT](https://img.shields.io/badge/license-MIT-34D399?style=flat-square&labelColor=1A1A18)](LICENSE)
-[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3B82F6?style=flat-square&labelColor=1A1A18)](pyproject.toml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3B82F6?style=flat-square&labelColor=1A1A18)](pyproject.toml)
 [![Manifest V3](https://img.shields.io/badge/extension-Manifest%20V3-F59E0B?style=flat-square&labelColor=1A1A18)](extension/manifest.json)
 [![Security](https://img.shields.io/badge/security-zero--trust-EF4444?style=flat-square&labelColor=1A1A18)](SECURITY.md)
 
-[Quick Start](#quick-start) · [Safety Modes](#safety-modes) · [MCP Tools](#mcp-toolset) · [CLI Reference](#cli-reference) · [Security](SECURITY.md)
+[Requirements](#requirements--dependencies) · [Quick Start](#quick-start) · [Safety Modes](#safety-modes) · [MCP Tools](#mcp-toolset) · [CLI Reference](#cli-reference) · [Security](SECURITY.md)
 
 </div>
 
@@ -39,6 +39,29 @@ Most browser automation tools hijack your window, steal focus, or run with all-o
 
 ---
 
+## Requirements & Dependencies
+
+| Component | Requirement | Notes |
+| :--- | :--- | :--- |
+| **Python** | `3.11+` | Managed automatically if you use `uv`. |
+| **Package manager** | [`uv`](https://docs.astral.sh/uv/) *(recommended)* or `pip` | `uv` installs Python + locked deps in seconds (standard `venv` + `pip` also works). |
+| **Runtime Python deps** | `aiohttp>=3.10,<4` | Single runtime dependency — lightweight and fast. |
+| **Browser** | Chrome, Vivaldi, Brave, Edge, or Arc | Zero-build Manifest V3 extension — no Node.js or build step required. |
+| **Agent CLIs** *(optional)* | `claude`, `codex`, `agy`, `hermes`, or any MCP client | Auto-discovered if installed; MCP works with any external client. |
+| **Remote transport** *(optional)* | SSH, Tailscale Serve, Caddy, Nginx, or Cloudflare Tunnel | Only needed if the Hub and browser are on different machines. |
+| **Dev / Tests** *(optional)* | `pytest`, `pytest-asyncio`, Node.js `18+` | Node.js is only needed to run `tests/test_extension_policy.mjs`. |
+
+**Install `uv` (if you don't have it yet):**
+```bash
+# macOS / Linux
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Windows (PowerShell)
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+---
+
 ## Quick Start
 
 ### 1. Install & start the Hub
@@ -49,6 +72,18 @@ cd c-thru-pane
 uv sync
 uv run cthru serve
 ```
+
+<details>
+<summary>Using standard <code>pip</code> instead of <code>uv</code></summary>
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -e .
+cthru serve
+```
+
+</details>
 
 Choose how your browser connects to the Hub:
 
