@@ -305,10 +305,12 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
 });
 
 async function getActiveWebpageTab() {
+  const isSelfTab = (t) =>
+    typeof t?.url === "string" && t.url.startsWith(chrome.runtime.getURL(""));
   if (lastNormalWindowId !== null) {
     try {
       const [t] = await chrome.tabs.query({ active: true, windowId: lastNormalWindowId });
-      if (t?.id) return t;
+      if (t?.id && !isSelfTab(t)) return t;
     } catch {
       lastNormalWindowId = null;
     }
@@ -318,10 +320,10 @@ async function getActiveWebpageTab() {
   if (focused?.id !== undefined) {
     lastNormalWindowId = focused.id;
     const [t] = await chrome.tabs.query({ active: true, windowId: focused.id });
-    if (t?.id) return t;
+    if (t?.id && !isSelfTab(t)) return t;
   }
   const [fallback] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  return fallback || null;
+  return fallback && !isSelfTab(fallback) ? fallback : null;
 }
 
 // --- Toolbar click: works on BOTH Chrome (native Side Panel) AND Vivaldi (popup fallback) ---

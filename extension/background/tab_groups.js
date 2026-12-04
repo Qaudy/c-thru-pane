@@ -308,6 +308,17 @@ export class TabGroupManager {
             collapsed: false,
           });
         }
+        if (!Number.isInteger(groupId) || groupId < 0) {
+          throw new Error("Native tab group returned invalid groupId");
+        }
+        // Verify native Tab Groups actually took effect (Vivaldi Tab Stacks can stub tabs.group)
+        const [verifiedTab, verifiedGroup] = await Promise.all([
+          chrome.tabs.get(tabId).catch(() => null),
+          chrome.tabGroups.get(groupId).catch(() => null),
+        ]);
+        if (!verifiedTab || verifiedTab.groupId !== groupId || !verifiedGroup) {
+          throw new Error("Native tab group not reflected on tab (falling back to session set)");
+        }
         this.ownedGroups.get(id)?.add(groupId);
         groupedNatively = true;
       } catch {
