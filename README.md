@@ -6,7 +6,7 @@
 
 **A security-first, non-blocking multi-agent browser companion for Chrome, Vivaldi, Brave, Edge, and Arc.**
 
-Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom profiles), and any **MCP agent** work alongside you across your home and work browsers through a lightweight Raspberry Pi hub over Tailscale.
+Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom profiles), and any **MCP agent** work alongside you across your home and work browsers through a lightweight self-hosted hub (local or over Tailscale).
 
 [![Version](https://img.shields.io/badge/version-0.2.0-111110?style=flat-square&labelColor=1A1A18)](https://github.com/Qaudy/c-thru-pane)
 [![License: MIT](https://img.shields.io/badge/license-MIT-34D399?style=flat-square&labelColor=1A1A18)](LICENSE)
@@ -30,7 +30,7 @@ Most browser automation tools hijack your window, steal focus, or run with all-o
 | **Live per-agent cursor & overlay** | A closed Shadow DOM overlay (`pointer-events: none`) renders a Fitts's-law gliding cursor in each agent's custom color, a soft edge border, a top-center working notch with a **Stop** button, and an anti-snooping action tag—while your own clicks pass straight through. |
 | **Multi-agent side panel + MCP** | Chat directly with auto-discovered agents (`agy`, `codex`, `claude`, `hermes`, and `~/.hermes/profiles/*`) in the side panel, or drive your browsers from any terminal/MCP client over `stdio` or Streamable HTTP. |
 | **Zero-trust by default** | Strict per-agent tab opt-in, execution-time policy & origin re-verification, fail-closed pixel redaction for passwords/payment fields and cross-origin iframes, one-click Kill Switch, and a 30 actions/min circuit breaker. |
-| **Built for Raspberry Pi + Tailscale** | One async Python (`uv`) daemon (~35–60 MB RAM, ~0% idle CPU, bounded in-memory buffers) and a zero-build MV3 extension—no Node build step required. |
+| **Lightweight & self-hosted** | One async Python (`uv`) daemon (~35–60 MB RAM, ~0% idle CPU, bounded in-memory buffers) that runs anywhere—locally or remotely over Tailscale—paired with a zero-build MV3 extension. |
 
 ---
 
@@ -42,11 +42,11 @@ flowchart LR
     EXT["C-Thru Pane MV3 Extension<br/>Chrome · Vivaldi · Brave · Edge · Arc"]
   end
 
-  subgraph TS["Private Tailnet"]
-    SERVE["Tailscale Serve<br/>wss://&lt;pi&gt;.ts.net:8765/ws"]
+  subgraph TS["Localhost or Private Tailnet"]
+    SERVE["Tailscale Serve (optional)<br/>wss://&lt;host&gt;.ts.net:8765/ws"]
   end
 
-  subgraph Pi["Raspberry Pi Hub (cthru serve)"]
+  subgraph Hub["Self-Hosted Hub (cthru serve)"]
     WS["WS Gateway<br/>127.0.0.1:8765/ws"]
     MCP["Local MCP Server<br/>127.0.0.1:8766/mcp<br/>(strictly localhost)"]
     CHAT["Chat Runner<br/>Scoped Tokens &amp; Isolated Workspaces"]
@@ -71,7 +71,7 @@ flowchart LR
 
 ## Quick Start
 
-### 1. Install & start the Pi Hub
+### 1. Install & start the Hub
 
 ```bash
 git clone https://github.com/Qaudy/c-thru-pane.git
@@ -80,13 +80,15 @@ uv sync
 uv run cthru serve
 ```
 
-Expose the WebSocket gateway privately on your tailnet:
+Running on the same machine as your browser? Connect directly to `ws://127.0.0.1:8765/ws`.
+
+Running on a separate host (home server, VPS, etc.)? Expose the WebSocket gateway privately on your tailnet:
 
 ```bash
 tailscale serve --bg --https=8765 http://127.0.0.1:8765
 ```
 
-Your Hub URL will be `wss://<your-pi>.<your-tailnet>.ts.net:8765/ws`.
+Your Hub URL will then be `wss://<your-host>.<your-tailnet>.ts.net:8765/ws`.
 
 <details>
 <summary>Optional: Run 24/7 with <code>systemd --user</code> &amp; tune chat timeouts</summary>
@@ -127,7 +129,7 @@ uv run cthru pair work-vivaldi --label "Work Vivaldi"
 2. Open `chrome://extensions` (or `vivaldi://extensions`), enable **Developer mode**, click **Load unpacked**, and select `extension/`.
 3. Click the **C-Thru Pane** toolbar icon (uses native Side Panel in Chrome/Brave/Edge, with an automatic docked popup fallback in Vivaldi).
 4. Open **Settings** (gear icon):
-   - **Hub WebSocket URL:** `wss://<your-pi>.<your-tailnet>.ts.net:8765/ws`
+   - **Hub WebSocket URL:** `ws://127.0.0.1:8765/ws` (local) or `wss://<your-host>.<your-tailnet>.ts.net:8765/ws` (remote)
    - **Device Name:** `home-chrome` (matches `cthru pair`)
    - **Pairing Token:** paste the one-time token from step 2
    - **Safety Mode:** choose **Work Strict**, **Home Balanced**, or **Read-Only**
@@ -135,7 +137,7 @@ uv run cthru pair work-vivaldi --label "Work Vivaldi"
 
 ---
 
-### 4. Auto-discover & wire your Pi agents
+### 4. Auto-discover & wire your agents
 
 Inspect all detected CLIs (`agy`, `codex`, `claude`, `hermes`), `~/.hermes/profiles/*` profiles, and custom entries from `~/.config/c-thru-pane/agents.json`:
 
@@ -203,7 +205,7 @@ Every mode enforces hard blocks on browser internals (`chrome://`, `vivaldi://`,
 | `cthru agents` | List auto-discovered CLIs, Hermes profiles, and custom agents |
 | `cthru wire [--dry-run]` | Safely wire `c-thru-pane` into detected agent MCP configs |
 | `cthru config-snippets` | Print ready-to-paste MCP configs for any agent slug |
-| `cthru stdio --agent <id>` | Bridge an MCP `stdio` client to the local Pi Hub |
+| `cthru stdio --agent <id>` | Bridge an MCP `stdio` client to the local Hub |
 
 ---
 
