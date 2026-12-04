@@ -6,7 +6,7 @@
 
 **A security-first, non-blocking multi-agent browser companion for Chrome, Vivaldi, Brave, Edge, and Arc.**
 
-Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom profiles), and any **MCP agent** work alongside you across your home and work browsers through a lightweight self-hosted hub (local or over Tailscale).
+Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom profiles), and any **MCP agent** work alongside you across your home and work browsers—running either **locally on the same machine** or **remotely** over SSH, Tailscale, or any TLS proxy.
 
 [![Version](https://img.shields.io/badge/version-0.2.0-111110?style=flat-square&labelColor=1A1A18)](https://github.com/Qaudy/c-thru-pane)
 [![License: MIT](https://img.shields.io/badge/license-MIT-34D399?style=flat-square&labelColor=1A1A18)](LICENSE)
@@ -42,8 +42,8 @@ flowchart LR
     EXT["C-Thru Pane MV3 Extension<br/>Chrome · Vivaldi · Brave · Edge · Arc"]
   end
 
-  subgraph TS["Localhost or Private Tailnet"]
-    SERVE["Tailscale Serve (optional)<br/>wss://&lt;host&gt;.ts.net:8765/ws"]
+  subgraph Transport["Localhost or Encrypted Remote Transport"]
+    SERVE["ws://127.0.0.1:8765/ws (local / SSH tunnel)<br/>or wss:// via Tailscale · Caddy · Nginx · Cloudflare"]
   end
 
   subgraph Hub["Self-Hosted Hub (cthru serve)"]
@@ -56,7 +56,7 @@ flowchart LR
     AG["Antigravity · Codex · Claude<br/>Hermes + Profiles · Custom MCP"]
   end
 
-  EXT <-->|"mTLS / 256-bit device token"| SERVE
+  EXT <-->|"256-bit device token"| SERVE
   SERVE <--> WS
   WS <--> MCP
   WS <--> CHAT
@@ -65,7 +65,7 @@ flowchart LR
 ```
 
 > [!IMPORTANT]
-> Only port `8765` (`/ws`) is exposed to your private tailnet via Tailscale Serve. Port `8766` (`/mcp` and `/internal/*`) is strictly bound to `127.0.0.1`. See [SECURITY.md](SECURITY.md) for the full threat model.
+> Only port `8765` (`/ws`) should ever be tunneled or proxied for remote browsers. Port `8766` (`/mcp` and `/internal/*`) is strictly bound to `127.0.0.1`. See [SECURITY.md](SECURITY.md) for the full threat model.
 
 ---
 
@@ -80,15 +80,17 @@ uv sync
 uv run cthru serve
 ```
 
-Running on the same machine as your browser? Connect directly to `ws://127.0.0.1:8765/ws`.
+Choose how your browser connects to the Hub:
 
-Running on a separate host (home server, VPS, etc.)? Expose the WebSocket gateway privately on your tailnet:
+| Setup | How to connect | Hub WebSocket URL |
+| :--- | :--- | :--- |
+| **Local (same machine)** | No tunnel or TLS needed—connect directly on loopback. | `ws://127.0.0.1:8765/ws` |
+| **Remote via SSH tunnel** | Run `ssh -N -L 8765:127.0.0.1:8765 user@your-server` on your browser machine. | `ws://127.0.0.1:8765/ws` |
+| **Remote via Tailscale Serve** | Run `tailscale serve --bg --https=8765 http://127.0.0.1:8765` on the hub host. | `wss://<host>.<tailnet>.ts.net:8765/ws` |
+| **Remote via Caddy / Nginx / Cloudflare Tunnel** | Proxy `https://your-host.example` → `http://127.0.0.1:8765` with WebSocket upgrade enabled. | `wss://your-host.example/ws` |
 
-```bash
-tailscale serve --bg --https=8765 http://127.0.0.1:8765
-```
-
-Your Hub URL will then be `wss://<your-host>.<your-tailnet>.ts.net:8765/ws`.
+> [!NOTE]
+> The extension allows `ws://` **only** on loopback (`127.0.0.1`, `localhost`, `[::1]`). Any remote hostname requires `wss://` so tokens and page data never travel unencrypted.
 
 <details>
 <summary>Optional: Run 24/7 with <code>systemd --user</code> &amp; tune chat timeouts</summary>
@@ -129,7 +131,7 @@ uv run cthru pair work-vivaldi --label "Work Vivaldi"
 2. Open `chrome://extensions` (or `vivaldi://extensions`), enable **Developer mode**, click **Load unpacked**, and select `extension/`.
 3. Click the **C-Thru Pane** toolbar icon (uses native Side Panel in Chrome/Brave/Edge, with an automatic docked popup fallback in Vivaldi).
 4. Open **Settings** (gear icon):
-   - **Hub WebSocket URL:** `ws://127.0.0.1:8765/ws` (local) or `wss://<your-host>.<your-tailnet>.ts.net:8765/ws` (remote)
+   - **Hub WebSocket URL:** `ws://127.0.0.1:8765/ws` (local or SSH tunnel) or `wss://<your-host>/ws` (Tailscale / TLS proxy)
    - **Device Name:** `home-chrome` (matches `cthru pair`)
    - **Pairing Token:** paste the one-time token from step 2
    - **Safety Mode:** choose **Work Strict**, **Home Balanced**, or **Read-Only**
