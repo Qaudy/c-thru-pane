@@ -18,6 +18,7 @@ from .security import MAX_WS_PAYLOAD_BYTES, AuthRateLimiter, normalize_agent_id
 logger = logging.getLogger("c_thru_pane.ws")
 
 MAX_UNAUTHENTICATED_CONNS = 32
+DEVICE_VALIDITY_INTERVAL = 5.0
 FORBIDDEN_QUERY_KEYS = frozenset({"token", "auth", "key", "secret", "password"})
 
 
@@ -60,10 +61,40 @@ def build_ws_gateway_app(
     *,
     chat_handler: ChatHandler | None = None,
     auth_timeout: float = 5.0,
+    device_validity_interval: float = DEVICE_VALIDITY_INTERVAL,
 ) -> web.Application:
     app = web.Application(client_max_size=MAX_WS_PAYLOAD_BYTES)
     rate_limiter = AuthRateLimiter(max_failures=5, window_seconds=60.0, lockout_seconds=300.0)
     unauth_sem = asyncio.Semaphore(MAX_UNAUTHENTICATED_CONNS)
+    stop_sweep = asyncio.Event()
+
+    async def sweep_devices() -> None:
+        while not stop_sweep.is_set():
+            try:
+                await asyncio.wait_for(stop_sweep.wait(), timeout=device_validity_interval)
+            except TimeoutError:
+                try:
+                    await hub.sweep_live_devices()
+                except Exception:
+                    logger.exception("Could not revalidate live browser devices")
+
+    async def device_sweep_context(_app: web.Application):
+        task = asyncio.create_task(sweep_devices())
+        try:
+            yield
+        finally:
+            stop_sweep.set()
+            await task
+
+    async def shutdown_devices(_app: web.Application) -> None:
+        stop_sweep.set()
+        await asyncio.gather(*(
+            hub.disconnect_device(device_id, code=1001, reason=b"Gateway shutting down")
+            for device_id in hub.devices
+        ))
+
+    app.cleanup_ctx.append(device_sweep_context)
+    app.on_shutdown.append(shutdown_devices)
 
     async def health(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True, "protocol": PROTOCOL_VERSION})
@@ -201,46 +232,32 @@ def build_ws_gateway_app(
                         if not await hub.enforce_live_device_validity(conn.device_id):
                             break
                         conn.last_heartbeat = time.time()
+                        store.record_device_seen(conn.record)
                         await ws.send_str(json.dumps({"type": "pong", "ts": data.get("ts")}))
                     elif mtype == "chat_send":
+                        if not await hub.enforce_live_device_validity(conn.device_id):
+                            break
+                        error = {
+                            "type": "chat_event",
+                            "request_id": data.get("request_id"),
+                            "event": "error",
+                        }
+                        try:
+                            aid = normalize_agent_id(data.get("agent_id"))
+                        except ValueError as exc:
+                            await ws.send_json({**error, "error": str(exc)})
+                            continue
+                        error["agent_id"] = aid
                         if not record.allow_chat or chat_handler is None:
-                            await ws.send_str(
-                                json.dumps(
-                                    {
-                                        "type": "chat_event",
-                                        "request_id": data.get("request_id"),
-                                        "event": "error",
-                                        "error": "Side-panel chat is disabled for this device on the Pi.",
-                                    }
-                                )
-                            )
+                            await ws.send_json({
+                                **error, "error": "Side-panel chat is disabled for this device on the Pi."
+                            })
                         else:
-                            try:
-                                aid = normalize_agent_id(data.get("agent_id"))
-                            except ValueError as exc:
-                                await ws.send_str(
-                                    json.dumps(
-                                        {
-                                            "type": "chat_event",
-                                            "request_id": data.get("request_id"),
-                                            "event": "error",
-                                            "error": str(exc),
-                                        }
-                                    )
-                                )
-                                continue
                             existing = chat_tasks_by_agent.get(aid)
                             if existing and not existing.done():
-                                await ws.send_str(
-                                    json.dumps(
-                                        {
-                                            "type": "chat_event",
-                                            "request_id": data.get("request_id"),
-                                            "event": "error",
-                                            "error": f"{aid} is already handling a request. Click Stop first.",
-                                        }
-                                    )
-                                )
+                                await ws.send_json({
+                                    **error, "error": f"{aid} is already handling a request. Click Stop first."
+                                })
                                 continue
                             task = asyncio.create_task(
                                 chat_handler.handle_chat_send(conn.device_id, ws, data)
@@ -251,6 +268,8 @@ def build_ws_gateway_app(
                                 if chat_tasks_by_agent.get(a) is t
                                 else None
                             )
+                            # Allow admission before consuming any queued chat_cancel frame.
+                            await asyncio.sleep(0)
                     elif mtype == "chat_cancel" and chat_handler is not None:
                         await chat_handler.handle_chat_cancel(
                             conn.device_id, str(data.get("session_id") or "")

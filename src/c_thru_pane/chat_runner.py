@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import shutil
 import signal
@@ -40,6 +41,8 @@ logger = logging.getLogger("c_thru_pane.chat")
 
 SUBPROC_LINE_LIMIT = 8 * 1024 * 1024  # 8 MiB
 MAX_STDERR_BYTES = 32 * 1024
+DEFAULT_CHAT_IDLE_TIMEOUT = 180.0
+DEFAULT_CHAT_WALL_TIMEOUT = 900.0
 
 BINARY_NAMES: dict[str, str] = dict(ADAPTER_BINARIES)
 
@@ -293,29 +296,32 @@ def parse_stream_line(agent_id: str, line: str) -> dict[str, Any]:
 
 async def _terminate_process_group(proc: asyncio.subprocess.Process, grace: float = 2.0) -> None:
     """Terminate subprocess (and its process group) with SIGTERM -> SIGKILL escalation."""
-    if proc.returncode is not None:
-        return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            proc.terminate()
-        except ProcessLookupError:
-            return
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=grace)
-    except asyncio.TimeoutError:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
+    except ProcessLookupError:
+        pass
+    else:
+        # The group can outlive its leader, even after both output pipes close.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + grace
+        while loop.time() < deadline:
+            await asyncio.sleep(0.05)
             try:
-                proc.kill()
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                break
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
-        except asyncio.TimeoutError:
-            pass
+
+    # asyncio's subprocess wait can depend on pipe EOF. Close our read ends so
+    # an inherited descriptor or a paused reader cannot delay reaping the leader.
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None and stream._transport is not None:
+            stream._transport.close()
+    await proc.wait()
 
 
 async def _drain_stderr(stream: asyncio.StreamReader | None) -> str:
@@ -334,37 +340,52 @@ async def _drain_stderr(stream: asyncio.StreamReader | None) -> str:
 
 
 @dataclass
-class _RunningProc:
-    device_id: str
+class _ChatTurn:
     request_id: str
-    proc: asyncio.subprocess.Process
+    task: asyncio.Task[None]
+    cancel_requested: bool = False
+    finishing: bool = False
+    spawn_task: asyncio.Task[asyncio.subprocess.Process] | None = None
+    stderr_task: asyncio.Task[str] | None = None
+    scoped_token: str | None = None
+    mcp_cfg: Path | None = None
 
 
 class AgentChatRunner:
     """Dispatches Side Panel chat turns to the 4 installed agent CLIs on the Pi."""
 
-    def __init__(self, store: ConfigStore, hub: BridgeHub | None = None, *, mcp_port: int = 8766):
+    def __init__(
+        self,
+        store: ConfigStore,
+        hub: BridgeHub | None = None,
+        *,
+        mcp_port: int = 8766,
+        idle_timeout: float = DEFAULT_CHAT_IDLE_TIMEOUT,
+        wall_timeout: float = DEFAULT_CHAT_WALL_TIMEOUT,
+    ):
+        if not all(math.isfinite(seconds) and seconds > 0 for seconds in (idle_timeout, wall_timeout)):
+            raise ValueError("Chat timeouts must be finite and positive")
         self.store = store
         self.hub = hub
         self.mcp_port = mcp_port
-        self._sessions: dict[str, str] = {}
-        self._running: dict[str, _RunningProc] = {}
-
-    def _session_key(self, device_id: str, agent_id: str) -> str:
-        return f"{device_id}:{agent_id}"
+        self.idle_timeout = idle_timeout
+        self.wall_timeout = wall_timeout
+        self._sessions: dict[tuple[str, str], str] = {}
+        self._running: dict[tuple[str, str], _ChatTurn] = {}
 
     async def handle_chat_reset(self, device_id: str, agent_id: str) -> None:
-        self._sessions.pop(self._session_key(device_id, agent_id), None)
+        self._sessions.pop((device_id, agent_id), None)
 
     async def handle_chat_cancel(self, device_id: str, session_id: str) -> None:
-        targets = [
-            (run_key, rp)
-            for run_key, rp in list(self._running.items())
-            if rp.device_id == device_id and (not session_id or rp.request_id == session_id)
-        ]
-        for run_key, rp in targets:
-            await _terminate_process_group(rp.proc)
-            self._running.pop(run_key, None)
+        for (owner, _), turn in self._running.items():
+            if (
+                owner == device_id
+                and (not session_id or turn.request_id == session_id)
+                and not turn.cancel_requested
+                and not turn.finishing
+            ):
+                turn.cancel_requested = True
+                turn.task.cancel()
 
     async def _send_event(
         self, ws: web.WebSocketResponse, request_id: str, event: str, **fields: Any
@@ -382,162 +403,198 @@ class AgentChatRunner:
         payload: dict[str, Any],
     ) -> None:
         request_id = str(payload.get("request_id") or "").strip() or f"srv_{uuid.uuid4().hex[:8]}"
-        run_key = f"{device_id}:{uuid.uuid4().hex}"
-        scoped_token: str | None = None
-        mcp_cfg: Path | None = None
-        proc: asyncio.subprocess.Process | None = None
-        stderr_task: asyncio.Task[str] | None = None
-
         try:
-            raw_message = str(payload.get("message") or "").strip()
-            if not raw_message:
-                await self._send_event(ws, request_id, "error", error="Empty message")
-                return
+            agent_id = normalize_agent_id(payload.get("agent_id"))
+        except ValueError as exc:
+            await self._send_event(ws, request_id, "error", error=str(exc))
+            return
 
+        key = (device_id, agent_id)
+        if key in self._running:
+            await self._send_event(
+                ws, request_id, "error", agent_id=agent_id,
+                error=f"{agent_id} is already handling a request. Click Stop first.",
+            )
+            return
+
+        task = asyncio.current_task()
+        assert task is not None
+        turn = self._running[key] = _ChatTurn(request_id, task)
+        error = None
+        cancelled = False
+        try:
             try:
-                agent_id = normalize_agent_id(payload.get("agent_id"))
-            except ValueError as exc:
-                await self._send_event(ws, request_id, "error", error=str(exc))
-                return
-
-            if self.hub is not None:
-                spec = self.hub.get_agent_spec(agent_id)
-            else:
-                spec = resolve_agent_spec(agent_id, discover_agents(self.store))
-
-            if spec.adapter not in CHAT_ADAPTERS:
-                await self._send_event(
-                    ws,
-                    request_id,
-                    "error",
-                    error=(
-                        f"Agent '{spec.id}' uses the '{spec.adapter}' adapter and does not support "
-                        f"side-panel chat. Connect it over MCP instead (`cthru stdio --agent {spec.id}`)."
-                    ),
-                )
-                return
-
-            binary = resolve_agent_binary(spec.adapter)
-            if not binary:
-                await self._send_event(
-                    ws,
-                    request_id,
-                    "error",
-                    error=f"CLI for '{spec.id}' ({BINARY_NAMES[spec.adapter]}) was not found on the Pi.",
-                )
-                return
-
-            workspace = self.store.ensure_workspace(device_id, agent_id)
-            if spec.adapter == "claude":
-                if self.hub is not None:
-                    scoped_token = self.hub.issue_scoped_token(agent_id, device_id)
+                async with asyncio.timeout(self.wall_timeout) as wall:
+                    error = await self._run_turn(device_id, agent_id, ws, payload, turn)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception as exc:
+                if isinstance(exc, TimeoutError) and wall.expired():
+                    error = "Chat turn exceeded its time limit."
                 else:
-                    scoped_token = self.store.read_local_mcp_token()
-                mcp_cfg = write_scoped_mcp_config(
-                    self.store.ensure_runtime_dir(),
-                    agent_id=agent_id,
-                    device_id=device_id,
-                    mcp_port=self.mcp_port,
-                    mcp_token=scoped_token,
-                )
+                    logger.exception("Side-panel chat error for device=%s req=%s", device_id, request_id)
+                    error = f"Chat runner error: {exc}"
+            finally:
+                cleanup = asyncio.create_task(self._cleanup_turn(turn))
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                cleanup.result()
 
-            prompt = build_prompt_with_context(
-                raw_message,
-                device_id=device_id,
-                attached_tabs=payload.get("attached_tabs"),
-                picked_element=payload.get("picked_element"),
-            )
-            skey = self._session_key(device_id, agent_id)
-            existing_sid = self._sessions.get(skey)
-            argv = build_agent_argv(
-                agent_id,
-                binary,
-                prompt,
-                mcp_config_path=mcp_cfg,
-                session_id=existing_sid,
-                adapter=spec.adapter,
-                profile=spec.profile,
-            )
-
-            env = os.environ.copy()
-            env["CTHRU_DEVICE"] = device_id
-            env["CTHRU_AGENT"] = agent_id
-            # Also pass scoped token via env so stdio_bridge / future adapters stay locked to this device
-            if self.hub is not None and scoped_token is None:
-                scoped_token = self.hub.issue_scoped_token(agent_id, device_id)
-            if scoped_token:
-                env["CTHRU_SCOPED_TOKEN"] = scoped_token
-
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=str(workspace),
-                env=env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=SUBPROC_LINE_LIMIT,
-                start_new_session=True,
-            )
-
-            self._running[run_key] = _RunningProc(
-                device_id=device_id, request_id=request_id, proc=proc
-            )
-            stderr_task = asyncio.create_task(_drain_stderr(proc.stderr))
-            streamed_any = False
-            last_full_text = ""
-
-            assert proc.stdout is not None
-            while True:
-                raw_line = await proc.stdout.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace")
-                parsed = parse_stream_line(spec.adapter, line)
-                if parsed.get("session_id"):
-                    self._sessions[skey] = parsed["session_id"]
-                if parsed.get("tool"):
-                    await self._send_event(ws, request_id, "tool", tool=parsed["tool"])
-                if parsed.get("delta"):
-                    streamed_any = True
-                    await self._send_event(ws, request_id, "delta", text=parsed["delta"])
-                elif parsed.get("full_text"):
-                    full = parsed["full_text"]
-                    if not streamed_any and full != last_full_text:
-                        diff = full[len(last_full_text):] if full.startswith(last_full_text) else full
-                        last_full_text = full
-                        if diff:
-                            await self._send_event(ws, request_id, "delta", text=diff)
-                elif parsed.get("final_text") and not streamed_any and not last_full_text:
-                    await self._send_event(ws, request_id, "delta", text=parsed["final_text"])
-
-            rc = await proc.wait()
-            err_text = (await stderr_task)[:500]
-            if rc != 0:
-                await self._send_event(
-                    ws,
-                    request_id,
-                    "error",
-                    agent_id=agent_id,
-                    error=err_text or f"{agent_id} exited with code {rc}",
-                )
-            else:
-                await self._send_event(ws, request_id, "done", agent_id=agent_id)
-        except asyncio.CancelledError:
-            if proc is not None:
-                await _terminate_process_group(proc)
-            raise
-        except Exception as exc:
-            logger.exception("Side-panel chat error for device=%s req=%s", device_id, request_id)
-            if proc is not None:
-                await _terminate_process_group(proc)
-            await self._send_event(ws, request_id, "error", error=f"Chat runner error: {exc}")
+            turn.finishing = True
+            if cancelled and not turn.cancel_requested:
+                raise asyncio.CancelledError
+            if turn.cancel_requested:
+                error = None
+            event = "error" if error else "done"
+            fields = {"error": error} if error else {}
+            try:
+                async with asyncio.timeout(min(self.idle_timeout, 5.0)):
+                    await self._send_event(ws, request_id, event, agent_id=agent_id, **fields)
+            except (TimeoutError, ConnectionError):
+                pass
         finally:
-            self._running.pop(run_key, None)
-            if stderr_task and not stderr_task.done():
-                stderr_task.cancel()
-            if self.hub is not None and scoped_token and scoped_token.startswith("cts_"):
-                self.hub.revoke_scoped_token(scoped_token)
-            if mcp_cfg is not None:
+            self._running.pop(key)
+
+    async def _run_turn(
+        self,
+        device_id: str,
+        agent_id: str,
+        ws: web.WebSocketResponse,
+        payload: dict[str, Any],
+        turn: _ChatTurn,
+    ) -> str | None:
+        request_id = turn.request_id
+        raw_message = str(payload.get("message") or "").strip()
+        if not raw_message:
+            return "Empty message"
+
+        if self.hub is not None:
+            spec = self.hub.get_agent_spec(agent_id)
+        else:
+            spec = resolve_agent_spec(agent_id, discover_agents(self.store))
+
+        if spec.adapter not in CHAT_ADAPTERS:
+            return (
+                f"Agent '{spec.id}' uses the '{spec.adapter}' adapter and does not support "
+                f"side-panel chat. Connect it over MCP instead (`cthru stdio --agent {spec.id}`)."
+            )
+
+        binary = resolve_agent_binary(spec.adapter)
+        if not binary:
+            return f"CLI for '{spec.id}' ({BINARY_NAMES[spec.adapter]}) was not found on the Pi."
+
+        workspace = self.store.ensure_workspace(device_id, agent_id)
+        if spec.adapter == "claude":
+            if self.hub is not None:
+                turn.scoped_token = self.hub.issue_scoped_token(agent_id, device_id)
+            else:
+                turn.scoped_token = self.store.read_local_mcp_token()
+            turn.mcp_cfg = write_scoped_mcp_config(
+                self.store.ensure_runtime_dir(),
+                agent_id=agent_id,
+                device_id=device_id,
+                mcp_port=self.mcp_port,
+                mcp_token=turn.scoped_token,
+            )
+
+        prompt = build_prompt_with_context(
+            raw_message,
+            device_id=device_id,
+            attached_tabs=payload.get("attached_tabs"),
+            picked_element=payload.get("picked_element"),
+        )
+        skey = (device_id, agent_id)
+        existing_sid = self._sessions.get(skey)
+        argv = build_agent_argv(
+            agent_id,
+            binary,
+            prompt,
+            mcp_config_path=turn.mcp_cfg,
+            session_id=existing_sid,
+            adapter=spec.adapter,
+            profile=spec.profile,
+        )
+
+        env = os.environ.copy()
+        env["CTHRU_DEVICE"] = device_id
+        env["CTHRU_AGENT"] = agent_id
+        # Also pass scoped token via env so stdio_bridge / future adapters stay locked to this device
+        if self.hub is not None and turn.scoped_token is None:
+            turn.scoped_token = self.hub.issue_scoped_token(agent_id, device_id)
+        if turn.scoped_token:
+            env["CTHRU_SCOPED_TOKEN"] = turn.scoped_token
+
+        turn.spawn_task = asyncio.create_task(asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(workspace),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=SUBPROC_LINE_LIMIT,
+            start_new_session=True,
+        ))
+        # Keep the spawn handle on cancellation so cleanup can reap a process
+        # created before asyncio finishes setting up its pipes.
+        proc = await asyncio.shield(turn.spawn_task)
+        turn.stderr_task = asyncio.create_task(_drain_stderr(proc.stderr))
+        loop = asyncio.get_running_loop()
+        try:
+            async with asyncio.timeout(self.idle_timeout) as idle:
+                streamed_any = False
+                last_full_text = ""
+
+                assert proc.stdout is not None
+                while True:
+                    raw_line = await proc.stdout.readline()
+                    if not raw_line:
+                        break
+                    idle.reschedule(loop.time() + self.idle_timeout)
+                    line = raw_line.decode("utf-8", errors="replace")
+                    parsed = parse_stream_line(spec.adapter, line)
+                    if parsed.get("session_id"):
+                        self._sessions[skey] = parsed["session_id"]
+                    if parsed.get("tool"):
+                        await self._send_event(ws, request_id, "tool", tool=parsed["tool"])
+                    if parsed.get("delta"):
+                        streamed_any = True
+                        await self._send_event(ws, request_id, "delta", text=parsed["delta"])
+                    elif parsed.get("full_text"):
+                        full = parsed["full_text"]
+                        if not streamed_any and full != last_full_text:
+                            diff = full[len(last_full_text):] if full.startswith(last_full_text) else full
+                            last_full_text = full
+                            if diff:
+                                await self._send_event(ws, request_id, "delta", text=diff)
+                    elif parsed.get("final_text") and not streamed_any and not last_full_text:
+                        await self._send_event(ws, request_id, "delta", text=parsed["final_text"])
+
+                rc = await proc.wait()
+                err_text = (await asyncio.shield(turn.stderr_task))[:500]
+        except TimeoutError:
+            if not idle.expired():
+                raise
+            return "Chat turn timed out waiting for agent output or exit."
+        if rc != 0:
+            return err_text or f"{agent_id} exited with code {rc}"
+        return None
+
+    async def _cleanup_turn(self, turn: _ChatTurn) -> None:
+        if self.hub is not None and turn.scoped_token and turn.scoped_token.startswith("cts_"):
+            self.hub.revoke_scoped_token(turn.scoped_token)
+        try:
+            if turn.spawn_task is not None:
+                [proc] = await asyncio.gather(turn.spawn_task, return_exceptions=True)
+                if isinstance(proc, asyncio.subprocess.Process):
+                    await _terminate_process_group(proc)
+        finally:
+            if turn.stderr_task is not None:
+                turn.stderr_task.cancel()
+                await asyncio.gather(turn.stderr_task, return_exceptions=True)
+            if turn.mcp_cfg is not None:
                 try:
-                    mcp_cfg.unlink(missing_ok=True)
+                    turn.mcp_cfg.unlink(missing_ok=True)
                 except OSError:
                     pass

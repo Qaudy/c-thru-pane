@@ -27,6 +27,10 @@ Start the Hub (WS Gateway on `127.0.0.1:8765`, strictly localhost-only MCP Serve
 uv run cthru serve
 ```
 
+Side-panel chat turns time out after 180 seconds without a line of agent output or exit, or after 900 seconds total. Set `cthru serve --chat-idle-timeout SECONDS --chat-wall-timeout SECONDS` to change those limits.
+
+Chat workspaces use `workspaces/<device_id>/<agent_id>` under the hub's state directory. Existing flat workspaces stay available for manual recovery. If a legacy directory occupies a new device directory's path, the hub moves it under `workspaces/.legacy/` before creating the device directory.
+
 ### Expose the Extension Gateway Privately via Tailscale Serve
 
 Only port `8765` (`/ws`) is exposed to your private tailnet—never expose port `8766` (`/mcp`)!
@@ -126,5 +130,6 @@ Each agent identifies itself via `--agent <slug>` (or `?agent=<slug>`) so it get
 
 ```bash
 uv sync --extra dev
-uv run pytest
+uv run --offline pytest -q
+node tests/test_extension_policy.mjs
 ```

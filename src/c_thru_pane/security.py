@@ -107,7 +107,7 @@ def verify_token(presented: str | None, stored_hash: str | None) -> bool:
 
 def validate_device_id(device_id: str) -> str:
     """Validate and return a clean device identifier."""
-    if not isinstance(device_id, str) or not DEVICE_ID_RE.match(device_id):
+    if not isinstance(device_id, str) or not DEVICE_ID_RE.fullmatch(device_id):
         raise ValueError(
             "Device ID must be 1-64 chars (letters, digits, '.', '_', '-') starting with alphanumeric"
         )

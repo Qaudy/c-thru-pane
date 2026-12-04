@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fcntl
-import hashlib
 import json
 import os
 import time
@@ -13,6 +12,8 @@ from pathlib import Path
 from typing import Iterator
 
 from .security import generate_token, hash_token, normalize_agent_id, validate_device_id, verify_token
+
+LAST_SEEN_WRITE_INTERVAL = 60.0
 
 
 def default_config_dir() -> Path:
@@ -30,6 +31,12 @@ def _ensure_private_dir(path: Path) -> None:
         os.chmod(path, 0o700)
     except OSError:
         pass
+
+
+def _ensure_workspace_dir(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError("Workspace directory cannot be a symlink")
+    _ensure_private_dir(path)
 
 
 def _write_private_text(path: Path, text: str) -> None:
@@ -94,7 +101,6 @@ class ConfigStore:
         self.workspaces_dir = self.config_dir / "workspaces"
         self.runtime_dir = self.config_dir / "runtime"
         self._state_sig: tuple[int, int] | None = None
-        self._last_seen_mem: dict[str, float] = {}
         self.config = self._load_unlocked()
 
     @contextmanager
@@ -126,8 +132,6 @@ class ConfigStore:
         devices: dict[str, DeviceRecord] = {}
         for dev_id, d in raw.get("devices", {}).items():
             rec = DeviceRecord(**d)
-            if dev_id in self._last_seen_mem and self._last_seen_mem[dev_id] > rec.last_seen:
-                rec.last_seen = self._last_seen_mem[dev_id]
             devices[dev_id] = rec
         return BridgeConfig(
             ws_host=raw.get("ws_host", "127.0.0.1"),
@@ -241,17 +245,33 @@ class ConfigStore:
         return rec, token
 
     def verify_device(self, device_id: str, token: str) -> DeviceRecord | None:
-        """Verify device token against fresh disk state WITHOUT rewriting state.json (zero SD wear / zero clobber)."""
+        """Verify a device against fresh disk state and record authenticated activity."""
         self.reload_if_changed()
         rec = self.config.devices.get(device_id)
         if not rec or rec.revoked:
             return None
         if not verify_token(token, rec.token_hash):
             return None
+        return self.record_device_seen(rec)
+
+    def record_device_seen(self, record: DeviceRecord) -> DeviceRecord | None:
+        """Persist activity at most once per interval for the current pairing."""
         now = time.time()
-        rec.last_seen = now
-        self._last_seen_mem[device_id] = now
-        return rec
+        self.reload_if_changed()
+        rec = self.config.devices.get(record.device_id)
+        if rec is None or rec.revoked or rec.token_hash != record.token_hash:
+            return None
+        if rec.last_seen and now - rec.last_seen < LAST_SEEN_WRITE_INTERVAL:
+            return rec
+        with self._locked():
+            self.config = self._load_unlocked()
+            rec = self.config.devices.get(record.device_id)
+            if rec is None or rec.revoked or rec.token_hash != record.token_hash:
+                return None
+            if not rec.last_seen or now - rec.last_seen >= LAST_SEEN_WRITE_INTERVAL:
+                rec.last_seen = now
+                self._save_unlocked()
+            return rec
 
     def revoke_device(self, device_id: str) -> bool:
         with self._locked(exclusive=True):
@@ -265,24 +285,38 @@ class ConfigStore:
             return True
 
     def ensure_workspace(self, device_id: str, agent_id: str | None = None) -> Path:
-        """Create an isolated 0700 workspace directory safely for any valid device_id (even 64 chars)."""
+        """Create a private device directory with a separate workspace per agent."""
         clean_dev = validate_device_id(device_id)
-        if agent_id is not None:
-            clean_agent = normalize_agent_id(agent_id)
-            raw_name = f"{clean_dev}_{clean_agent}"
-        else:
-            raw_name = clean_dev
-        if len(raw_name) > 64:
-            digest = hashlib.sha256(raw_name.encode("utf-8")).hexdigest()[:12]
-            folder_name = f"{raw_name[:51]}_{digest}"
-        else:
-            folder_name = raw_name
-        _ensure_private_dir(self.workspaces_dir)
-        ws = (self.workspaces_dir / folder_name).resolve()
-        if not ws.is_relative_to(self.workspaces_dir.resolve()):
-            raise ValueError("Workspace path escaped workspaces_dir")
-        _ensure_private_dir(ws)
-        return ws
+        clean_agent = normalize_agent_id(agent_id) if agent_id is not None else None
+        with self._locked():
+            _ensure_workspace_dir(self.workspaces_dir)
+            device_dir = self.workspaces_dir / clean_dev
+            if device_dir.is_symlink():
+                raise ValueError("Workspace directory cannot be a symlink")
+            layout_dir = self.workspaces_dir / ".layout"
+            _ensure_workspace_dir(layout_dir)
+            marker = layout_dir / clean_dev
+            if marker.is_symlink():
+                raise ValueError("Workspace marker cannot be a symlink")
+            if device_dir.exists() and not marker.is_file():
+                # An old flat workspace can have the same name as a device.
+                # Preserve it without lending any of its contents to the new pairing.
+                archive = self.workspaces_dir / ".legacy"
+                _ensure_workspace_dir(archive)
+                destination = archive / clean_dev
+                suffix = 1
+                while destination.exists() or destination.is_symlink():
+                    destination = archive / f"{clean_dev}.{suffix}"
+                    suffix += 1
+                device_dir.rename(destination)
+            _ensure_workspace_dir(device_dir)
+            if not marker.is_file():
+                marker.touch(mode=0o600, exist_ok=False)
+            if clean_agent is None:
+                return device_dir.resolve()
+            workspace = device_dir / clean_agent
+            _ensure_workspace_dir(workspace)
+            return workspace.resolve()
 
     def ensure_runtime_dir(self) -> Path:
         """Private 0700 directory outside agent workspaces for transient scoped MCP configs."""

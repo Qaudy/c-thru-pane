@@ -21,7 +21,7 @@ import {
   scrubUrl,
   validateHubUrl,
 } from "../shared/policy.js";
-import { CdpEngine } from "./cdp_engine.js";
+import { CdpEngine, withAbort } from "./cdp_engine.js";
 import { TabGroupManager } from "./tab_groups.js";
 
 const DEFAULT_SETTINGS = {
@@ -46,6 +46,7 @@ const state = {
   wsError: "",
   allowChat: true,
   paused: false,
+  policyRevision: 0,
   approvedDomains: new Set(), // per-agent session allowlist: `${agentId}:${host}`
   pendingApprovals: new Map(), // id -> { record, resolve }
   auditLog: [], // bounded ring buffer (max 200)
@@ -55,6 +56,28 @@ const tabGroups = new TabGroupManager();
 tabGroups.registerAgents(state.agents);
 const cdp = new CdpEngine();
 const rateLimiter = new ExtensionRateLimiter(30);
+const activeRpcs = new Set();
+
+function cancelRpcs(reason, matches = () => true) {
+  for (const rpc of activeRpcs) {
+    if (matches(rpc)) rpc.controller.abort(new Error(reason));
+  }
+}
+
+function policyChanged(reason) {
+  state.policyRevision += 1;
+  clearAllPendingApprovals(reason);
+  cancelRpcs(reason);
+}
+
+function cancelConnectionWork(reason) {
+  cancelRpcs(reason);
+  clearAllPendingApprovals(reason);
+  activeChatAgents.clear();
+  activeChatRequests.clear();
+  clearAllActiveOverlays("idle");
+  cdp.detachAll();
+}
 
 // --- Zero-Flicker Overlay State Machine ---
 // Keep overlays continuously active between consecutive tool calls (7s grace window),
@@ -101,24 +124,25 @@ function scheduleChatHistoryPersist(immediate = false) {
   }
 }
 
-function applyChatEventToHistory(ev) {
-  const reqId = ev?.request_id;
-  if (!reqId) return;
-  let targetAgent = null;
-  let targetEntry = null;
-  for (const [aid, activeReq] of activeChatRequests.entries()) {
-    if (activeReq === reqId) {
-      targetAgent = aid;
-      const list = getBgChatHistory(aid);
-      for (let i = list.length - 1; i >= 0; i--) {
-        if (list[i].requestId === reqId) {
-          targetEntry = list[i];
-          break;
-        }
-      }
-      break;
-    }
+function chatAgentForRequest(requestId) {
+  if (!requestId) return null;
+  for (const [agentId, activeRequest] of activeChatRequests) {
+    if (activeRequest === requestId) return agentId;
   }
+  return null;
+}
+
+function finishChatRequest(agentId) {
+  activeChatAgents.delete(agentId);
+  activeChatRequests.delete(agentId);
+  for (const [tabId, entry] of activeOverlays) {
+    if (entry.agentMeta?.id === agentId) clearOverlayState(tabId, { notify: "idle" });
+  }
+}
+
+function applyChatEventToHistory(ev, targetAgent) {
+  if (!targetAgent) return;
+  const targetEntry = getBgChatHistory(targetAgent).findLast((entry) => entry.requestId === ev.request_id);
   if (!targetEntry) return;
 
   if (ev.event === "delta" && typeof ev.text === "string") {
@@ -129,11 +153,9 @@ function applyChatEventToHistory(ev) {
     targetEntry.tools.push(ev.tool);
     scheduleChatHistoryPersist(false);
   } else if (ev.event === "done") {
-    if (targetAgent) activeChatRequests.delete(targetAgent);
     scheduleChatHistoryPersist(true);
   } else if (ev.event === "error") {
     targetEntry.text = (targetEntry.text ? `${targetEntry.text}\n\n` : "") + `Error: ${ev.error || "Unknown error"}`;
-    if (targetAgent) activeChatRequests.delete(targetAgent);
     scheduleChatHistoryPersist(true);
   }
 }
@@ -179,10 +201,10 @@ function clearOverlayState(tabId, { notify = "clear" } = {}) {
   }
   activeOverlays.delete(tabId);
   if (notify === "idle") {
-    return cdp.notifyOverlay(tabId, { type: "overlay:idle", agent: entry?.agentMeta });
+    return cdp.notifyOverlay(tabId, { type: "overlay:idle", agent: entry?.agentMeta }, { cleanup: true });
   }
   if (notify === "clear") {
-    return cdp.notifyOverlay(tabId, { type: "overlay:clear" });
+    return cdp.notifyOverlay(tabId, { type: "overlay:clear" }, { cleanup: true });
   }
   return Promise.resolve();
 }
@@ -263,6 +285,7 @@ function resolveAgentMeta(rawAgent, overrideMeta = null) {
 }
 
 let ws = null;
+let connectionAttempt = 0;
 let reconnectAttempt = 0;
 let intentionalDisconnect = false;
 let lastNormalWindowId = null;
@@ -390,7 +413,10 @@ async function saveSettings(partial) {
   await settingsReady;
   const next = { ...state.settings, ...partial };
   next.agentColors = sanitizeAgentColors(next.agentColors);
-  state.settings = next;
+  if (JSON.stringify(state.settings) !== JSON.stringify(next)) {
+    state.settings = next;
+    policyChanged("Settings changed while the action was pending. Retry the action.");
+  }
   syncAgentsWithColorOverrides();
   await chrome.storage.local.set({ cthru_settings: state.settings });
   await broadcastUiState();
@@ -528,12 +554,14 @@ function clearAllPendingApprovals(reason) {
 }
 
 async function pushStateToHub() {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const socket = ws;
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
   const attachedTabs = await tabGroups.getAllAttachedSummary(
     getLiveAgentIds(),
     state.settings.blockedDomains
   );
-  ws.send(
+  if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+  socket.send(
     JSON.stringify({
       type: "state_update",
       paused: state.paused,
@@ -547,15 +575,17 @@ async function connectToHub({ reconnect = false } = {}) {
   await settingsReady;
   chrome.alarms.clear("cthru_reconnect").catch(() => {});
 
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-    if (!reconnect) return;
+  if (ws) {
+    if (!reconnect && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     const oldWs = ws;
     ws = null;
+    cancelConnectionWork("Hub socket replaced.");
     try {
       oldWs.close(1000, "Reconnecting with updated settings");
     } catch {}
   }
 
+  const attempt = ++connectionAttempt;
   const urlCheck = validateHubUrl(state.settings.hubUrl);
   if (!urlCheck.ok) {
     state.wsStatus = "error";
@@ -575,6 +605,7 @@ async function connectToHub({ reconnect = false } = {}) {
   state.wsError = "";
   await broadcastUiState();
 
+  if (attempt !== connectionAttempt) return;
   let socket;
   try {
     socket = new WebSocket(urlCheck.url);
@@ -633,30 +664,19 @@ async function connectToHub({ reconnect = false } = {}) {
       }
     } else if (msg.type === "auth_error") {
       authRejected = true;
+      cancelConnectionWork("Hub authentication rejected.");
       intentionalDisconnect = true;
       state.wsStatus = "error";
       state.wsError = msg.error || "Authentication rejected";
       addAudit({ agent: "system", tool: "auth", status: "denied", detail: state.wsError });
       await broadcastUiState();
-    } else if (msg.type === "rpc_request") {
+    } else if (msg.type === "rpc_request" && state.wsStatus === "connected") {
       handleRpcRequest(msg, socket);
     } else if (msg.type === "chat_event") {
-      applyChatEventToHistory(msg);
-      if (msg.event === "done" || msg.event === "error") {
-        // Only idle overlays owned by the finishing agent (never wipe another agent's active tab!)
-        if (msg.agent_id) {
-          activeChatAgents.delete(msg.agent_id);
-          activeChatRequests.delete(msg.agent_id);
-          for (const [tid, entry] of Array.from(activeOverlays.entries())) {
-            if (entry.agentMeta?.id === msg.agent_id) {
-              clearOverlayState(tid, { notify: "idle" });
-            }
-          }
-        } else {
-          activeChatAgents.clear();
-          activeChatRequests.clear();
-          clearAllActiveOverlays("idle");
-        }
+      const agentId = chatAgentForRequest(msg.request_id);
+      applyChatEventToHistory(msg, agentId);
+      if (agentId && (msg.event === "done" || msg.event === "error")) {
+        finishChatRequest(agentId);
       }
       broadcastUi({ type: "ui:chat_event", event: msg });
     }
@@ -665,6 +685,8 @@ async function connectToHub({ reconnect = false } = {}) {
   socket.addEventListener("error", () => {
     if (ws !== socket) return;
     sawTransportError = true;
+    cancelConnectionWork("WebSocket transport error.");
+    state.wsStatus = "error";
     state.wsError = "WebSocket transport error (check Tailscale / Hub URL).";
     broadcastUiState();
   });
@@ -672,10 +694,7 @@ async function connectToHub({ reconnect = false } = {}) {
   socket.addEventListener("close", (ev) => {
     if (ws !== socket) return; // stale socket close must not clobber a newer live socket
     ws = null;
-    activeChatAgents.clear();
-    activeChatRequests.clear();
-    clearAllPendingApprovals("Disconnected from Pi Hub");
-    clearAllActiveOverlays("idle");
+    cancelConnectionWork("Disconnected from Pi Hub.");
     stopOffscreenKeepalive();
 
     if (authRejected || ev.code === 4003) {
@@ -702,11 +721,10 @@ async function connectToHub({ reconnect = false } = {}) {
 }
 
 async function disconnectFromHub() {
+  connectionAttempt += 1;
   intentionalDisconnect = true;
   chrome.alarms.clear("cthru_reconnect").catch(() => {});
-  activeChatAgents.clear();
-  clearAllPendingApprovals("Disconnected by user");
-  await clearAllActiveOverlays("idle");
+  cancelConnectionWork("Disconnected by user.");
   if (ws) {
     const oldWs = ws;
     ws = null;
@@ -723,48 +741,47 @@ async function disconnectFromHub() {
 // --- Kill Switch / Pause ---
 
 async function setPaused(nextPaused, reason = "User toggled Kill/Pause switch") {
+  if (state.paused === Boolean(nextPaused)) return;
   state.paused = Boolean(nextPaused);
-  await chrome.storage.local.set({ cthru_paused: state.paused });
+  policyChanged(state.paused ? "Paused by Kill Switch." : "Pause state changed.");
+  const stored = chrome.storage.local.set({ cthru_paused: state.paused });
   if (state.paused) {
     activeChatAgents.clear();
-    clearAllPendingApprovals("Paused by Kill Switch");
-    await clearAllActiveOverlays("none");
-    const allTabs = await chrome.tabs.query({});
-    for (const t of allTabs) {
-      cdp.notifyOverlay(t.id, { type: "overlay:clear" });
-    }
-    await cdp.detachAll();
+    activeChatRequests.clear();
+    clearAllActiveOverlays("clear");
+    cdp.detachAll();
     state.approvedDomains.clear();
     addAudit({ agent: "system", tool: "kill_switch", status: "paused", detail: reason });
   } else {
     rateLimiter.reset();
     addAudit({ agent: "system", tool: "kill_switch", status: "resumed", detail: "Resumed" });
   }
+  await stored;
   await pushStateToHub();
   await broadcastUiState();
 }
 
 // --- Approval Queue ---
 
-function requestUserApproval(record) {
+function requestUserApproval(details, rpc) {
+  rpc.check();
+  // UI approval IDs are unique even if a replacement socket reuses an RPC ID.
+  const record = { ...details, id: crypto.randomUUID() };
   return new Promise((resolve) => {
-    const timeout = setTimeout(() => {
-      if (state.pendingApprovals.has(record.id)) {
-        state.pendingApprovals.delete(record.id);
-        broadcastUiState();
-        resolve({ approved: false, reason: "Approval timed out in browser." });
-      }
-    }, 110_000);
-
-    state.pendingApprovals.set(record.id, {
-      record,
-      resolve: (outcome) => {
-        clearTimeout(timeout);
-        state.pendingApprovals.delete(record.id);
-        broadcastUiState();
-        resolve(outcome);
-      },
-    });
+    const finish = (outcome) => {
+      clearTimeout(timer);
+      rpc.signal.removeEventListener("abort", abort);
+      state.pendingApprovals.delete(record.id);
+      broadcastUiState();
+      resolve(outcome);
+    };
+    const abort = () => finish({ approved: false, reason: rpc.signal.reason.message });
+    const timer = setTimeout(
+      () => finish({ approved: false, reason: "Approval timed out in browser." }),
+      110_000
+    );
+    state.pendingApprovals.set(record.id, { record, resolve: finish });
+    rpc.signal.addEventListener("abort", abort, { once: true });
     broadcastUiState();
   });
 }
@@ -779,13 +796,18 @@ function summarizeParams(tool, params, probe = null) {
   }
   if (tool === "type_text") {
     const raw = String(params.text || "");
-    const preview = probe?.sensitive
+    const preview = (probe?.sensitive || probe?.status === "unknown")
       ? "[SENSITIVE INPUT REDACTED]"
       : JSON.stringify(raw.slice(0, 120)) + (raw.length > 120 ? "..." : "");
-    return `type ${preview}${probe?.label ? ` into ${probe.label}` : params.ref ? ` into ${params.ref}` : ""}`;
+    const target = probe?.label || params.ref;
+    const effects = [
+      params.clear_first && "[clears field]",
+      params.press_enter && "[submits via Enter]",
+    ].filter(Boolean);
+    return [...effects, `type ${preview}${target ? ` into ${target}` : ""}`].join(" ");
   }
   if (tool === "form_input") {
-    const preview = probe?.sensitive ? "[REDACTED]" : JSON.stringify(params.value).slice(0, 100);
+    const preview = probe?.sensitive || probe?.status === "unknown" ? "[REDACTED]" : JSON.stringify(params.value ?? null).slice(0, 100);
     return `${probe?.label || params.ref} = ${preview}`;
   }
   if (tool === "click") {
@@ -830,32 +852,70 @@ function summarizeParams(tool, params, probe = null) {
 
 // --- Zero-Trust RPC Execution ---
 
-async function handleRpcRequest(msg, originSocket) {
-  await settingsReady;
-  const { id, agent_id: rawAgent, agent_meta: rawAgentMeta, tool, params = {} } = msg;
+const SENSITIVE_TARGET_TOOLS = new Set(["click", "hover", "drag", "type_text", "form_input", "press_key"]);
 
-  const reply = (ok, resultOrError) => {
-    if (ws !== originSocket || !originSocket || originSocket.readyState !== WebSocket.OPEN) return;
-    originSocket.send(
-      JSON.stringify(
-        ok
-          ? { type: "rpc_result", id, ok: true, result: resultOrError }
-          : { type: "rpc_result", id, ok: false, error: String(resultOrError) }
-      )
-    );
+function authorizationOrigin(url) {
+  if (isBlankOrNewTabUrl(url)) return "";
+  const origin = new URL(url).origin;
+  return origin === "null" ? url : origin;
+}
+
+async function handleRpcRequest(msg, originSocket) {
+  const { id, agent_id: rawAgent, agent_meta: rawAgentMeta, tool, params = {} } = msg;
+  const reply = (ok, value) => {
+    if (ws !== originSocket || originSocket.readyState !== WebSocket.OPEN) return;
+    originSocket.send(JSON.stringify(ok
+      ? { type: "rpc_result", id, ok, result: value }
+      : { type: "rpc_result", id, ok, error: String(value) }));
   };
 
-  if (!isValidAgentSlug(rawAgent)) {
-    reply(false, `Invalid agent_id '${rawAgent}'`);
-    return;
-  }
-  const agentId = rawAgent.trim().toLowerCase();
-  const agentMeta = resolveAgentMeta(agentId, rawAgentMeta);
+  const controller = new AbortController();
+  const needsApprovalBudget = MUTATING_TOOLS.has(tool) || (tool === "tabs_context" && params.create_if_empty);
+  // Leave time to deliver the result before the hub's 35s / 120s deadline.
+  const deadline = performance.now() + (needsApprovalBudget ? 118_000 : 33_000);
+  const revision = state.policyRevision;
+  const safetyMode = state.settings.safetyMode;
+  const timeout = () => controller.abort(new Error("Browser RPC timed out."));
+  const timer = setTimeout(timeout, deadline - performance.now());
+  const rpc = {
+    controller,
+    tool,
+    signal: controller.signal,
+    tabId: null,
+    agentId: null,
+    verifyTab: null,
+    check() {
+      if (performance.now() >= deadline) timeout();
+      controller.signal.throwIfAborted();
+      if (state.paused) throw new Error("Device is PAUSED via the Kill/Pause switch.");
+      if (ws !== originSocket || originSocket.readyState !== WebSocket.OPEN) {
+        throw new Error("Hub connection changed.");
+      }
+      if (revision !== state.policyRevision || safetyMode !== state.settings.safetyMode) {
+        throw new Error("Browser authorization changed. Retry the action.");
+      }
+    },
+  };
+  activeRpcs.add(rpc);
 
   try {
-    if (state.paused) {
-      throw new Error("Device is PAUSED via the Kill/Pause switch.");
-    }
+    const result = await withAbort(run(), rpc.signal);
+    rpc.check();
+    reply(true, result);
+  } catch (error) {
+    reply(false, error?.message || String(error));
+  } finally {
+    clearTimeout(timer);
+    activeRpcs.delete(rpc);
+  }
+
+  async function run() {
+    await settingsReady;
+    rpc.check();
+    if (!isValidAgentSlug(rawAgent)) throw new Error(`Invalid agent_id '${rawAgent}'`);
+    const agentId = rawAgent.trim().toLowerCase();
+    rpc.agentId = agentId;
+    const agentMeta = resolveAgentMeta(agentId, rawAgentMeta);
 
     // Circuit breaker on mutating actions
     if (MUTATING_TOOLS.has(tool) && !rateLimiter.allow(agentId)) {
@@ -879,7 +939,6 @@ async function handleRpcRequest(msg, originSocket) {
         }
         if (policy.decision === "prompt") {
           const outcome = await requestUserApproval({
-            id,
             agentId,
             agentName: agentMeta.name,
             agentColor: agentMeta.color,
@@ -891,17 +950,16 @@ async function handleRpcRequest(msg, originSocket) {
             risk: policy.risk,
             domain: "",
             canAllowDomain: false,
-          });
+          }, rpc);
           if (!outcome.approved) throw new Error(outcome.reason || "Denied by user");
         }
-        await tabGroups.createBackgroundTab(agentId, "about:blank", lastNormalWindowId, agentMeta);
+        await tabGroups.createBackgroundTab(agentId, "about:blank", lastNormalWindowId, agentMeta, rpc.check);
         tabs = await tabGroups.getAgentTabs(agentId, state.settings.blockedDomains, agentMeta);
         await pushStateToHub();
         await broadcastUiState();
       }
       addAudit({ agent: agentId, tool, status: "ok", detail: `${tabs.length} tab(s)` });
-      reply(true, { agent: agentId, tabs });
-      return;
+      return { agent: agentId, tabs };
     }
 
     // 2. Handle tabs_create (background tab inside agent's group)
@@ -924,7 +982,6 @@ async function handleRpcRequest(msg, originSocket) {
         let domain = "";
         try { domain = new URL(targetUrl).hostname; } catch {}
         const outcome = await requestUserApproval({
-          id,
           agentId,
           agentName: agentMeta.name,
           agentColor: agentMeta.color,
@@ -936,18 +993,17 @@ async function handleRpcRequest(msg, originSocket) {
           risk: policy.risk,
           domain,
           canAllowDomain: false,
-        });
+        }, rpc);
         if (!outcome.approved) {
           addAudit({ agent: agentId, tool, status: "denied", detail: "User denied" });
           throw new Error(outcome.reason || "Action denied by user.");
         }
       }
-      const tab = await tabGroups.createBackgroundTab(agentId, targetUrl, lastNormalWindowId, agentMeta);
+      const tab = await tabGroups.createBackgroundTab(agentId, targetUrl, lastNormalWindowId, agentMeta, rpc.check);
       await pushStateToHub();
       await broadcastUiState();
       addAudit({ agent: agentId, tool, status: "ok", detail: `tab ${tab.id} (${scrubUrl(targetUrl)})` });
-      reply(true, { tab_id: tab.id, url: scrubUrl(targetUrl) });
-      return;
+      return { tab_id: tab.id, url: scrubUrl(targetUrl) };
     }
 
     // 3. All other tools require a tab_id strictly inside this agent's opted-in group!
@@ -955,63 +1011,82 @@ async function handleRpcRequest(msg, originSocket) {
     if (!Number.isInteger(tabId)) {
       throw new Error("Missing or invalid integer 'tab_id'. Call tabs_context first.");
     }
+    rpc.tabId = tabId;
     const tab = await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
     const currentUrl = tab.url || "";
-
-    // Live DOM sensitivity probe BEFORE policy evaluation (prevents cold-cache/find_elements/x-y bypasses)
-    let probe = { sensitive: false, label: "", href: "" };
-    if (
-      ["click", "hover", "drag", "type_text", "form_input", "press_key"].includes(tool) &&
-      !isBlankOrNewTabUrl(currentUrl) &&
-      checkUrlAllowed(currentUrl, state.settings.blockedDomains).allowed
-    ) {
-      if (tool === "drag") {
-        const [fromProbe, toProbe] = await Promise.all([
-          cdp.probeSensitiveTarget(tabId, {
-            ref: params.from_ref,
-            x: params.from_x,
-            y: params.from_y,
-          }),
-          cdp.probeSensitiveTarget(tabId, {
-            ref: params.to_ref,
-            x: params.to_x,
-            y: params.to_y,
-          }),
-        ]);
-        probe = {
-          sensitive: Boolean(fromProbe?.sensitive || toProbe?.sensitive),
-          label: [fromProbe?.label, toProbe?.label].filter(Boolean).join(" -> "),
-          href: fromProbe?.href || toProbe?.href || "",
-          fromLabel: fromProbe?.label || "",
-          toLabel: toProbe?.label || "",
-        };
-      } else {
-        probe = await cdp.probeSensitiveTarget(tabId, {
-          ref: params.ref,
-          x: tool === "click" || tool === "hover" ? params.x : undefined,
-          y: tool === "click" || tool === "hover" ? params.y : undefined,
-          checkActive: (tool === "type_text" || tool === "press_key") && !params.ref,
-        });
+    const strict = safetyMode === "work_strict";
+    const expectedOrigin = authorizationOrigin(currentUrl);
+    rpc.verifyTab = async () => {
+      const freshTab = await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
+      const freshUrl = freshTab.url || "";
+      if (authorizationOrigin(freshUrl) !== expectedOrigin) {
+        throw new Error("Aborted: tab origin changed while the action was pending.");
       }
-    }
-
-    const policy = evaluateActionPolicy({
+      if (tool !== "tabs_close" && !(tool === "navigate" && isBlankOrNewTabUrl(freshUrl))) {
+        const check = checkUrlAllowed(freshUrl, state.settings.blockedDomains);
+        if (!check.allowed) throw new Error(`Aborted: ${check.reason}`);
+      }
+      rpc.check();
+      return freshUrl;
+    };
+    const evaluate = (url, probe) => evaluateActionPolicy({
       tool,
       agentId,
       safetyMode: state.settings.safetyMode,
       paused: state.paused,
-      currentUrl,
+      currentUrl: url,
       targetUrl: tool === "navigate" ? params.url : undefined,
       isSensitiveTarget: probe.sensitive,
       approvedDomains: state.approvedDomains,
       extraBlockedDomains: state.settings.blockedDomains,
     });
+    const preliminary = evaluate(currentUrl, {});
+    if (preliminary.decision === "deny") throw new Error(preliminary.reason);
+
+    const inspect = async () => {
+      if (!SENSITIVE_TARGET_TOOLS.has(tool)) return {};
+      if (tool === "drag") {
+        const [from, to] = await Promise.all([
+          cdp.probeSensitiveTarget(tabId, { ref: params.from_ref, x: params.from_x, y: params.from_y }),
+          cdp.probeSensitiveTarget(tabId, { ref: params.to_ref, x: params.to_x, y: params.to_y }),
+        ]);
+        return {
+          status: from.status === "unknown" || to.status === "unknown" ? "unknown" : "known",
+          sensitive: from.sensitive || to.sensitive,
+          fromLabel: from.label,
+          toLabel: to.label,
+        };
+      }
+      return cdp.probeSensitiveTarget(tabId, {
+        ref: tool === "press_key" ? undefined : params.ref,
+        x: tool === "click" || tool === "hover" ? params.x : undefined,
+        y: tool === "click" || tool === "hover" ? params.y : undefined,
+        checkActive: tool === "press_key" || (tool === "type_text" && !params.ref),
+      });
+    };
+    const checkProbe = (probe) => {
+      if (strict && probe.status === "unknown") {
+        throw new Error("Blocked in Work Strict: could not inspect the input target.");
+      }
+    };
+    const preflight = async () => {
+      const url = await rpc.verifyTab();
+      await cdp.setTabOwner(tabId, agentId, url);
+      return inspect();
+    };
+    const probe = SENSITIVE_TARGET_TOOLS.has(tool)
+      ? await cdp.enqueueTab(tabId, preflight, rpc)
+      : {};
+    rpc.check();
+    checkProbe(probe);
+    const policy = evaluate(currentUrl, probe);
 
     if (policy.decision === "deny") {
       addAudit({ agent: agentId, tool, status: "denied", detail: policy.reason });
       throw new Error(policy.reason);
     }
 
+    let allowDomain = "";
     let userApprovedSensitive = false;
     if (policy.decision === "prompt") {
       let domain = "";
@@ -1021,7 +1096,6 @@ async function handleRpcRequest(msg, originSocket) {
         }
       } catch {}
       const outcome = await requestUserApproval({
-        id,
         agentId,
         agentName: agentMeta.name,
         agentColor: agentMeta.color,
@@ -1038,63 +1112,46 @@ async function handleRpcRequest(msg, originSocket) {
           tool !== "javascript_eval" &&
           tool !== "navigate" &&
           tool !== "tabs_close" &&
-          !probe.sensitive &&
+          !probe.sensitive && probe.status !== "unknown" &&
           state.settings.safetyMode === "home_balanced",
-      });
+      }, rpc);
       if (!outcome.approved) {
         addAudit({ agent: agentId, tool, status: "denied", detail: "User denied" });
         throw new Error(outcome.reason || "Action denied by user.");
       }
-      if (probe.sensitive) userApprovedSensitive = true;
-      if (outcome.allowDomain && domain) {
-        // Scoped per agentId:domain so approving one agent never unlocks another
-        state.approvedDomains.add(`${agentId}:${domain}`);
-        await broadcastUiState();
+      rpc.check();
+      userApprovedSensitive = Boolean(probe.sensitive);
+      if (outcome.allowDomain && domain && !probe.sensitive && probe.status !== "unknown" &&
+          safetyMode === "home_balanced" && !["javascript_eval", "navigate", "tabs_close"].includes(tool)) {
+        allowDomain = domain;
       }
     }
 
-    let expectedOrigin = "";
-    try {
-      if (currentUrl && !isBlankOrNewTabUrl(currentUrl)) {
-        expectedOrigin = new URL(currentUrl).origin;
-      }
-    } catch {}
-
-    // 4. Execute non-blocking CDP command serialized per-tab (re-validating URL & opt-in inside the queue!)
     const result = await cdp.enqueueTab(tabId, async () => {
-      if (state.paused) throw new Error("Paused by Kill Switch.");
-
-      // TOCTOU defense: re-verify opt-in and live tab URL RIGHT before execution
-      const freshTab = await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
-      const freshUrl = freshTab.url || "";
-      const allowBlankFresh =
-        tool === "tabs_close" || (tool === "navigate" && isBlankOrNewTabUrl(freshUrl));
-      if (!allowBlankFresh) {
-        const freshCheck = checkUrlAllowed(freshUrl, state.settings.blockedDomains);
-        if (!freshCheck.allowed) {
-          await cdp.detachTab(tabId);
-          cdp.clearTabBuffers(tabId);
-          await clearOverlayState(tabId, { notify: "clear" });
-          throw new Error(`Aborted before execution: tab navigated to blocked URL (${freshCheck.reason}).`);
-        }
-      }
-      if (policy.decision === "prompt" && expectedOrigin && !isBlankOrNewTabUrl(freshUrl) && tool !== "tabs_close") {
-        let freshOrigin = "";
-        try { freshOrigin = new URL(freshUrl).origin; } catch {}
-        if (freshOrigin && freshOrigin !== expectedOrigin) {
-          throw new Error(
-            `Aborted: tab origin changed from ${expectedOrigin} to ${freshOrigin} while waiting for approval.`
-          );
-        }
-      }
-
-      await markOverlayBusy(tabId, agentMeta, `${agentMeta.name}: ${tool}`);
+      const liveProbe = await preflight();
+      checkProbe(liveProbe);
+      rpc.check();
       try {
+        await markOverlayBusy(tabId, agentMeta, `${agentMeta.name}: ${tool}`);
+        const freshUrl = await rpc.verifyTab();
+        rpc.check();
+        const livePolicy = evaluate(freshUrl, liveProbe);
+        if (livePolicy.decision === "deny") throw new Error(livePolicy.reason);
+        if ((livePolicy.decision === "prompt" && policy.decision !== "prompt") ||
+            (liveProbe.sensitive && !userApprovedSensitive)) {
+          throw new Error("Authorization changed before execution. Retry for approval.");
+        }
+        if (allowDomain && liveProbe.status !== "unknown" && !liveProbe.sensitive) {
+          state.approvedDomains.add(`${agentId}:${allowDomain}`);
+          broadcastUiState();
+        }
         switch (tool) {
           case "tabs_close":
             await clearOverlayState(tabId, { notify: "none" });
             await cdp.detachTab(tabId);
             cdp.clearTabBuffers(tabId);
+            await rpc.verifyTab();
+            rpc.check();
             await chrome.tabs.remove(tabId);
             await pushStateToHub();
             await broadcastUiState();
@@ -1115,21 +1172,21 @@ async function handleRpcRequest(msg, originSocket) {
               extraBlockedDomains: state.settings.blockedDomains,
             });
           case "click":
-            return await cdp.click(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive });
+            return await cdp.click(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive, strict });
           case "hover":
-            return await cdp.hover(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive });
+            return await cdp.hover(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive, strict });
           case "drag":
-            return await cdp.drag(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive });
+            return await cdp.drag(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive, strict });
           case "wait":
             return await cdp.wait(tabId, params);
           case "type_text":
-            return await cdp.typeText(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive });
+            return await cdp.typeText(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive, strict });
           case "press_key":
-            return await cdp.pressKey(tabId, agentMeta, params);
+            return await cdp.pressKey(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive, strict });
           case "scroll":
             return await cdp.scroll(tabId, agentMeta, params);
           case "form_input":
-            return await cdp.formInput(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive });
+            return await cdp.formInput(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive, strict });
           case "read_console_messages":
             await cdp.ensureAttached(tabId);
             return cdp.readConsoleMessages(tabId, params);
@@ -1144,17 +1201,18 @@ async function handleRpcRequest(msg, originSocket) {
       } finally {
         scheduleOverlayIdle(tabId, agentMeta);
       }
-    });
+    }, rpc);
 
+    if (tool === "navigate") await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
+    else if (tool !== "tabs_close") await rpc.verifyTab();
+    rpc.check();
     addAudit({
       agent: agentId,
       tool,
       status: "ok",
       detail: summarizeParams(tool, params, probe).slice(0, 160),
     });
-    reply(true, result);
-  } catch (err) {
-    reply(false, err?.message || String(err));
+    return result;
   }
 }
 
@@ -1172,30 +1230,21 @@ function scheduleTabSync() {
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   await settingsReady;
-  if (cdp.attachedTabs.has(tabId) || activeOverlays.has(tabId)) {
-    // 1. If attached/active tab navigates onto a blocked domain or internal scheme -> immediately detach & purge!
-    if (changeInfo.url && !isBlankOrNewTabUrl(changeInfo.url)) {
-      const check = checkUrlAllowed(changeInfo.url, state.settings.blockedDomains);
-      if (!check.allowed) {
-        await cdp.detachTab(tabId);
-        cdp.clearTabBuffers(tabId);
-        await clearOverlayState(tabId, { notify: "clear" });
-        addAudit({
-          agent: "system",
-          tool: "watchdog",
-          status: "denied",
-          detail: `Detached tab ${tabId}: navigated to blocked destination`,
-        });
-      }
-    }
-    // 2. If user manually dragged tab out of its agent Tab Group -> immediately detach & purge!
-    if (changeInfo.groupId !== undefined) {
-      const stillOpted = await tabGroups.isTabOptedInAnyAgent(tabId, getLiveAgentIds());
-      if (!stillOpted) {
-        await cdp.detachTab(tabId);
-        cdp.clearTabBuffers(tabId);
-        await clearOverlayState(tabId, { notify: "clear" });
-      }
+  if (changeInfo.groupId !== undefined) {
+    const owner = await tabGroups.onTabGroupChanged(tab);
+    cancelRpcs("Tab ownership changed.", (rpc) => rpc.tabId === tabId && rpc.agentId !== owner);
+    const overlay = activeOverlays.get(tabId);
+    if (overlay && overlay.agentMeta?.id !== owner) clearOverlayState(tabId);
+    cdp.invalidateTabOwner(tabId, owner).catch(() => {});
+  }
+  if (changeInfo.url && !isBlankOrNewTabUrl(changeInfo.url)) {
+    const check = checkUrlAllowed(changeInfo.url, state.settings.blockedDomains);
+    if (!check.allowed && (cdp.tabOwners.get(tabId) || activeOverlays.has(tabId))) {
+      cancelRpcs("Tab navigated to a blocked destination.", (rpc) => rpc.tabId === tabId);
+      cdp.clearTabBuffers(tabId);
+      cdp.detachTab(tabId);
+      clearOverlayState(tabId);
+      addAudit({ agent: "system", tool: "watchdog", status: "denied", detail: `Detached tab ${tabId}: navigated to blocked destination` });
     }
   }
   // 3. Auto-reattach live overlay smoothly after page reload / navigation completes
@@ -1220,6 +1269,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  cancelRpcs("Tab closed.", (rpc) => rpc.tabId === tabId && rpc.tool !== "tabs_close");
   clearOverlayState(tabId, { notify: "none" });
   scheduleTabSync();
 });
@@ -1305,9 +1355,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         } else {
           nextAgentColors[agentId] = swatch.id;
         }
-        state.settings = { ...state.settings, agentColors: nextAgentColors };
-        await chrome.storage.local.set({ cthru_settings: state.settings });
-        syncAgentsWithColorOverrides();
+        await saveSettings({ agentColors: nextAgentColors });
         const agentMeta = resolveAgentMeta(agentId);
         await tabGroups.updateAgentColor(agentId, agentMeta.chromeColor);
         await broadcastUiState();
@@ -1322,8 +1370,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
 
       case "ui:disconnect":
-        await saveSettings({ autoConnect: false });
         await disconnectFromHub();
+        await saveSettings({ autoConnect: false });
         sendResponse({ ok: true });
         return;
 
@@ -1356,7 +1404,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           ? msg.agentId.trim().toLowerCase()
           : fallbackId;
         const agentMeta = resolveAgentMeta(agentId);
-        await tabGroups.attachTab(agentId, active.id, agentMeta);
+        cancelRpcs("Tab is being reassigned.", (rpc) => rpc.tabId === active.id);
+        await cdp.enqueueTab(active.id, async () => {
+          await tabGroups.attachTab(agentId, active.id, agentMeta);
+          await cdp.setTabOwner(active.id, agentId, url);
+        });
         await pushStateToHub();
         await broadcastUiState();
         addAudit({
@@ -1369,15 +1421,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
 
-      case "ui:detach_tab":
-        await cdp.detachTab(msg.tabId);
-        cdp.clearTabBuffers(msg.tabId);
-        await clearOverlayState(msg.tabId, { notify: "clear" });
-        await tabGroups.detachTab(msg.tabId);
+      case "ui:detach_tab": {
+        const tabId = Number(msg.tabId);
+        cancelRpcs("Tab detached by user.", (rpc) => rpc.tabId === tabId);
+        await cdp.enqueueTab(tabId, async () => {
+          await cdp.detachTab(tabId);
+          await cdp.setTabOwner(tabId, null);
+          await clearOverlayState(tabId);
+          await tabGroups.detachTab(tabId);
+        });
         await pushStateToHub();
         await broadcastUiState();
         sendResponse({ ok: true });
         return;
+      }
 
       case "ui:approval_response": {
         const pending = state.pendingApprovals.get(msg.id);
@@ -1394,6 +1451,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case "ui:clear_approved_domains":
         state.approvedDomains.clear();
+        policyChanged("Domain approvals cleared. Retry the action.");
         await broadcastUiState();
         sendResponse({ ok: true });
         return;
@@ -1415,6 +1473,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           : fallbackId;
         const pickerAgentMeta = resolveAgentMeta(pickerAgentId);
         try {
+          await cdp.enqueueTab(active.id, async () => {
+            const owner = await tabGroups.getTabOwner(await chrome.tabs.get(active.id));
+            if (owner) await cdp.setTabOwner(active.id, owner, active.url || "");
+          });
           await chrome.tabs.sendMessage(active.id, {
             type: "overlay:start_picker",
             agent: pickerAgentMeta,

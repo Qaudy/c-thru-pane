@@ -31,6 +31,10 @@ from .security import (
 class HubError(RuntimeError):
     """Structured error surfaced cleanly to MCP clients."""
 
+    def __init__(self, message: str, *, browser_detail: str | None = None):
+        super().__init__(message)
+        self.browser_detail = browser_detail
+
 
 @dataclass
 class ScopedMcpToken:
@@ -144,13 +148,27 @@ class BridgeHub:
             or disk_rec.revoked
             or disk_rec.token_hash != conn.record.token_hash
         ):
-            await self.disconnect_device(device_id, code=4003, reason=b"Device revoked or re-paired")
+            await self.disconnect_device(
+                device_id, code=4003, reason=b"Device revoked or re-paired", expected=conn
+            )
             return False
         return True
 
-    async def disconnect_device(self, device_id: str, *, code: int = 4003, reason: bytes = b"Disconnected") -> None:
+    async def sweep_live_devices(self) -> None:
+        await asyncio.gather(*(self.enforce_live_device_validity(device_id) for device_id in self.devices))
+
+    async def disconnect_device(
+        self,
+        device_id: str,
+        *,
+        code: int = 4003,
+        reason: bytes = b"Disconnected",
+        expected: ConnectedDevice | None = None,
+    ) -> None:
         to_close: list[web.WebSocketResponse] = []
         async with self._lock_for(device_id):
+            if expected is not None and self.devices.get(device_id) is not expected:
+                return
             sockets = self._active_sockets.pop(device_id, set())
             for sock in sockets:
                 to_close.append(sock)
@@ -302,6 +320,7 @@ class BridgeHub:
         if ws is not None and conn.ws is not ws:
             return
         conn.last_heartbeat = time.time()
+        self.store.record_device_seen(conn.record)
         if "paused" in payload and isinstance(payload["paused"], bool):
             conn.paused = payload["paused"]
         if "safety_mode" in payload and isinstance(payload["safety_mode"], str):
@@ -341,8 +360,10 @@ class BridgeHub:
             res = message.get("result")
             fut.set_result(res if isinstance(res, dict) else {"value": res})
         else:
-            err = message.get("error") or "Browser rejected the action"
-            fut.set_exception(HubError(str(err)))
+            detail = message.get("error")
+            if detail is not None and not isinstance(detail, str):
+                detail = json.dumps(detail)
+            fut.set_exception(HubError("Browser rejected the action", browser_detail=detail))
 
     def list_browsers(self, *, locked_device_id: str | None = None) -> list[dict[str, Any]]:
         out = []

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import stat
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
 from c_thru_pane import __version__
-from c_thru_pane.config import ConfigStore
+from c_thru_pane.cli import main
+from c_thru_pane.config import LAST_SEEN_WRITE_INTERVAL, ConfigStore
 from c_thru_pane.protocol import (
     MCP_TOOLS_BY_NAME,
     MUTATING_TOOLS,
@@ -55,6 +58,12 @@ def test_config_store_permissions_and_separated_admin_token(tmp_path: Path):
     assert dev_tok not in state_text
     assert mcp_tok not in state_text
     assert admin_tok not in state_text
+    state = json.loads(state_text)
+    assert state["devices"]["work-laptop"]["token_hash"] == hash_token(dev_tok)
+    assert state["mcp_token_hash"] == hash_token(mcp_tok)
+    assert state["admin_token_hash"] == hash_token(admin_tok)
+    assert store.mcp_token_path.read_text().strip() == mcp_tok
+    assert store.admin_token_path.read_text().strip() == admin_tok
 
     # Strict file modes: 0700 dir, 0600 files
     assert stat.S_IMODE(store.config_dir.stat().st_mode) == 0o700
@@ -97,7 +106,68 @@ def test_long_device_id_workspace_succeeds(tmp_path: Path):
     long_dev = "a" * 64
     ws = store.ensure_workspace(long_dev, "antigravity")
     assert ws.exists()
-    assert ws.is_relative_to(store.workspaces_dir.resolve())
+    assert ws == store.workspaces_dir / long_dev / "antigravity"
+
+
+def test_workspace_isolates_colliding_legacy_names(tmp_path):
+    store = ConfigStore(tmp_path)
+    legacy = store.workspaces_dir / "work_test_codex"
+    (legacy / "hermes").mkdir(parents=True)
+    (legacy / "hermes" / "history").write_text("legacy data")
+    (legacy / ".device-workspaces").touch()
+
+    first = store.ensure_workspace("work", "test_codex")
+    second = store.ensure_workspace("work_test", "codex")
+    assert first == store.workspaces_dir / "work" / "test_codex"
+    assert second == store.workspaces_dir / "work_test" / "codex"
+    assert list(first.iterdir()) == list(second.iterdir()) == []
+    assert (legacy / "hermes" / "history").read_text() == "legacy data"
+
+    third = store.ensure_workspace("work_test_codex", "hermes")
+    assert list(third.iterdir()) == []
+    archive = store.workspaces_dir / ".legacy" / legacy.name
+    assert (archive / "hermes" / "history").read_text() == "legacy data"
+    assert stat.S_IMODE(third.stat().st_mode) == 0o700
+    (third / "new").touch()
+    assert (ConfigStore(tmp_path).ensure_workspace("work_test_codex", "hermes") / "new").is_file()
+
+
+def test_workspace_rejects_symlinks_and_invalid_components(tmp_path):
+    store = ConfigStore(tmp_path / "state")
+    workspace = store.ensure_workspace("work", "codex")
+    (workspace.parent / "hermes").symlink_to(workspace, target_is_directory=True)
+    (store.workspaces_dir / "home").symlink_to(workspace.parent, target_is_directory=True)
+    for device, agent in [("work", "hermes"), ("home", "codex"), ("../work", "codex"),
+                          ("work\n", "codex"), ("work", "../codex")]:
+        with pytest.raises(ValueError):
+            store.ensure_workspace(device, agent)
+
+
+def test_devices_reports_persisted_throttled_last_seen(tmp_path, monkeypatch, capsys):
+    store = ConfigStore(tmp_path)
+    monkeypatch.setenv("CTHRU_HOME", str(tmp_path))
+    now = 1_800_000_000.0
+    monkeypatch.setattr("c_thru_pane.config.time.time", lambda: now)
+    _, token = store.pair_device("work")
+    assert main(["devices"]) == 0
+    assert "last_seen=never" in capsys.readouterr().out
+
+    record = store.verify_device("work", token)
+    assert record is not None
+    assert main(["devices"]) == 0
+    assert f"last_seen={datetime.fromtimestamp(now):%Y-%m-%d %H:%M:%S}" in capsys.readouterr().out
+    signature = store._file_sig()
+    now += 1
+    assert store.record_device_seen(record).last_seen == now - 1
+    assert store._file_sig() == signature
+    now += LAST_SEEN_WRITE_INTERVAL
+    assert store.record_device_seen(record).last_seen == now
+    assert ConfigStore(tmp_path).config.devices["work"].last_seen == now
+
+    cli_store = ConfigStore(tmp_path)
+    cli_store.pair_device("work")
+    assert store.record_device_seen(record) is None
+    assert ConfigStore(tmp_path).config.devices["work"].last_seen == 0
 
 
 @pytest.mark.parametrize(
@@ -200,7 +270,7 @@ def test_tool_argument_schema_validation_blocks_scroll_injection():
 
 
 def test_v013_tool_schemas_and_sets():
-    assert __version__ == "0.1.3"
+    assert __version__ == "0.2.0"
 
     # MUTATING_TOOLS & UNTRUSTED_OUTPUT_TOOLS membership
     assert "hover" in MUTATING_TOOLS

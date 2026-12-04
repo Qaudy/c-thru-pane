@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import signal
 import sys
 import urllib.error
@@ -16,7 +17,7 @@ from datetime import datetime
 from aiohttp import web
 
 from .agents import discover_agents
-from .chat_runner import AgentChatRunner
+from .chat_runner import DEFAULT_CHAT_IDLE_TIMEOUT, DEFAULT_CHAT_WALL_TIMEOUT, AgentChatRunner
 from .config import ConfigStore
 from .hub import BridgeHub
 from .mcp_server import build_mcp_app
@@ -26,11 +27,20 @@ from .wire import render_config_snippets, wire_agents
 from .ws_gateway import build_ws_gateway_app
 
 
-async def _run_servers(store: ConfigStore, ws_port: int, mcp_port: int) -> None:
+async def _run_servers(
+    store: ConfigStore,
+    ws_port: int,
+    mcp_port: int,
+    *,
+    chat_idle_timeout: float,
+    chat_wall_timeout: float,
+) -> None:
     created_mcp = store.ensure_mcp_token()
     created_admin = store.ensure_admin_token()
     hub = BridgeHub(store)
-    chat_runner = AgentChatRunner(store, hub=hub, mcp_port=mcp_port)
+    chat_runner = AgentChatRunner(
+        store, hub=hub, mcp_port=mcp_port, idle_timeout=chat_idle_timeout, wall_timeout=chat_wall_timeout
+    )
 
     ws_app = build_ws_gateway_app(store, hub, chat_handler=chat_runner)
     mcp_app = build_mcp_app(store, hub, port=mcp_port)
@@ -251,6 +261,14 @@ def main(argv: list[str] | None = None) -> int:
     p_serve = sub.add_parser("serve", help="Run the Pi Hub (WS gateway + local MCP server)")
     p_serve.add_argument("--ws-port", type=int, default=None)
     p_serve.add_argument("--mcp-port", type=int, default=None)
+    p_serve.add_argument(
+        "--chat-idle-timeout", type=float, default=DEFAULT_CHAT_IDLE_TIMEOUT,
+        help="Maximum seconds without a line of agent output or exit (default: %(default)s)",
+    )
+    p_serve.add_argument(
+        "--chat-wall-timeout", type=float, default=DEFAULT_CHAT_WALL_TIMEOUT,
+        help="Maximum seconds per chat turn (default: %(default)s)",
+    )
 
     p_pair = sub.add_parser("pair", help="Create or rotate a pairing token for a browser device")
     p_pair.add_argument("device_id", help="Short device name, e.g. home-vivaldi or work-chrome")
@@ -306,9 +324,17 @@ def main(argv: list[str] | None = None) -> int:
     store = ConfigStore()
 
     if args.command == "serve":
+        if not all(
+            math.isfinite(seconds) and seconds > 0
+            for seconds in (args.chat_idle_timeout, args.chat_wall_timeout)
+        ):
+            p_serve.error("Chat timeouts must be finite and positive")
         ws_port = args.ws_port or store.config.ws_port
         mcp_port = args.mcp_port or store.config.mcp_port
-        asyncio.run(_run_servers(store, ws_port, mcp_port))
+        asyncio.run(_run_servers(
+            store, ws_port, mcp_port,
+            chat_idle_timeout=args.chat_idle_timeout, chat_wall_timeout=args.chat_wall_timeout,
+        ))
         return 0
     if args.command == "pair":
         return _cmd_pair(store, args)

@@ -76,7 +76,7 @@ export class TabGroupManager {
   _hasNativeTabGroups() {
     return (
       typeof chrome.tabGroups !== "undefined" &&
-      typeof chrome.tabGroups.query === "function" &&
+      typeof chrome.tabGroups.get === "function" &&
       typeof chrome.tabs.group === "function"
     );
   }
@@ -151,31 +151,6 @@ export class TabGroupManager {
       }
     }
 
-    // Also rediscover namespaced "C-Thru · <Agent>" groups after SW restart,
-    // skipping any group already owned by a different agentId.
-    try {
-      const query = { title: this.groupTitleFor(id, agentMeta) };
-      if (windowId !== null) query.windowId = windowId;
-      const found = await chrome.tabGroups.query(query);
-      for (const g of found) {
-        let ownedByOther = false;
-        for (const [otherId, otherSet] of this.ownedGroups.entries()) {
-          if (otherId !== id && otherSet.has(g.id)) {
-            ownedByOther = true;
-            break;
-          }
-        }
-        if (ownedByOther) continue;
-        if (!set.has(g.id)) {
-          set.add(g.id);
-          pruned = true;
-          live.push(g);
-        }
-      }
-    } catch {
-      // ignore
-    }
-
     if (pruned) await this._persistSession();
     return live;
   }
@@ -211,7 +186,7 @@ export class TabGroupManager {
     }
     if (pruned) await this._persistSession();
 
-    return Array.from(byId.values()).map((t) => {
+    return Array.from(byId.values()).filter((t) => this._ownerOf(t) === id).map((t) => {
       const check = t.url ? checkUrlAllowed(t.url, extraBlockedDomains) : { allowed: false };
       return {
         tab_id: t.id,
@@ -250,43 +225,45 @@ export class TabGroupManager {
     return out;
   }
 
-  async isTabOptedInAnyAgent(tabId, agentIds = []) {
+  _ownerOf(tab) {
+    if (!tab) return null;
+    const native = [];
+    for (const [agentId, groups] of this.ownedGroups) {
+      if (groups.has(tab.groupId)) native.push(agentId);
+    }
+    if (native.length) return native.length === 1 ? native[0] : null;
+
+    const fallback = [];
+    for (const [agentId, tabs] of this.fallbackTabs) {
+      if (tabs.has(tab.id)) fallback.push(agentId);
+    }
+    return fallback.length === 1 ? fallback[0] : null;
+  }
+
+  async getTabOwner(tab) {
     await this._loaded;
-    const candidates = new Set([
-      ...this.fallbackTabs.keys(),
-      ...this.ownedGroups.keys(),
-      ...this.agentMetaMap.keys(),
-      ...(Array.isArray(agentIds) ? agentIds : []),
-    ]);
+    return this._ownerOf(tab);
+  }
 
-    for (const agentId of candidates) {
-      if (this.fallbackTabs.get(agentId)?.has(tabId)) return true;
+  async onTabGroupChanged(tab) {
+    await this._loaded;
+    if (Array.from(this.ownedGroups.values()).some((groups) => groups.has(tab.groupId))) {
+      let changed = false;
+      for (const tabs of this.fallbackTabs.values()) {
+        if (tabs.delete(tab.id)) changed = true;
+      }
+      if (changed) this._persistSession();
     }
-
-    let tab;
-    try {
-      tab = await chrome.tabs.get(tabId);
-    } catch {
-      return false;
-    }
-    if (!tab || tab.groupId === undefined || tab.groupId === -1) return false;
-
-    for (const agentId of candidates) {
-      const groups = await this._getLiveOwnedGroups(agentId);
-      if (groups.some((g) => g.id === tab.groupId)) return true;
-    }
-    return false;
+    return this._ownerOf(tab);
   }
 
   /**
-   * Explicit opt-in check: a tab is accessible to an agent ONLY if it is currently
-   * in that agent's owned Tab Group OR explicitly attached in fallback mode (Vivaldi).
+   * Only a recorded native group or an explicit fallback opt-in grants access.
    */
   async assertTabOptedIn(agentId, tabId, agentMeta = null) {
     await this._loaded;
     const id = this._ensureAgent(agentId, agentMeta);
     const meta = this.resolveAgentMeta(id, agentMeta);
-
     let tab;
     try {
       tab = await chrome.tabs.get(tabId);
@@ -294,11 +271,7 @@ export class TabGroupManager {
       throw new Error(`Tab ${tabId} no longer exists.`);
     }
 
-    const groups = await this._getLiveOwnedGroups(id, null, meta);
-    const inNativeGroup = groups.some((g) => g.id === tab.groupId);
-    const inFallback = this.fallbackTabs.get(id)?.has(tabId) || false;
-
-    if (!inNativeGroup && !inFallback) {
+    if (this._ownerOf(tab) !== id) {
       throw new Error(
         `Access denied: tab ${tabId} is not opted into ${meta.name}. Ask the user to click '+ Tab' or call tabs_create.`
       );
@@ -306,16 +279,11 @@ export class TabGroupManager {
     return tab;
   }
 
-  async attachTab(agentId, tabId, agentMeta = null) {
+  async attachTab(agentId, tabId, agentMeta = null, check = () => {}) {
     await this._loaded;
     const id = this._ensureAgent(agentId, agentMeta);
     const meta = this.resolveAgentMeta(id, agentMeta);
     const tab = await chrome.tabs.get(tabId);
-
-    // Ensure exclusive ownership across agents in fallback sets
-    for (const [other, set] of this.fallbackTabs.entries()) {
-      if (other !== id) set.delete(tabId);
-    }
 
     let groupedNatively = false;
     if (this._hasNativeTabGroups()) {
@@ -323,6 +291,7 @@ export class TabGroupManager {
       try {
         // Scope to the tab's OWN window so attaching never rips tabs across windows
         const winGroups = await this._getLiveOwnedGroups(id, tab.windowId, meta);
+        check();
         let groupId;
         if (winGroups.length > 0) {
           groupId = await chrome.tabs.group({ groupId: winGroups[0].id, tabIds: [tabId] });
@@ -332,6 +301,7 @@ export class TabGroupManager {
             tabIds: [tabId],
           });
           createdGroupId = groupId;
+          check();
           await chrome.tabGroups.update(groupId, {
             title: this.groupTitleFor(id, meta),
             color: meta.chromeColor,
@@ -350,33 +320,34 @@ export class TabGroupManager {
       }
     }
 
-    if (!groupedNatively) {
-      this.fallbackTabs.get(id)?.add(tabId);
+    check();
+    if (!groupedNatively && this._ownerOf(tab) && this._ownerOf(tab) !== id && tab.groupId >= 0) {
+      // A fallback record cannot override another agent's native group.
+      if (typeof chrome.tabs.ungroup !== "function") throw new Error("Could not transfer tab to the requested agent.");
+      await chrome.tabs.ungroup(tabId);
+      check();
     }
+    for (const set of this.fallbackTabs.values()) set.delete(tabId);
+    if (!groupedNatively) this.fallbackTabs.get(id).add(tabId);
     await this._persistSession();
 
-    // Keep attached tabs alive in background without stealing focus
-    try {
-      await chrome.tabs.update(tabId, { autoDiscardable: false });
-    } catch {
-      // ignore on unsupported tabs
-    }
     return true;
   }
 
+  // The caller detaches the debugger first so its scoped discard override is restored.
   async detachTab(tabId) {
     await this._loaded;
-    for (const set of this.fallbackTabs.values()) {
-      set.delete(tabId);
-    }
-    await this._persistSession();
-    if (typeof chrome.tabs.ungroup === "function") {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    const inOwnedGroup = tab && Array.from(this.ownedGroups.values()).some((groups) => groups.has(tab.groupId));
+    if (inOwnedGroup && typeof chrome.tabs.ungroup === "function") {
       try {
         await chrome.tabs.ungroup(tabId);
       } catch {
-        // already ungrouped or unsupported
+        // Already ungrouped or unsupported.
       }
     }
+    for (const set of this.fallbackTabs.values()) set.delete(tabId);
+    await this._persistSession();
   }
 
   async updateAgentColor(agentId, chromeColor) {
@@ -406,14 +377,22 @@ export class TabGroupManager {
   /**
    * Create a new background tab inside the agent's group WITHOUT stealing user focus.
    */
-  async createBackgroundTab(agentId, url = "about:blank", windowId = null, agentMeta = null) {
+  async createBackgroundTab(agentId, url = "about:blank", windowId = null, agentMeta = null, check = () => {}) {
     const createOpts = {
       url: url || "about:blank",
       active: false, // NEVER steal user focus!
     };
     if (windowId !== null) createOpts.windowId = windowId;
+    check();
     const tab = await chrome.tabs.create(createOpts);
-    await this.attachTab(agentId, tab.id, agentMeta);
-    return tab;
+    try {
+      check();
+      await this.attachTab(agentId, tab.id, agentMeta, check);
+      check();
+      return tab;
+    } catch (error) {
+      await chrome.tabs.remove(tab.id).catch(() => {});
+      throw error;
+    }
   }
 }

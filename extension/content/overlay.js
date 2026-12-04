@@ -7,7 +7,7 @@
 //   3. Inactive controls stay visibility: hidden so they never hijack webpage clicks.
 // The cursor's action label is painted with CSS `content: attr(data-label)` — it is never a
 // DOM text node, so the page's find-in-page (Ctrl+F) and text scrapers cannot see it.
-// No innerHTML anywhere: every node is built with createElement / createElementNS.
+// Build every node with createElement or createElementNS.
 
 (() => {
   if (window.__cthruOverlayInstalled) return;

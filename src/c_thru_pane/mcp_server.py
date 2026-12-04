@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -15,12 +16,14 @@ from .protocol import MCP_TOOLS, validate_tool_arguments
 from .security import (
     MAX_WS_PAYLOAD_BYTES,
     AuthRateLimiter,
+    frame_untrusted_browser_data,
     normalize_agent_id,
     validate_localhost_mcp_request,
 )
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MAX_MCP_SESSIONS = 256
+logger = logging.getLogger("c_thru_pane.mcp")
 
 
 @dataclass
@@ -251,18 +254,25 @@ def build_mcp_app(store: ConfigStore, hub: BridgeHub, *, port: int = 8766) -> we
                     _jsonrpc_result(req_id, {"content": content, "isError": False})
                 )
             except HubError as exc:
+                content = [{"type": "text", "text": str(exc)}]
+                if exc.browser_detail:
+                    content.append({
+                        "type": "text",
+                        "text": frame_untrusted_browser_data("browser_error", exc.browser_detail),
+                    })
                 return web.json_response(
                     _jsonrpc_result(
                         req_id,
-                        {"content": [{"type": "text", "text": str(exc)}], "isError": True},
+                        {"content": content, "isError": True},
                     )
                 )
-            except Exception as exc:
+            except Exception:
+                logger.exception("Internal bridge error handling MCP tool %s", tool_name)
                 return web.json_response(
                     _jsonrpc_result(
                         req_id,
                         {
-                            "content": [{"type": "text", "text": f"Internal bridge error: {exc}"}],
+                            "content": [{"type": "text", "text": "Internal bridge error"}],
                             "isError": True,
                         },
                     )

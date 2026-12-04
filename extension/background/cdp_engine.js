@@ -120,6 +120,20 @@ function __cthruLookupRef(ref) {
 }
 `;
 
+// Chrome API calls already issued cannot be withdrawn. Keep their cleanup in
+// the tab queue, while letting the RPC report cancellation immediately.
+export function withAbort(promise, signal) {
+  if (!signal) return promise;
+  let abort;
+  return new Promise((resolve, reject) => {
+    abort = () => reject(signal.reason);
+    Promise.resolve(promise).then(resolve, reject);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  }).finally(() => signal.removeEventListener("abort", abort));
+}
+
+const ownerStorageKey = (tabId) => `cthru_ref_owner_${tabId}`;
 const ATTACH_TIMEOUT_MS = 8_000;
 const STALE_REF_MSG = (ref) =>
   `Element ref '${ref}' is stale or removed from the DOM. Call read_page again to refresh refs.`;
@@ -128,8 +142,12 @@ export class CdpEngine {
   constructor() {
     /** @type {Set<number>} */
     this.attachedTabs = new Set();
-    /** @type {Map<number, Promise<void>>} */
-    this.attachingPromises = new Map();
+    this.attachingPromises = new Map(); // tabId -> { controller, settled }
+    this.detachingPromises = new Map();
+    this.operations = new Map(); // operation context, installed only inside a tab queue
+    this.tabOwners = new Map();
+    this.originalAutoDiscardable = new Map();
+    this.collectEventsAfter = new Map();
     /** @type {Map<number, Array<object>>} */
     this.consoleLogs = new Map();
     /** @type {Map<number, Map<string, object>>} */
@@ -142,20 +160,27 @@ export class CdpEngine {
     this.tabQueues = new Map();
 
     chrome.debugger.onEvent.addListener((source, method, params) => {
-      if (source.tabId !== undefined) {
+      if (this.attachedTabs.has(source.tabId)) {
         this._handleCdpEvent(source.tabId, method, params || {});
       }
     });
 
     chrome.debugger.onDetach.addListener((source) => {
       if (source.tabId !== undefined) {
-        this.attachedTabs.delete(source.tabId);
+        const tabId = source.tabId;
+        if (this.attachedTabs.delete(tabId)) {
+          this.detachTab(tabId).catch(() => {});
+        }
       }
     });
 
     chrome.tabs.onRemoved.addListener((tabId) => {
       this.attachedTabs.delete(tabId);
-      this.attachingPromises.delete(tabId);
+      this.attachingPromises.get(tabId)?.controller.abort(new Error("Tab closed."));
+      this.originalAutoDiscardable.delete(tabId);
+      this.collectEventsAfter.delete(tabId);
+      this.tabOwners.delete(tabId);
+      chrome.storage?.session?.remove(ownerStorageKey(tabId)).catch(() => {});
       this.clearTabBuffers(tabId);
       this.tabQueues.delete(tabId);
     });
@@ -171,14 +196,91 @@ export class CdpEngine {
   /**
    * Serialize commands on the same tab while allowing different tabs to run in parallel.
    */
-  enqueueTab(tabId, fn) {
+  enqueueTab(tabId, fn, operation = null) {
     const prev = this.tabQueues.get(tabId) || Promise.resolve();
-    const next = prev.then(fn, fn);
-    this.tabQueues.set(
-      tabId,
-      next.catch(() => {})
-    );
-    return next;
+    const next = prev.then(async () => {
+      operation?.check();
+      const abort = () => this.detachTab(tabId);
+      if (operation) {
+        this.operations.set(tabId, operation);
+        operation.signal.addEventListener("abort", abort, { once: true });
+      }
+      try {
+        return await fn();
+      } finally {
+        operation?.signal.removeEventListener("abort", abort);
+        this.operations.delete(tabId);
+      }
+    });
+    const tail = next.catch(() => {});
+    this.tabQueues.set(tabId, tail);
+    tail.then(() => {
+      if (this.tabQueues.get(tabId) === tail) this.tabQueues.delete(tabId);
+    });
+    return withAbort(next, operation?.signal);
+  }
+
+  async checkOperation(tabId) {
+    const operation = this.operations.get(tabId);
+    operation?.check();
+    if (operation?.verifyTab) await operation.verifyTab();
+    operation?.check();
+  }
+
+  async _loadTabOwner(tabId) {
+    if (this.tabOwners.has(tabId)) return;
+    const key = ownerStorageKey(tabId);
+    const saved = await chrome.storage?.session?.get(key).catch(() => null);
+    if (!this.tabOwners.has(tabId)) {
+      this.tabOwners.set(tabId, saved?.[key]?.agentId ?? null);
+      if (saved?.[key]?.since) this.collectEventsAfter.set(tabId, saved[key].since);
+    }
+  }
+
+  async _saveTabOwner(tabId, agentId) {
+    this.tabOwners.set(tabId, agentId);
+    const since = Date.now();
+    this.collectEventsAfter.set(tabId, since);
+    await chrome.storage?.session?.set({ [ownerStorageKey(tabId)]: { agentId, since } }).catch(() => {});
+  }
+
+  async invalidateTabOwner(tabId, liveOwner) {
+    await this._loadTabOwner(tabId);
+    if (this.tabOwners.get(tabId) === liveOwner) return false;
+    const saved = this._saveTabOwner(tabId, null);
+    this.clearTabBuffers(tabId);
+    await Promise.all([this.detachTab(tabId), saved]);
+    return true;
+  }
+
+  async setTabOwner(tabId, agentId, url = "") {
+    await this._loadTabOwner(tabId);
+    if (this.tabOwners.get(tabId) === agentId) return;
+    await this.detachTab(tabId);
+    this.clearTabBuffers(tabId);
+    if (agentId !== null && /^https?:/i.test(url)) {
+      await this.checkOperation(tabId);
+      this.operations.get(tabId)?.check();
+      const [frame] = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: "MAIN",
+        func: () => {
+          delete window.__cthruReg;
+          function clear(root) {
+            for (const el of root.querySelectorAll("*")) {
+              if (el.hasAttribute("data-cthru-ref")) el.removeAttribute("data-cthru-ref");
+              if (el.shadowRoot) clear(el.shadowRoot);
+            }
+          }
+          clear(document);
+          return true;
+        },
+      });
+      if (frame?.result !== true) throw new Error("Could not purge the previous agent's element refs.");
+      // Ownership may have changed again while the purge was running.
+      await this.checkOperation(tabId);
+    }
+    await this._saveTabOwner(tabId, agentId);
   }
 
   _pushRing(map, tabId, entry) {
@@ -194,6 +296,13 @@ export class CdpEngine {
   }
 
   _handleCdpEvent(tabId, method, params) {
+    // Runtime.enable can replay earlier console entries. Filter those by the
+    // event timestamp so prior ownership cannot leak across debugger sessions.
+    const since = this.collectEventsAfter.get(tabId);
+    const timestamp = method === "Network.requestWillBeSent" ? params.wallTime * 1000 : params.timestamp;
+    if (since && (!Number.isFinite(timestamp) || timestamp <= since) &&
+        ["Runtime.consoleAPICalled", "Runtime.exceptionThrown", "Network.requestWillBeSent"].includes(method)) return;
+
     if (method === "Runtime.consoleAPICalled") {
       const text = (params.args || [])
         .map((a) => (a.value !== undefined ? String(a.value) : a.description || a.type))
@@ -254,111 +363,134 @@ export class CdpEngine {
   }
 
   async ensureAttached(tabId) {
-    if (this.attachedTabs.has(tabId)) return;
-    if (this.attachingPromises.has(tabId)) {
-      return this.attachingPromises.get(tabId);
+    await this.checkOperation(tabId);
+    const operation = this.operations.get(tabId);
+    const detaching = this.detachingPromises.get(tabId);
+    if (detaching) {
+      await withAbort(detaching, operation?.signal);
+      await this.checkOperation(tabId);
     }
+    if (this.attachedTabs.has(tabId)) return;
+    let job = this.attachingPromises.get(tabId);
+    if (!job) {
+      const controller = new AbortController();
+      const abort = () => controller.abort(operation.signal.reason);
+      operation?.signal.addEventListener("abort", abort, { once: true });
+      const timer = setTimeout(() => controller.abort(new Error("Debugger attach timed out.")), ATTACH_TIMEOUT_MS);
+      job = { controller, settled: null };
+      this.attachingPromises.set(tabId, job);
+      job.settled = (async () => {
+        let attached = false;
+        const check = async () => {
+          controller.signal.throwIfAborted();
+          await this.checkOperation(tabId);
+          controller.signal.throwIfAborted();
+        };
+        try {
+          const tab = await chrome.tabs.get(tabId);
+          await check();
+          controller.signal.throwIfAborted();
+          await chrome.debugger.attach({ tabId }, CDP_VERSION);
+          attached = true;
+          await check();
+          controller.signal.throwIfAborted();
+          if (typeof tab.autoDiscardable === "boolean") {
+            this.originalAutoDiscardable.set(tabId, tab.autoDiscardable);
+            await chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
+          }
+          for (const [method, params] of [
+            ["Runtime.enable", {}],
+            ["Network.enable", { maxPostDataSize: 0 }],
+            ["Page.enable", {}],
+            ["Emulation.setFocusEmulationEnabled", { enabled: true }],
+          ]) {
+            await check();
+            controller.signal.throwIfAborted();
+            try {
+              await chrome.debugger.sendCommand({ tabId }, method, params);
+            } catch (error) {
+              if (method !== "Emulation.setFocusEmulationEnabled") throw error;
+            }
+          }
+          await check();
+          controller.signal.throwIfAborted();
+          this.attachedTabs.add(tabId);
+        } catch (error) {
+          if (attached) await chrome.debugger.detach({ tabId }).catch(() => {});
+          await this._restoreAutoDiscardable(tabId);
+          throw error;
+        } finally {
+          clearTimeout(timer);
+          operation?.signal.removeEventListener("abort", abort);
+          this.attachingPromises.delete(tabId);
+        }
+      })();
+    }
+    await withAbort(job.settled, job.controller.signal);
+    await this.checkOperation(tabId);
+  }
 
-    const p = (async () => {
+  async send(tabId, method, params = {}) {
+    await this.checkOperation(tabId);
+    this.operations.get(tabId)?.check();
+    const res = await chrome.debugger.sendCommand({ tabId }, method, params);
+    this.operations.get(tabId)?.check();
+    return res;
+  }
+
+  async _restoreAutoDiscardable(tabId) {
+    if (!this.originalAutoDiscardable.has(tabId)) return;
+    const autoDiscardable = this.originalAutoDiscardable.get(tabId);
+    this.originalAutoDiscardable.delete(tabId);
+    await chrome.tabs.update(tabId, { autoDiscardable }).catch(() => {});
+  }
+
+  detachTab(tabId) {
+    const existing = this.detachingPromises.get(tabId);
+    if (existing) return existing;
+    const attaching = this.attachingPromises.get(tabId);
+    attaching?.controller.abort(new Error("Debugger detached."));
+    const attached = this.attachedTabs.delete(tabId);
+    const pending = (async () => {
+      if (attaching) await attaching.settled.catch(() => {});
+      if (attached) await chrome.debugger.detach({ tabId }).catch(() => {});
+      await this._restoreAutoDiscardable(tabId);
+    })();
+    const done = pending.finally(() => this.detachingPromises.delete(tabId));
+    this.detachingPromises.set(tabId, done);
+    return done;
+  }
+
+  async detachAll() {
+    const ids = new Set([...this.attachedTabs, ...this.attachingPromises.keys(), ...this.detachingPromises.keys()]);
+    await Promise.all(Array.from(ids, (id) => this.detachTab(id)));
+  }
+
+  async notifyOverlay(tabId, payload, { timeoutMs = 600, cleanup = false } = {}) {
+    const check = () => cleanup ? undefined : this.checkOperation(tabId);
+    const sendWithTimeout = async () => {
+      await check();
+      if (!cleanup) this.operations.get(tabId)?.check();
       let timer;
       try {
         await Promise.race([
-          chrome.debugger.attach({ tabId }, CDP_VERSION),
-          new Promise((_, rej) => {
-            timer = setTimeout(
-              () =>
-                rej(
-                  new Error(
-                    "Could not attach debugger to tab (DevTools may be open on this tab, or the renderer crashed)."
-                  )
-                ),
-              ATTACH_TIMEOUT_MS
-            );
-          }),
+          chrome.tabs.sendMessage(tabId, payload),
+          new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
         ]);
       } finally {
         clearTimeout(timer);
       }
-
-      try {
-        // Keep attached tabs alive in background without switching focus
-        try {
-          await chrome.tabs.update(tabId, { autoDiscardable: false });
-        } catch {
-          // ignore
-        }
-        await this.send(tabId, "Runtime.enable");
-        await this.send(tabId, "Network.enable", { maxPostDataSize: 0 });
-        await this.send(tabId, "Page.enable");
-        try {
-          await this.send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
-        } catch {
-          // ignore if unsupported
-        }
-        // Only mark attached AFTER attach + domain enables all succeed
-        this.attachedTabs.add(tabId);
-      } catch (err) {
-        this.attachedTabs.delete(tabId);
-        try {
-          await chrome.debugger.detach({ tabId });
-        } catch {}
-        throw err;
-      }
-    })();
-
-    this.attachingPromises.set(tabId, p);
-    try {
-      await p;
-    } finally {
-      if (this.attachingPromises.get(tabId) === p) {
-        this.attachingPromises.delete(tabId);
-      }
-    }
-  }
-
-  async send(tabId, method, params = {}) {
-    try {
-      return await chrome.debugger.sendCommand({ tabId }, method, params);
-    } catch (err) {
-      if (String(err?.message || err).includes("not attached")) {
-        this.attachedTabs.delete(tabId);
-      }
-      throw err;
-    }
-  }
-
-  async detachTab(tabId) {
-    if (!this.attachedTabs.has(tabId)) return;
-    this.attachedTabs.delete(tabId);
-    try {
-      await this.send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: false });
-    } catch {
-      // ignore if unsupported or already detached
-    }
-    try {
-      await chrome.debugger.detach({ tabId });
-    } catch {
-      // already detached
-    }
-  }
-
-  async detachAll() {
-    const ids = Array.from(this.attachedTabs);
-    await Promise.all(ids.map((id) => this.detachTab(id)));
-  }
-
-  async notifyOverlay(tabId, payload, { timeoutMs = 600 } = {}) {
-    const sendWithTimeout = () =>
-      Promise.race([
-        chrome.tabs.sendMessage(tabId, payload),
-        new Promise((resolve) => setTimeout(resolve, timeoutMs)),
-      ]);
+    };
     try {
       await sendWithTimeout();
     } catch {
+      if (cleanup) return;
+      await check();
       // Tab may have been open before extension reload — inject content/overlay.js on demand
       if (chrome.scripting?.executeScript) {
         try {
+          await check();
+          this.operations.get(tabId)?.check();
           await chrome.scripting.executeScript({
             target: { tabId },
             files: ["content/overlay.js"],
@@ -446,17 +578,30 @@ export class CdpEngine {
           } else if (${Boolean(checkActive)}) {
             el = deepActiveElement();
           }
-          if (!el) return { sensitive: false, label: "" };
+          if (!el || ['IFRAME', 'FRAME', 'FENCEDFRAME', 'OBJECT', 'EMBED'].includes(el.tagName)) {
+            return { status: 'unknown' };
+          }
           const sensitive = __cthruIsSensitive(el) || Boolean(el.closest && el.closest('input[type="password"]'));
           const label = sensitive
             ? "[SENSITIVE FIELD]"
             : (el.getAttribute?.('aria-label') || el.innerText || el.getAttribute?.('placeholder') || el.tagName || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
-          return { sensitive, label, href: el.tagName === 'A' ? String(el.href || '').slice(0, 160) : '' };
+          return { status: 'known', sensitive, label, href: el.tagName === 'A' ? String(el.href || '').slice(0, 160) : '' };
         })()`
       );
-      return res || { sensitive: false, label: "", href: "" };
+      if (res?.status === "known" && typeof res.sensitive === "boolean") return res;
     } catch {
-      return { sensitive: false, label: "", href: "" };
+      // The caller must treat unavailable inspection as a separate policy outcome.
+    }
+    return { status: "unknown" };
+  }
+
+  async assertSafeTarget(tabId, target, strict) {
+    const probe = await this.probeSensitiveTarget(tabId, target);
+    if (probe.status === "unknown" && strict) {
+      throw new Error("Blocked: could not inspect the input target.");
+    }
+    if (probe.sensitive) {
+      throw new Error("Blocked: input target is a sensitive password/payment field.");
     }
   }
 
@@ -596,7 +741,7 @@ export class CdpEngine {
           if (!node || node.nodeType !== Node.ELEMENT_NODE) return;
           const tag = node.tagName;
           if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'SVG') return;
-          if (node.id === '__cthru_overlay_host__' || node.classList?.contains('__cthru_mask__')) return;
+          if (node.id === '__cthru_overlay_host__') return;
 
           const style = window.getComputedStyle(node);
           if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return;
@@ -753,7 +898,7 @@ export class CdpEngine {
           if (node.nodeType !== Node.ELEMENT_NODE) return;
           const tag = node.tagName;
           if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return;
-          if (node.id === '__cthru_overlay_host__' || node.classList?.contains('__cthru_mask__')) return;
+          if (node.id === '__cthru_overlay_host__') return;
           const style = window.getComputedStyle(node);
           if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return;
           if (tag === 'INPUT' || tag === 'TEXTAREA') {
@@ -809,7 +954,7 @@ export class CdpEngine {
         function walk(node) {
           if (matches.length >= 25) return;
           if (!node || node.nodeType !== Node.ELEMENT_NODE) return;
-          if (node.id === '__cthru_overlay_host__' || node.classList?.contains('__cthru_mask__')) return;
+          if (node.id === '__cthru_overlay_host__') return;
           const tag = node.tagName;
           if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return;
 
@@ -873,140 +1018,158 @@ export class CdpEngine {
     return { ...res, url: scrubUrl(res.url) };
   }
 
-  async _forceFrame(tabId) {
-    let timer;
-    try {
-      await Promise.race([
-        this._eval(tabId, "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))", true),
-        new Promise((r) => {
-          timer = setTimeout(r, 800);
-        }),
-      ]);
-    } catch {
-      // non-fatal if page cannot run rAF
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  async _maskSensitiveFields(tabId) {
-    try {
-      await this._eval(
-        tabId,
-        `(() => {
-          ${IS_SENSITIVE_FN}
-          document.querySelectorAll('.__cthru_mask__').forEach((n) => n.remove());
-          const host = document.documentElement || document.body;
-          if (!host) return 0;
-          const rects = [];
-          function collect(node, ox = 0, oy = 0) {
-            if (!node || node.nodeType !== Node.ELEMENT_NODE) return;
-            if (node.id === '__cthru_overlay_host__' || node.classList?.contains('__cthru_mask__')) return;
-            const tag = node.tagName;
-            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return;
-            const style = (node.ownerDocument?.defaultView || window).getComputedStyle(node);
-            if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return;
-            if (__cthruIsSensitive(node)) {
-              const r = node.getBoundingClientRect();
-              const left = r.left + ox;
-              const top = r.top + oy;
-              if (r.width > 0 && r.height > 0 && top + r.height >= 0 && top <= window.innerHeight && left + r.width >= 0 && left <= window.innerWidth) {
-                rects.push({ left, top, width: r.width, height: r.height });
+  async _screenshotGeometry(tabId) {
+    await this.checkOperation(tabId);
+    this.operations.get(tabId)?.check();
+    // Inspect from the extension's isolated world, where page scripts cannot
+    // replace the DOM APIs used for redaction.
+    const [frame] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const viewport = window.visualViewport;
+        if (!document.documentElement || !viewport || viewport.scale !== 1 ||
+            viewport.offsetLeft !== 0 || viewport.offsetTop !== 0 ||
+            typeof chrome.dom?.openOrClosedShadowRoot !== "function") return null;
+        const rects = [];
+        function collect(root) {
+          for (const element of root.querySelectorAll("*")) {
+            const shadow = element.namespaceURI === "http://www.w3.org/1999/xhtml"
+              ? chrome.dom.openOrClosedShadowRoot(element)
+              : element.shadowRoot;
+            if (shadow && !collect(shadow)) return false;
+            const type = element.getAttribute("type") || "";
+            const autocomplete = element.getAttribute("autocomplete") || "";
+            const metadata = ["name", "id", "aria-label", "placeholder"]
+              .map((name) => element.getAttribute(name) || "").join(" ");
+            // Mask the entire rendered frame, including inaccessible cross-origin
+            // frames. A descendant's rect does not account for iframe transforms.
+            if (["IFRAME", "FRAME", "FENCEDFRAME", "OBJECT", "EMBED"].includes(element.tagName) ||
+                /^password$/i.test(type) ||
+                /(password|cc-number|cc-csc|cc-exp|one-time-code|otp)/i.test(autocomplete) ||
+                /(password|passcode|credit.?card|card.?number|cvv|cvc|ssn|one.?time|otp|secret.?key|api.?key)/i.test(metadata)) {
+              const { left, top, right, bottom } = element.getBoundingClientRect();
+              if (![left, top, right, bottom].every(Number.isFinite)) return false;
+              if (right > left && bottom > top && right > 0 && bottom > 0 &&
+                  left < viewport.width && top < viewport.height) {
+                rects.push({ left, top, right, bottom });
               }
             }
-            if (tag === 'IFRAME') {
-              try {
-                const doc = node.contentDocument;
-                if (doc && doc.body) {
-                  const ir = node.getBoundingClientRect();
-                  collect(doc.body, ox + ir.left, oy + ir.top);
-                }
-              } catch {}
-            }
-            if (node.shadowRoot) {
-              for (const sChild of node.shadowRoot.children) collect(sChild, ox, oy);
-            }
-            for (const child of node.children) collect(child, ox, oy);
           }
-          if (document.body) collect(document.body);
-          for (const r of rects) {
-            const mask = document.createElement('div');
-            mask.className = '__cthru_mask__';
-            mask.setAttribute('data-cthru-mask', '1');
-            mask.style.position = 'fixed';
-            mask.style.left = Math.floor(r.left) + 'px';
-            mask.style.top = Math.floor(r.top) + 'px';
-            mask.style.width = Math.ceil(r.width) + 'px';
-            mask.style.height = Math.ceil(r.height) + 'px';
-            mask.style.background = '#0f172a';
-            mask.style.color = '#94a3b8';
-            mask.style.zIndex = '2147483647';
-            mask.style.pointerEvents = 'none';
-            mask.style.display = 'flex';
-            mask.style.alignItems = 'center';
-            mask.style.justifyContent = 'center';
-            mask.style.font = '600 11px system-ui, -apple-system, sans-serif';
-            mask.style.letterSpacing = '0.05em';
-            mask.style.borderRadius = '3px';
-            mask.style.boxSizing = 'border-box';
-            mask.style.overflow = 'hidden';
-            mask.textContent = 'MASKED';
-            host.appendChild(mask);
-          }
-          return rects.length;
-        })()`
-      );
-    } catch {
-      // ignore if page is not scriptable
+          return true;
+        }
+        if (!collect(document)) return null;
+        return {
+          pageX: viewport.pageLeft,
+          pageY: viewport.pageTop,
+          width: viewport.width,
+          height: viewport.height,
+          innerWidth,
+          innerHeight,
+          dpr: devicePixelRatio,
+          rects,
+        };
+      },
+    });
+    const geometry = frame?.result;
+    if (!frame?.documentId || !geometry || !Array.isArray(geometry.rects) ||
+        ![geometry.pageX, geometry.pageY, geometry.width, geometry.height, geometry.innerWidth, geometry.innerHeight, geometry.dpr].every(Number.isFinite) ||
+        geometry.width <= 0 || geometry.height <= 0 || geometry.dpr <= 0 ||
+        geometry.innerWidth < geometry.width || geometry.innerHeight < geometry.height ||
+        geometry.rects.some(({ left, top, right, bottom }) => ![left, top, right, bottom].every(Number.isFinite))) {
+      throw new Error("Could not verify screenshot redaction.");
     }
+    return { documentId: frame.documentId, ...geometry };
   }
 
-  async _unmaskSensitiveFields(tabId) {
+  async _captureRedacted(tabId, quality, region = null) {
+    await this.ensureAttached(tabId);
     try {
-      await this._eval(
-        tabId,
-        `(() => { document.querySelectorAll('.__cthru_mask__').forEach((n) => n.remove()); })()`
-      );
-    } catch {
-      // ignore
+      await this.notifyOverlay(tabId, { type: "overlay:hide_for_shot" });
+      let before;
+      try {
+        before = await this._screenshotGeometry(tabId);
+      } catch {
+        throw new Error("Could not verify screenshot redaction.");
+      }
+      const x = region?.x ?? 0;
+      const y = region?.y ?? 0;
+      const width = Math.min(region?.width ?? before.innerWidth, before.innerWidth - x);
+      const height = Math.min(region?.height ?? before.innerHeight, before.innerHeight - y);
+      if (width <= 0 || height <= 0 || before.innerWidth * before.innerHeight * before.dpr ** 2 > 16_000_000) {
+        throw new Error("Screenshot region is outside the viewport or too large.");
+      }
+
+      // Keep the unredacted PNG local. Draw opaque masks into its pixels before
+      // encoding, so page CSS and top-layer content cannot hide the masks.
+      const { data } = await this.send(tabId, "Page.captureScreenshot", {
+        format: "png",
+        fromSurface: true,
+        captureBeyondViewport: false,
+      });
+      let bitmap;
+      let blob;
+      try {
+        const after = await this._screenshotGeometry(tabId);
+        if (JSON.stringify(before) !== JSON.stringify(after) || typeof data !== "string" || !data) {
+          throw new Error("Screenshot geometry changed.");
+        }
+        const bytes = Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
+        bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+        const scale = before.dpr;
+        if (Math.abs(bitmap.width - before.innerWidth * scale) > Math.max(1, scale) ||
+            Math.abs(bitmap.height - before.innerHeight * scale) > Math.max(1, scale)) {
+          throw new Error("Screenshot dimensions do not match the verified viewport.");
+        }
+        // Crop locally so Chromium does not rescale or reposition the viewport
+        // during capture. The crop and the masks share the same pixel origin.
+        const cropX = Math.floor(x * scale);
+        const cropY = Math.floor(y * scale);
+        const cropWidth = Math.min(bitmap.width - cropX, Math.ceil((x + width) * scale) - cropX);
+        const cropHeight = Math.min(bitmap.height - cropY, Math.ceil((y + height) * scale) - cropY);
+        const canvas = new OffscreenCanvas(cropWidth, cropHeight);
+        const ctx = canvas.getContext("2d", { alpha: false });
+        ctx.drawImage(bitmap, cropX, cropY, cropWidth, cropHeight, 0, 0, cropWidth, cropHeight);
+        ctx.fillStyle = "#0f172a";
+        for (const { left, top, right, bottom } of before.rects) {
+          const px = Math.floor(left * scale) - cropX - 2;
+          const py = Math.floor(top * scale) - cropY - 2;
+          ctx.fillRect(px, py, Math.ceil(right * scale) - cropX + 2 - px, Math.ceil(bottom * scale) - cropY + 2 - py);
+        }
+        blob = await canvas.convertToBlob({ type: "image/jpeg", quality: quality / 100 });
+        if (Math.ceil(blob.size / 3) * 4 > MAX_SCREENSHOT_B64_CHARS && quality > 20) {
+          blob = await canvas.convertToBlob({ type: "image/jpeg", quality: Math.min(35, quality - 1) / 100 });
+        }
+        if (blob.type !== "image/jpeg" || !blob.size) throw new Error("Screenshot encoding failed.");
+      } catch {
+        throw new Error("Could not verify screenshot redaction or encoding.");
+      } finally {
+        bitmap?.close();
+      }
+      if (Math.ceil(blob.size / 3) * 4 > MAX_SCREENSHOT_B64_CHARS) {
+        throw new Error("Screenshot exceeds the encoded size limit. Capture a smaller region.");
+      }
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      let binary = "";
+      for (let offset = 0; offset < bytes.length; offset += 8192) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+      }
+      await this.checkOperation(tabId);
+      const tab = await chrome.tabs.get(tabId);
+      return {
+        url: scrubUrl(tab.url || "").slice(0, 2048),
+        title: (tab.title || "").slice(0, 512),
+        mime_type: "image/jpeg",
+        ...(region ? { clip: { x, y, width, height } } : {}),
+        data_base64: btoa(binary),
+      };
+    } finally {
+      await this.notifyOverlay(tabId, { type: "overlay:restore_after_shot" }, { cleanup: true });
     }
   }
 
   async screenshot(tabId, { quality = 70 } = {}) {
-    await this.ensureAttached(tabId);
     const clampedQuality = Math.min(Math.max(Math.round(Number(quality)) || 70, 20), 90);
-    // Hide our own overlay momentarily so screenshots capture the clean webpage
-    await this.notifyOverlay(tabId, { type: "overlay:hide_for_shot" });
-    let data;
-    try {
-      await this._maskSensitiveFields(tabId);
-      await this._forceFrame(tabId);
-      const cap = (q) =>
-        Promise.race([
-          this.send(tabId, "Page.captureScreenshot", {
-            format: "jpeg",
-            quality: q,
-            fromSurface: true,
-          }),
-          new Promise((_, rej) =>
-            setTimeout(() => rej(new Error("Screenshot timed out (tab may be minimized or unrendered)")), 15_000)
-          ),
-        ]);
-      ({ data } = await cap(clampedQuality));
-      if (data.length > MAX_SCREENSHOT_B64_CHARS && clampedQuality > 35) {
-        ({ data } = await cap(35));
-      }
-    } finally {
-      await this._unmaskSensitiveFields(tabId);
-      await this.notifyOverlay(tabId, { type: "overlay:restore_after_shot" });
-    }
-    const tab = await chrome.tabs.get(tabId);
-    return {
-      url: scrubUrl(tab.url || ""),
-      title: tab.title || "",
-      mime_type: "image/jpeg",
-      data_base64: data,
-    };
+    return this._captureRedacted(tabId, clampedQuality);
   }
 
   async zoomScreenshot(tabId, { ref, x, y, width, height, quality = 80 } = {}) {
@@ -1050,47 +1213,10 @@ export class CdpEngine {
       clipH = Math.max(1, Math.ceil(nh));
     }
 
-    // CDP Page.captureScreenshot clip coordinates are in page/layout space (viewport + scroll offset)
-    const scrollPos = await this._eval(tabId, `({ x: window.scrollX || 0, y: window.scrollY || 0 })`).catch(() => ({ x: 0, y: 0 }));
-    const pageClipX = Math.max(0, Math.floor(clipX + (Number(scrollPos?.x) || 0)));
-    const pageClipY = Math.max(0, Math.floor(clipY + (Number(scrollPos?.y) || 0)));
-
-    await this.notifyOverlay(tabId, { type: "overlay:hide_for_shot" });
-    let data;
-    try {
-      await this._maskSensitiveFields(tabId);
-      await this._forceFrame(tabId);
-      const cap = (q) =>
-        Promise.race([
-          this.send(tabId, "Page.captureScreenshot", {
-            format: "jpeg",
-            quality: q,
-            clip: { x: pageClipX, y: pageClipY, width: clipW, height: clipH, scale: 1 },
-            fromSurface: true,
-          }),
-          new Promise((_, rej) =>
-            setTimeout(() => rej(new Error("Zoom screenshot timed out (tab may be minimized or unrendered)")), 15_000)
-          ),
-        ]);
-      ({ data } = await cap(clampedQuality));
-      if (data.length > MAX_SCREENSHOT_B64_CHARS && clampedQuality > 35) {
-        ({ data } = await cap(35));
-      }
-    } finally {
-      await this._unmaskSensitiveFields(tabId);
-      await this.notifyOverlay(tabId, { type: "overlay:restore_after_shot" });
-    }
-    const tab = await chrome.tabs.get(tabId);
-    return {
-      url: scrubUrl(tab.url || ""),
-      title: tab.title || "",
-      mime_type: "image/jpeg",
-      clip: { x: clipX, y: clipY, width: clipW, height: clipH },
-      data_base64: data,
-    };
+    return this._captureRedacted(tabId, clampedQuality, { x: clipX, y: clipY, width: clipW, height: clipH });
   }
 
-  async click(tabId, agentMeta, { ref, x, y, button = "left", double_click = false, allowSensitive = false } = {}) {
+  async click(tabId, agentMeta, { ref, x, y, button = "left", double_click = false, allowSensitive = false, strict = false } = {}) {
     await this.ensureAttached(tabId);
     let cx = Number(x);
     let cy = Number(y);
@@ -1120,14 +1246,6 @@ export class CdpEngine {
       throw new Error("Provide either 'ref' or valid numeric 'x' and 'y' coordinates.");
     }
 
-    // Live fail-closed sensitive check at click coordinates
-    if (!allowSensitive) {
-      const probe = await this.probeSensitiveTarget(tabId, { x: cx, y: cy });
-      if (probe.sensitive) {
-        throw new Error("Blocked: click coordinates target a sensitive password/payment field.");
-      }
-    }
-
     await this.notifyOverlay(tabId, {
       type: "overlay:action",
       agent: agentMeta,
@@ -1148,6 +1266,7 @@ export class CdpEngine {
     const mask = BUTTON_MASKS[button] || 1;
     const clicks = double_click ? 2 : 1;
     for (let i = 1; i <= clicks; i++) {
+      if (!allowSensitive) await this.assertSafeTarget(tabId, { x: cx, y: cy }, strict);
       await this.send(tabId, "Input.dispatchMouseEvent", {
         type: "mousePressed",
         x: cx,
@@ -1169,7 +1288,7 @@ export class CdpEngine {
     return { ok: true, clicked: label, x: Math.round(cx), y: Math.round(cy) };
   }
 
-  async hover(tabId, agentMeta, { ref, x, y } = {}) {
+  async hover(tabId, agentMeta, { ref, x, y, allowSensitive = false, strict = false } = {}) {
     await this.ensureAttached(tabId);
     let cx = Number(x);
     let cy = Number(y);
@@ -1207,6 +1326,7 @@ export class CdpEngine {
       waitForArrive: true,
     });
 
+    if (!allowSensitive) await this.assertSafeTarget(tabId, { x: cx, y: cy }, strict);
     await this.send(tabId, "Input.dispatchMouseEvent", {
       type: "mouseMoved",
       x: cx,
@@ -1216,7 +1336,7 @@ export class CdpEngine {
     return { ok: true, hovered: label, x: Math.round(cx), y: Math.round(cy) };
   }
 
-  async drag(tabId, agentMeta, { from_ref, from_x, from_y, to_ref, to_x, to_y, allowSensitive = false } = {}) {
+  async drag(tabId, agentMeta, { from_ref, from_x, from_y, to_ref, to_x, to_y, allowSensitive = false, strict = false } = {}) {
     await this.ensureAttached(tabId);
 
     const resolveEndpoint = async (epRef, epX, epY, roleLabel) => {
@@ -1247,17 +1367,6 @@ export class CdpEngine {
     const end = await resolveEndpoint(to_ref, to_x, to_y, "to");
     const start = await resolveEndpoint(from_ref, from_x, from_y, "from");
 
-    if (!allowSensitive) {
-      const probeStart = await this.probeSensitiveTarget(tabId, { x: start.x, y: start.y });
-      if (probeStart.sensitive) {
-        throw new Error("Blocked: drag start coordinates target a sensitive password/payment field.");
-      }
-      const probeEnd = await this.probeSensitiveTarget(tabId, { x: end.x, y: end.y });
-      if (probeEnd.sensitive) {
-        throw new Error("Blocked: drag end coordinates target a sensitive password/payment field.");
-      }
-    }
-
     const actionText = `Dragging ${start.label} → ${end.label}`;
     await this.notifyOverlay(tabId, {
       type: "overlay:action",
@@ -1275,6 +1384,10 @@ export class CdpEngine {
       x: start.x,
       y: start.y,
     });
+    if (!allowSensitive) {
+      await this.assertSafeTarget(tabId, { x: start.x, y: start.y }, strict);
+      await this.assertSafeTarget(tabId, { x: end.x, y: end.y }, strict);
+    }
     await this.send(tabId, "Input.dispatchMouseEvent", {
       type: "mousePressed",
       x: start.x,
@@ -1326,21 +1439,21 @@ export class CdpEngine {
   async wait(tabId, { seconds = 1.0 } = {}) {
     const raw = Number(seconds);
     const clamped = Math.min(Math.max(Number.isFinite(raw) ? raw : 1.0, 0.1), 10.0);
-    await new Promise((r) => setTimeout(r, Math.round(clamped * 1000)));
+    const signal = this.operations.get(tabId)?.signal;
+    let timer;
+    try {
+      await withAbort(new Promise((r) => { timer = setTimeout(r, Math.round(clamped * 1000)); }), signal);
+    } finally {
+      clearTimeout(timer);
+    }
     return { ok: true, waited_seconds: clamped };
   }
 
-  async typeText(tabId, agentMeta, { text, ref, clear_first = false, press_enter = false, allowSensitive = false } = {}) {
+  async typeText(tabId, agentMeta, { text, ref, clear_first = false, press_enter = false, allowSensitive = false, strict = false } = {}) {
     await this.ensureAttached(tabId);
-    if (ref) {
-      await this.click(tabId, agentMeta, { ref, allowSensitive });
-    } else if (!allowSensitive) {
-      const probe = await this.probeSensitiveTarget(tabId, { checkActive: true });
-      if (probe.sensitive) {
-        throw new Error("Blocked: focused element is a sensitive password/payment field.");
-      }
-    }
+    if (ref) await this.click(tabId, agentMeta, { ref, allowSensitive, strict });
     if (clear_first) {
+      if (!allowSensitive) await this.assertSafeTarget(tabId, { checkActive: true }, strict);
       await this._eval(
         tabId,
         `(() => {
@@ -1366,14 +1479,15 @@ export class CdpEngine {
       action: `Typing (${String(text).length} chars)`,
       ...(activeRect ? { x: activeRect.cx, y: activeRect.cy, rect: activeRect, waitForArrive: true } : {}),
     });
+    if (!allowSensitive) await this.assertSafeTarget(tabId, { checkActive: true }, strict);
     await this.send(tabId, "Input.insertText", { text: String(text || "") });
     if (press_enter) {
-      await this.pressKey(tabId, agentMeta, { key: "Enter" });
+      await this.pressKey(tabId, agentMeta, { key: "Enter", allowSensitive, strict });
     }
     return { ok: true, typed_length: String(text || "").length };
   }
 
-  async pressKey(tabId, agentMeta, { key, modifiers = [] } = {}) {
+  async pressKey(tabId, agentMeta, { key, modifiers = [], allowSensitive = false, strict = false } = {}) {
     await this.ensureAttached(tabId);
     const keyStr = String(key || "");
     if (!keyStr) throw new Error("Missing 'key' parameter.");
@@ -1408,6 +1522,7 @@ export class CdpEngine {
       ...(activeRect ? { x: activeRect.cx, y: activeRect.cy, rect: activeRect } : {}),
     });
 
+    if (!allowSensitive) await this.assertSafeTarget(tabId, { checkActive: true }, strict);
     // Use keyDown (plus char when printable/Enter) so form submits & newlines work cleanly
     await this.send(tabId, "Input.dispatchKeyEvent", {
       type: spec.text ? "keyDown" : "rawKeyDown",
@@ -1478,7 +1593,7 @@ export class CdpEngine {
     return { ok: true, scroll: pos };
   }
 
-  async formInput(tabId, agentMeta, { ref, value, allowSensitive = false } = {}) {
+  async formInput(tabId, agentMeta, { ref, value, allowSensitive = false, strict = false } = {}) {
     await this.ensureAttached(tabId);
     const info = await this.resolveRef(tabId, ref);
     if (info.sensitive && !allowSensitive) {
@@ -1500,9 +1615,15 @@ export class CdpEngine {
       tabId,
       `(() => {
         ${REF_REGISTRY_FN}
+        ${IS_SENSITIVE_FN}
         const el = __cthruLookupRef(${JSON.stringify(safeRef)});
         if (!el) throw new Error(${JSON.stringify(STALE_REF_MSG(safeRef))});
+        if (!${allowSensitive} && __cthruIsSensitive(el)) throw new Error('Blocked: target is sensitive.');
+        if (${strict} && ['IFRAME', 'FRAME', 'FENCEDFRAME', 'OBJECT', 'EMBED'].includes(el.tagName)) {
+          throw new Error('Blocked: could not inspect the input target.');
+        }
         el.focus();
+        if (!${allowSensitive} && __cthruIsSensitive(el)) throw new Error('Blocked: target is sensitive.');
         const val = ${valJson};
         if (el.isContentEditable) {
           el.textContent = String(val);
@@ -1555,20 +1676,25 @@ export class CdpEngine {
       action: `Navigating: ${scrubUrl(String(url)).slice(0, 60)}`,
     });
 
+    await this.checkOperation(tabId);
+    this.operations.get(tabId)?.check();
     // Attach completion waiter BEFORE triggering navigation to avoid missing fast loads
-    const loadPromise = this._waitForLoadComplete(tabId, 15_000);
-    if (low === "back") {
-      await chrome.tabs.goBack(tabId);
-    } else if (low === "forward") {
-      await chrome.tabs.goForward(tabId);
-    } else if (low === "reload") {
-      await chrome.tabs.reload(tabId);
-    } else {
-      // NEVER pass active: true so the user's current tab is undisturbed
-      await chrome.tabs.update(tabId, { url });
+    const load = this._waitForLoadComplete(tabId, 15_000, this.operations.get(tabId)?.signal);
+    try {
+      if (low === "back") {
+        await chrome.tabs.goBack(tabId);
+      } else if (low === "forward") {
+        await chrome.tabs.goForward(tabId);
+      } else if (low === "reload") {
+        await chrome.tabs.reload(tabId);
+      } else {
+        await chrome.tabs.update(tabId, { url });
+      }
+      await load.promise;
+    } finally {
+      load.finish();
     }
-
-    await loadPromise;
+    this.operations.get(tabId)?.check();
     this.refCache.delete(tabId);
 
     const tab = await chrome.tabs.get(tabId);
@@ -1583,13 +1709,15 @@ export class CdpEngine {
     return { ok: true, tab_id: tabId, url: scrubUrl(finalUrl), title: tab.title || "" };
   }
 
-  _waitForLoadComplete(tabId, timeoutMs) {
-    return new Promise((resolve) => {
+  _waitForLoadComplete(tabId, timeoutMs, signal) {
+    let finish;
+    const promise = new Promise((resolve) => {
       let done = false;
-      const finish = () => {
+      finish = () => {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        signal?.removeEventListener("abort", finish);
         chrome.tabs.onUpdated.removeListener(onUpdate);
         chrome.tabs.onRemoved.removeListener(onRemove);
         resolve();
@@ -1603,7 +1731,9 @@ export class CdpEngine {
       }
       chrome.tabs.onUpdated.addListener(onUpdate);
       chrome.tabs.onRemoved.addListener(onRemove);
+      signal?.addEventListener("abort", finish, { once: true });
     });
+    return { promise, finish };
   }
 
   readConsoleMessages(tabId, { level = "all", limit = 50 } = {}) {

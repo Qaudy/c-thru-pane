@@ -12,9 +12,9 @@ C-Thru Pane gives AI agents running on your Raspberry Pi controlled access to li
 | **Local Agent MCP Server (`/mcp`)** | `127.0.0.1:8766` | **Strictly localhost-only** (never exposed via Tailscale Serve) | Local 256-bit MCP token (`mcp.token`, `0600`) or ephemeral device-locked session token (`cts_`) + strict `Host` allowlist + rejection of `Origin`/`Referer`/`Sec-Fetch-Site` headers. Local `/internal/*` CLI admin routes use a separate `admin.token` (`ctadm_`, `0600`). |
 
 - **No plaintext remote WS:** The Chrome extension refuses `ws://` for any non-localhost address; remote hubs MUST use `wss://`.
-- **Hashed tokens at rest:** Device tokens and the MCP token are stored on the Pi as SHA-256 digests in `0600` files inside a `0700` state directory (`~/.config/c-thru-pane/`). Tokens are displayed once at pairing time and verified with constant-time comparison (`hmac.compare_digest`).
+- **Token storage:** Mode-`0600` `state.json` stores SHA-256 digests for device, MCP, and admin tokens. The local `mcp.token` and `admin.token` files contain their plaintext bearer tokens and each has mode `0600`. All three files live in the mode-`0700` state directory (`~/.config/c-thru-pane/`). Device bearer tokens are displayed once at pairing time. The Pi verifies tokens with constant-time comparison (`hmac.compare_digest`).
 - **Brute-force rate limiting:** Repeated failed WebSocket auth attempts trigger per-peer exponential cooldowns.
-- **Instant revocation:** Running `cthru revoke <device>` removes the token and immediately terminates any live WebSocket session for that device.
+- **Live revocation:** The running hub's admin endpoint immediately disconnects a revoked device. The gateway also checks disk state before admitting new chat turns and sweeps live connections every five seconds to detect revocation or re-pairing even when the browser sends no pings.
 
 ---
 
@@ -42,7 +42,7 @@ Even if an agent on the Pi is prompt-injected or compromised, **the Chrome exten
 
 ## 3. Prompt-Injection & Extension Hygiene
 
-- **Untrusted Data Framing:** Every webpage output returned via MCP (`read_page`, `get_page_text`, `tabs_context`, `navigate`, `click`, `screenshot` metadata, `read_console_messages`, `read_network_requests`, `javascript_eval`) is wrapped in per-call random-nonce untrusted-content delimiters, with query and fragment secrets (`?code=`, `#access_token=`) scrubbed.
+- **Untrusted Data Framing:** Every webpage output returned via MCP (`read_page`, `get_page_text`, `tabs_context`, `navigate`, `click`, `screenshot` metadata, `read_console_messages`, `read_network_requests`, `javascript_eval`) is wrapped in per-call random-nonce untrusted-content delimiters, with query and fragment secrets (`?code=`, `#access_token=`) scrubbed. Browser error details use the same delimiters in a separate content block from the hub's error summary.
 - **Live TOCTOU Re-Validation & Persistent Kill Switch:** The extension re-checks tab opt-in, URL blocklists, and origin consistency inside the per-tab execution queue right before running each action, and persists the Kill Switch (`cthru_paused`) across service-worker and browser restarts.
 - **Closed Shadow DOM Overlay & Known Browser Limits:** The live visual cursor, glow border, and floating Pause pill live inside a `mode: 'closed'` Shadow DOM with `e.isTrusted` checks. Note that in Chromium, untrusted page JS in the main world can still remove/hide DOM host nodes or trigger `window.open()` into an existing Chrome Tab Group—so explicit approval prompts and the Side Panel's persistent Kill Switch remain the primary security boundary.
 - **Safe Subprocess Execution for Side-Panel Chat:** Agent CLIs are invoked via `asyncio.create_subprocess_exec` (`shell=False`) with allowlisted binaries, validated session IDs, process-group `SIGTERM -> SIGKILL` cleanup, and dedicated `0700` session working directories. Claude side-panel turns run with `--strict-mcp-config` and an ephemeral device-locked `cts_` token; `cthru stdio` also honors `CTHRU_SCOPED_TOKEN`. (For Codex, Antigravity, and Hermes direct-HTTP global configs, configure them via `cthru stdio` if you want per-chat device locking.)

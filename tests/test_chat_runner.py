@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import signal
 import stat
 import sys
 from pathlib import Path
@@ -242,7 +244,7 @@ time.sleep(30)
         await asyncio.sleep(0.25)
         await asyncio.wait_for(runner.handle_chat_cancel("home-vivaldi", "r_kill"), timeout=4.0)
         await asyncio.wait_for(task, timeout=2.0)
-    assert "r_kill" not in runner._running
+    assert runner._running == {}
 
 
 async def test_chat_runner_hermes_profile_argv_and_scoped_env(tmp_path: Path):
@@ -327,5 +329,179 @@ async def test_chat_runner_rejects_mcp_only_agent_cleanly(tmp_path: Path):
     )
     assert len(ws.sent) == 1
     assert ws.sent[0]["event"] == "error"
+    assert ws.sent[0]["agent_id"] == "my-bot"
     assert "mcp" in ws.sent[0]["error"].lower()
     assert "cthru stdio --agent my-bot" in ws.sent[0]["error"]
+
+
+@pytest.mark.parametrize(
+    "program,idle_timeout,wall_timeout,expected",
+    [
+        ("time.sleep(30)", 0.25, 5, "waiting for agent output"),
+        ("os.close(1)\ntime.sleep(30)", 0.25, 5, "waiting for agent output"),
+        (
+            'while True:\n print(json.dumps({"text": "working"}), flush=True)\n time.sleep(0.02)',
+            1, 0.45, "exceeded its time limit",
+        ),
+    ],
+)
+async def test_chat_timeouts_reap_process_and_release_slot(
+    tmp_path, program, idle_timeout, wall_timeout, expected
+):
+    script = tmp_path / "agent"
+    pid_file = tmp_path / "pid"
+    script.write_text(
+        f"#!{sys.executable}\nimport json, os, time\n"
+        f"from pathlib import Path\nPath({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        f"{program}\n"
+    )
+    script.chmod(0o755)
+    store = ConfigStore(tmp_path / "cfg")
+    hub = BridgeHub(store)
+    runner = AgentChatRunner(store, hub=hub, idle_timeout=idle_timeout, wall_timeout=wall_timeout)
+    ws = _FakeWS()
+
+    with patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=str(script)):
+        await asyncio.wait_for(runner.handle_chat_send(
+            "work", ws, {"request_id": "r1", "agent_id": "hermes", "message": "hello"}
+        ), timeout=4)
+
+    assert ws.sent[-1]["event"] == "error"
+    assert ws.sent[-1]["agent_id"] == "hermes"
+    assert expected in ws.sent[-1]["error"]
+    if "exceeded" in expected:
+        assert any(frame["event"] == "delta" for frame in ws.sent)
+    assert runner._running == {}
+    assert hub._scoped_tokens == {}
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
+
+
+async def test_chat_cancel_during_spawn_keeps_slot_through_cleanup(tmp_path):
+    store = ConfigStore(tmp_path / "cfg")
+    hub = BridgeHub(store)
+    runner = AgentChatRunner(store, hub=hub)
+    ws = _FakeWS()
+    spawned = asyncio.Event()
+    return_process = asyncio.Event()
+    create_process = asyncio.create_subprocess_exec
+
+    async def delayed_spawn(*_argv, **kwargs):
+        proc = await create_process(sys.executable, "-c", "import time; time.sleep(30)", **kwargs)
+        spawned.set()
+        await return_process.wait()
+        processes.append(proc)
+        return proc
+
+    processes = []
+    payload = {"request_id": "first", "agent_id": "claude", "message": "hello"}
+    with (
+        patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=sys.executable),
+        patch("c_thru_pane.chat_runner.asyncio.create_subprocess_exec", side_effect=delayed_spawn),
+    ):
+        task = asyncio.create_task(runner.handle_chat_send("work", ws, payload))
+        try:
+            await asyncio.wait_for(spawned.wait(), timeout=2)
+            await runner.handle_chat_cancel("work", "first")
+            await asyncio.sleep(0)
+            task.cancel()  # A socket disconnect can issue a second cancellation during cleanup.
+            await runner.handle_chat_send("work", ws, {**payload, "request_id": "second"})
+            assert ws.sent[-1]["event"] == "error"
+            assert ws.sent[-1]["agent_id"] == "claude"
+            assert ws.sent[-1]["request_id"] == "second"
+            assert not task.done()
+        finally:
+            return_process.set()
+            await asyncio.wait_for(task, timeout=4)
+
+    assert processes[0].returncode == -signal.SIGTERM
+    assert ws.sent[-1]["event"] == "done"
+    assert ws.sent[-1]["agent_id"] == "claude"
+    assert ws.sent[-1]["request_id"] == "first"
+    assert runner._running == {}
+    assert hub._scoped_tokens == {}
+    assert list(store.runtime_dir.iterdir()) == []
+
+
+async def test_chat_reaps_group_when_leader_exits_first(tmp_path):
+    pid_file = tmp_path / "child"
+    script = tmp_path / "agent"
+    script.write_text(
+        f"""#!{sys.executable}
+import subprocess, sys, time
+from pathlib import Path
+pid_file = {str(pid_file)!r}
+child = '''
+import os, signal, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path({{pid_file!r}}).write_text(str(os.getpid()))
+time.sleep(30)
+'''.format(pid_file=pid_file)
+subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+while not Path(pid_file).exists():
+    time.sleep(0.01)
+"""
+    )
+    script.chmod(0o755)
+    store = ConfigStore(tmp_path / "cfg")
+    runner = AgentChatRunner(store)
+    ws = _FakeWS()
+
+    def child_is_running():
+        status = Path(f"/proc/{pid_file.read_text()}/status")
+        try:
+            return not any(line.startswith("State:\tZ") for line in status.read_text().splitlines())
+        except FileNotFoundError:
+            return False
+
+    try:
+        with patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=str(script)):
+            await asyncio.wait_for(runner.handle_chat_send("work", ws, {
+                "request_id": "r1", "agent_id": "claude", "message": "hello",
+            }), timeout=5)
+        assert ws.sent[-1]["event"] == "done"
+        assert ws.sent[-1]["agent_id"] == "claude"
+        # SIGKILL delivery and the kernel's transition to an exited state are asynchronous.
+        async with asyncio.timeout(1):
+            while child_is_running():
+                await asyncio.sleep(0.01)
+    finally:
+        if pid_file.exists() and child_is_running():
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.parametrize("case,error", [
+    ("empty", "Empty message"),
+    ("missing binary", "was not found"),
+    ("spawn failure", "Chat runner error"),
+])
+async def test_chat_runner_errors_identify_known_agent(tmp_path, case, error):
+    runner = AgentChatRunner(ConfigStore(tmp_path))
+    ws = _FakeWS()
+    with (
+        patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=(
+            None if case == "missing binary" else sys.executable
+        )),
+        patch("c_thru_pane.chat_runner.asyncio.create_subprocess_exec", side_effect=OSError("spawn")),
+    ):
+        await runner.handle_chat_send("work", ws, {
+            "request_id": "r1", "agent_id": "claude-code",
+            "message": "" if case == "empty" else "hello",
+        })
+    assert ws.sent[-1]["event"] == "error"
+    assert ws.sent[-1]["agent_id"] == "claude"
+    assert error in ws.sent[-1]["error"]
+    assert runner._running == {}
+
+
+def test_serve_configures_chat_timeouts(tmp_path, monkeypatch):
+    from c_thru_pane.cli import main
+
+    monkeypatch.setenv("CTHRU_HOME", str(tmp_path))
+    with patch("c_thru_pane.cli._run_servers") as serve:
+        assert main(["serve", "--chat-idle-timeout", "30", "--chat-wall-timeout", "60"]) == 0
+        assert serve.await_args.kwargs == {"chat_idle_timeout": 30.0, "chat_wall_timeout": 60.0}
+        with pytest.raises(SystemExit, match="2"):
+            main(["serve", "--chat-wall-timeout", "inf"])
+        assert serve.await_count == 1
