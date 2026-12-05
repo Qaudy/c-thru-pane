@@ -230,57 +230,100 @@
           </div>
         </div>
 
-        <!-- Settings Pane (flat hairline-separated sections, zero nested cards) -->
+        <!-- Settings Pane (clear connection card + instant-save guardrails) -->
         <div id="pane-settings" class="drawer-pane active" role="tabpanel" aria-labelledby="tabSettingsBtn">
           <form id="settingsForm" class="settings-form">
             <section class="flat-section">
               <div class="section-head">
                 <h2 class="section-title">Hub Connection</h2>
-                <span id="settingsConnBadge" class="conn-badge disconnected">
-                  <span class="conn-badge-dot" aria-hidden="true"></span>
-                  <span id="settingsConnMeta">Offline</span>
-                </span>
+                <span id="connSavedToast" class="saved-toast hidden" role="status" aria-live="polite">Saved</span>
               </div>
 
-              <label class="field">
-                <span class="field-label">Hub WebSocket URL</span>
-                <input id="hubUrlInput" type="url" placeholder="wss://pi.your-tailnet.ts.net:8765/ws" autocomplete="off">
-                <small class="hint">Remote hosts must use wss://. Localhost allows ws://.</small>
-              </label>
+              <!-- Always-visible live connection status summary -->
+              <div id="connStatusCard" class="conn-card disconnected">
+                <div class="conn-card-main">
+                  <span id="connCardDot" class="conn-badge-dot" aria-hidden="true"></span>
+                  <div class="conn-card-text">
+                    <div id="settingsConnMeta" class="conn-card-title">Offline</div>
+                    <div id="connCardSub" class="conn-card-sub">Enter your Hub URL and token to connect.</div>
+                  </div>
+                </div>
+                <div class="conn-card-actions">
+                  <button id="editConnBtn" class="btn btn-sm btn-ghost hidden" type="button">Edit</button>
+                  <button id="disconnectBtn" class="btn btn-sm btn-danger-soft hidden" type="button">Disconnect</button>
+                </div>
+              </div>
 
-              <label class="field">
-                <span class="field-label">Device Name</span>
-                <input id="deviceIdInput" type="text" placeholder="home-chrome or work-vivaldi" autocomplete="off">
-              </label>
+              <!-- Collapsible connection fields (expanded when offline/error or editing) -->
+              <div id="connFieldsWrap" class="conn-fields">
+                <label class="field">
+                  <span class="field-label-row">
+                    <span class="field-label">Hub WebSocket URL</span>
+                    <button id="useLocalUrlBtn" class="text-action-btn" type="button">Use localhost</button>
+                  </span>
+                  <input id="hubUrlInput" type="url" placeholder="ws://127.0.0.1:8765/ws or wss://host/ws" autocomplete="off">
+                  <small class="hint">Use ws:// for localhost or SSH tunnels; remote hosts require wss://.</small>
+                </label>
 
-              <label class="field">
-                <span class="field-label">Pairing Token <em id="tokenSavedHint" class="saved-hint"></em></span>
-                <input id="tokenInput" type="password" placeholder="Paste token from: cthru pair &lt;device&gt;" autocomplete="off">
-              </label>
+                <label class="field">
+                  <span class="field-label">Device Name</span>
+                  <input id="deviceIdInput" type="text" placeholder="home-chrome or work-vivaldi" autocomplete="off">
+                </label>
 
-              <div class="settings-actions">
-                <button id="connectBtn" class="btn btn-primary" type="button">Connect</button>
-                <button id="disconnectBtn" class="btn btn-danger-soft hidden" type="button">Disconnect</button>
-                <button class="btn btn-secondary" type="submit">Save</button>
+                <label class="field">
+                  <span class="field-label-row">
+                    <span class="field-label">Pairing Token</span>
+                    <span id="tokenSavedHint" class="token-saved-pill hidden">Saved</span>
+                  </span>
+                  <input id="tokenInput" type="password" placeholder="Paste token from: cthru pair &lt;device&gt;" autocomplete="off">
+                </label>
+
+                <div class="settings-actions">
+                  <button id="connectBtn" class="btn btn-primary" type="button">Save &amp; Connect</button>
+                  <button id="saveConnOnlyBtn" class="btn btn-secondary" type="submit">Save</button>
+                  <button id="cancelEditConnBtn" class="btn btn-ghost hidden" type="button">Cancel</button>
+                </div>
               </div>
             </section>
 
             <section class="flat-section">
               <div class="section-head">
                 <h2 class="section-title">Safety &amp; Guardrails</h2>
+                <span id="safetySavedToast" class="saved-toast hidden" role="status" aria-live="polite">Saved</span>
+              </div>
+
+              <div class="field">
+                <span class="field-label">Safety Mode</span>
+                <div id="safetyModeGroup" class="mode-list" role="radiogroup" aria-label="Safety Mode">
+                  <button type="button" class="mode-option" data-mode="work_strict" role="radio" aria-checked="true">
+                    <span class="mode-radio" aria-hidden="true"></span>
+                    <span class="mode-option-body">
+                      <span class="mode-option-title">Work Strict</span>
+                      <span class="mode-option-desc">Prompt every click, type &amp; nav · JS eval off</span>
+                    </span>
+                  </button>
+                  <button type="button" class="mode-option" data-mode="home_balanced" role="radio" aria-checked="false">
+                    <span class="mode-radio" aria-hidden="true"></span>
+                    <span class="mode-option-body">
+                      <span class="mode-option-title">Home Balanced</span>
+                      <span class="mode-option-desc">Prompt once per site · JS eval &amp; cross-origin ask</span>
+                    </span>
+                  </button>
+                  <button type="button" class="mode-option" data-mode="read_only" role="radio" aria-checked="false">
+                    <span class="mode-radio" aria-hidden="true"></span>
+                    <span class="mode-option-body">
+                      <span class="mode-option-title">Read-Only</span>
+                      <span class="mode-option-desc">Inspect &amp; read only · clicks &amp; typing blocked</span>
+                    </span>
+                  </button>
+                </div>
               </div>
 
               <label class="field">
-                <span class="field-label">Safety Mode</span>
-                <select id="safetyModeSelect">
-                  <option value="work_strict">Work Strict — Prompt every action; JS eval disabled</option>
-                  <option value="home_balanced">Home Balanced — Prompt once/domain; JS eval asks</option>
-                  <option value="read_only">Read-Only — Inspection only; all clicks/typing blocked</option>
-                </select>
-              </label>
-
-              <label class="field">
-                <span class="field-label">Extra Blocked Domains</span>
+                <span class="field-label-row">
+                  <span class="field-label">Extra Blocked Domains</span>
+                  <button id="saveBlockedBtn" class="text-action-btn save-inline-btn hidden" type="button">Save list</button>
+                </span>
                 <textarea id="blockedDomainsInput" rows="3" placeholder="mybank.com&#10;admin.company.internal"></textarea>
                 <small class="hint">One per line. Browser internals and password managers are always blocked.</small>
               </label>
@@ -288,7 +331,7 @@
               <div class="sub-block">
                 <div class="sub-block-head">
                   <span class="field-label">Session-Approved Domains</span>
-                  <button id="clearDomainsBtn" class="text-action-btn" type="button">Clear</button>
+                  <button id="clearDomainsBtn" class="text-action-btn hidden" type="button">Clear</button>
                 </div>
                 <div id="approvedDomainsList" class="domain-chips"></div>
               </div>
@@ -297,6 +340,7 @@
             <section class="flat-section">
               <div class="section-head">
                 <h2 class="section-title">Agent Colors</h2>
+                <span id="colorsSavedToast" class="saved-toast hidden" role="status" aria-live="polite">Saved</span>
               </div>
               <div id="agentColorsList" class="agent-colors-list" role="list"></div>
             </section>

@@ -968,6 +968,13 @@ textarea:focus-visible {
   color: var(--text);
 }
 
+.btn-sm {
+  min-height: 30px;
+  padding: 8px 12px;
+  font-size: 12px;
+  line-height: 1;
+}
+
 /* --- Settings & Activity Drawer --- */
 
 .drawer-header {
@@ -1086,15 +1093,6 @@ textarea:focus-visible {
   color: var(--muted);
 }
 
-.conn-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--muted);
-}
-
 .conn-badge-dot {
   width: 8px;
   height: 8px;
@@ -1103,36 +1101,199 @@ textarea:focus-visible {
   flex-shrink: 0;
 }
 
-.conn-badge.connected {
+.saved-toast {
+  font-size: 11.5px;
+  font-weight: 500;
   color: var(--ok);
+  animation: fadeSlideIn 140ms var(--ease);
 }
 
-.conn-badge.connected .conn-badge-dot {
+/* Connection status summary card */
+.conn-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--specular);
+}
+
+.conn-card.connected {
+  border-color: rgba(52, 211, 153, 0.28);
+}
+
+.conn-card.connected .conn-badge-dot {
   background: var(--ok);
 }
 
-.conn-badge.connecting {
-  color: var(--warn);
+.conn-card.connecting {
+  border-color: rgba(245, 158, 11, 0.32);
 }
 
-.conn-badge.connecting .conn-badge-dot {
+.conn-card.connecting .conn-badge-dot {
   background: var(--warn);
 }
 
-.conn-badge.error {
-  color: #FCA5A5;
+.conn-card.error,
+.conn-card.paused {
+  border-color: rgba(239, 68, 68, 0.34);
 }
 
-.conn-badge.error .conn-badge-dot {
+.conn-card.error .conn-badge-dot,
+.conn-card.paused .conn-badge-dot {
   background: var(--danger);
 }
 
-.conn-badge.paused {
+.conn-card-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.conn-card-main .conn-badge-dot {
+  margin-top: 5px;
+}
+
+.conn-card-text {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.conn-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.conn-card.connected .conn-card-title {
+  color: var(--ok);
+}
+
+.conn-card.error .conn-card-title,
+.conn-card.paused .conn-card-title {
   color: #FCA5A5;
 }
 
-.conn-badge.paused .conn-badge-dot {
-  background: var(--danger);
+.conn-card-sub {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.conn-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.conn-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.token-saved-pill {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ok);
+}
+
+.save-inline-btn {
+  color: var(--text);
+}
+
+/* Tactile Safety Mode Radio List */
+.mode-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mode-option {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  text-align: left;
+  transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
+}
+
+.mode-option:hover {
+  background: var(--surface-elevated);
+  border-color: var(--border-strong);
+}
+
+.mode-option.selected {
+  background: var(--surface-elevated);
+  border-color: rgba(255, 255, 255, 0.24);
+  box-shadow: var(--specular);
+}
+
+.mode-radio {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  border-radius: var(--radius-pill);
+  border: 1.5px solid var(--subtle);
+  flex-shrink: 0;
+  position: relative;
+}
+
+.mode-option.selected .mode-radio {
+  border-color: var(--text);
+}
+
+.mode-option.selected .mode-radio::after {
+  content: "";
+  position: absolute;
+  inset: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--text);
+}
+
+.mode-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mode-option-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.mode-option-desc {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--muted);
 }
 
 .field {

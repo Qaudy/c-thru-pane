@@ -54,6 +54,9 @@ let activeView = "chat"; // chat | drawer
 let drawerTab = "settings"; // settings | activity
 let pickedElement = null;
 let settingsDirty = false;
+let blockedDomainsDirty = false;
+let editingConnection = false;
+const savedToastTimers = new Map();
 let localErrorText = "";
 let dismissedWsError = "";
 let lastSeenWsError = "";
@@ -170,6 +173,22 @@ function setAgentTheme(agentId) {
 
 function sendBg(msg) {
   return chrome.runtime.sendMessage(msg);
+}
+
+function flashSavedToast(id, label = "Saved") {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = label;
+  el.classList.remove("hidden");
+  const prev = savedToastTimers.get(id);
+  if (prev) clearTimeout(prev);
+  savedToastTimers.set(
+    id,
+    setTimeout(() => {
+      savedToastTimers.delete(id);
+      el.classList.add("hidden");
+    }, 1800)
+  );
 }
 
 function showLocalError(text) {
@@ -337,26 +356,62 @@ function renderTopBar() {
   $("modeBadgeBtn").title = `${mode.label}: ${mode.description} (click to configure)`;
 
   const settingsConnMeta = $("settingsConnMeta");
-  const settingsConnBadge = $("settingsConnBadge");
+  const connStatusCard = $("connStatusCard");
+  const connCardSub = $("connCardSub");
+  const connFieldsWrap = $("connFieldsWrap");
+  const editConnBtn = $("editConnBtn");
+  const cancelEditConnBtn = $("cancelEditConnBtn");
   const connectBtn = $("connectBtn");
   const disconnectBtn = $("disconnectBtn");
 
-  if (settingsConnMeta && settingsConnBadge) {
+  const isConnected = wsStatus === "connected";
+  const isConnecting = wsStatus === "connecting";
+
+  if (settingsConnMeta && connStatusCard) {
     const badgeState = paused ? "paused" : wsStatus;
-    settingsConnBadge.className = `conn-badge ${badgeState}`;
+    connStatusCard.className = `conn-card ${badgeState}`;
     settingsConnMeta.textContent = paused
       ? "Paused"
-      : wsStatus === "connected"
+      : isConnected
       ? `Connected · ${deviceName}`
-      : statusText[wsStatus] || wsStatus;
+      : isConnecting
+      ? `Connecting · ${deviceName}`
+      : wsStatus === "error"
+      ? "Connection error"
+      : "Offline";
+
+    if (connCardSub) {
+      if (paused) {
+        connCardSub.textContent = "All agents paused. Click Resume in the top bar.";
+      } else if (wsStatus === "error" && currentState.wsError) {
+        connCardSub.textContent = currentState.wsError;
+      } else if (settings.hubUrl) {
+        connCardSub.textContent = settings.hubUrl;
+      } else {
+        connCardSub.textContent = "Enter your Hub URL and pairing token below.";
+      }
+      connCardSub.title = connCardSub.textContent;
+    }
+  }
+
+  if (connFieldsWrap) {
+    const showFields = !isConnected || editingConnection;
+    connFieldsWrap.classList.toggle("hidden", !showFields);
+  }
+  if (editConnBtn) {
+    editConnBtn.classList.toggle("hidden", !isConnected || editingConnection);
+  }
+  if (cancelEditConnBtn) {
+    cancelEditConnBtn.classList.toggle("hidden", !(isConnected && editingConnection));
   }
 
   if (connectBtn && disconnectBtn) {
-    const isConnected = wsStatus === "connected";
-    const isConnecting = wsStatus === "connecting";
-    connectBtn.classList.toggle("hidden", isConnected);
     connectBtn.disabled = isConnecting;
-    connectBtn.textContent = isConnecting ? "Connecting..." : "Connect";
+    connectBtn.textContent = isConnecting
+      ? "Connecting..."
+      : isConnected
+      ? "Save & Reconnect"
+      : "Save & Connect";
     disconnectBtn.classList.toggle("hidden", !isConnected && !isConnecting);
     disconnectBtn.textContent = isConnecting ? "Cancel" : "Disconnect";
   }
@@ -1009,6 +1064,7 @@ function renderAgentColors() {
         if (res?.state) {
           currentState = res.state;
           renderAll();
+          flashSavedToast("colorsSavedToast");
         } else if (res && !res.ok && res.error) {
           showLocalError(res.error);
         }
@@ -1022,6 +1078,16 @@ function renderAgentColors() {
   }
 }
 
+function renderSafetyModeRadios(modeKey) {
+  const group = $("safetyModeGroup");
+  if (!group) return;
+  group.querySelectorAll(".mode-option").forEach((btn) => {
+    const active = btn.dataset.mode === modeKey;
+    btn.classList.toggle("selected", active);
+    btn.setAttribute("aria-checked", String(active));
+  });
+}
+
 function renderSettings({ force = false } = {}) {
   renderAgentColors();
   if (!currentState) return;
@@ -1029,15 +1095,25 @@ function renderSettings({ force = false } = {}) {
   if (force || !settingsDirty) {
     $("hubUrlInput").value = s.hubUrl || "";
     $("deviceIdInput").value = s.deviceId || "";
-    $("safetyModeSelect").value = s.safetyMode || "work_strict";
-    $("blockedDomainsInput").value = (s.blockedDomains || []).join("\n");
     settingsDirty = false;
   }
-  $("tokenSavedHint").textContent = s.hasToken ? "(saved)" : "";
+  if (force || !blockedDomainsDirty) {
+    $("blockedDomainsInput").value = (s.blockedDomains || []).join("\n");
+    blockedDomainsDirty = false;
+    $("saveBlockedBtn")?.classList.add("hidden");
+  }
+  renderSafetyModeRadios(s.safetyMode || "work_strict");
+
+  const tokenPill = $("tokenSavedHint");
+  tokenPill.classList.toggle("hidden", !s.hasToken);
+  $("tokenInput").placeholder = s.hasToken
+    ? "Leave blank to keep saved token"
+    : "Paste token from: cthru pair <device>";
 
   const domList = $("approvedDomainsList");
   domList.replaceChildren();
   const approved = currentState.approvedDomains || [];
+  $("clearDomainsBtn").classList.toggle("hidden", approved.length === 0);
   if (approved.length === 0) {
     const hint = document.createElement("span");
     hint.className = "empty-note";
@@ -1093,20 +1169,25 @@ async function attachCurrentTab() {
   }
 }
 
-for (const id of [
-  "hubUrlInput",
-  "deviceIdInput",
-  "tokenInput",
-  "safetyModeSelect",
-  "blockedDomainsInput",
-]) {
+for (const id of ["hubUrlInput", "deviceIdInput", "tokenInput"]) {
   $(id).addEventListener("input", () => {
     settingsDirty = true;
     if (localErrorText) showLocalError("");
   });
 }
 
-async function saveSettingsFromForm() {
+$("blockedDomainsInput").addEventListener("input", () => {
+  blockedDomainsDirty = true;
+  $("saveBlockedBtn")?.classList.remove("hidden");
+  if (localErrorText) showLocalError("");
+});
+
+function getSelectedSafetyMode() {
+  const active = $("safetyModeGroup")?.querySelector(".mode-option.selected");
+  return active?.dataset?.mode || currentState?.settings?.safetyMode || "work_strict";
+}
+
+async function saveSettingsFromForm({ toastId = "connSavedToast" } = {}) {
   const hubUrl = $("hubUrlInput").value.trim();
   if (hubUrl) {
     const check = validateHubUrl(hubUrl);
@@ -1126,18 +1207,53 @@ async function saveSettingsFromForm() {
       hubUrl,
       deviceId: $("deviceIdInput").value.trim() || "my-browser",
       token: $("tokenInput").value.trim(),
-      safetyMode: $("safetyModeSelect").value,
+      safetyMode: getSelectedSafetyMode(),
       blockedDomains,
     },
   });
   $("tokenInput").value = "";
   settingsDirty = false;
+  blockedDomainsDirty = false;
   if (res?.state) {
     currentState = res.state;
     renderAll({ forceSettings: true });
+    if (toastId) flashSavedToast(toastId);
   }
   return Boolean(res?.ok);
 }
+
+$("safetyModeGroup").querySelectorAll(".mode-option").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const nextMode = btn.dataset.mode;
+    if (!nextMode) return;
+    renderSafetyModeRadios(nextMode);
+    await saveSettingsFromForm({ toastId: "safetySavedToast" });
+  });
+});
+
+$("saveBlockedBtn").addEventListener("click", async () => {
+  await saveSettingsFromForm({ toastId: "safetySavedToast" });
+});
+
+$("useLocalUrlBtn").addEventListener("click", () => {
+  $("hubUrlInput").value = "ws://127.0.0.1:8765/ws";
+  settingsDirty = true;
+  if (localErrorText) showLocalError("");
+  $("hubUrlInput").focus();
+});
+
+$("editConnBtn").addEventListener("click", () => {
+  editingConnection = true;
+  renderTopBar();
+  $("hubUrlInput").focus();
+});
+
+$("cancelEditConnBtn").addEventListener("click", () => {
+  editingConnection = false;
+  settingsDirty = false;
+  $("tokenInput").value = "";
+  renderAll({ forceSettings: true });
+});
 
 // --- Event Listeners ---
 
@@ -1180,7 +1296,7 @@ $("tabActivityBtn").addEventListener("click", () => setDrawerTab("activity"));
 
 $("modeBadgeBtn").addEventListener("click", () => {
   switchView("drawer", "settings");
-  $("safetyModeSelect").focus();
+  $("safetyModeGroup")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
 });
 
 $("errorDismissBtn").addEventListener("click", () => {
@@ -1206,16 +1322,23 @@ $("clearDomainsBtn").addEventListener("click", () => {
 
 $("settingsForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  await saveSettingsFromForm();
+  if (await saveSettingsFromForm({ toastId: "connSavedToast" })) {
+    editingConnection = false;
+    renderTopBar();
+  }
 });
 
 $("connectBtn").addEventListener("click", async () => {
-  if (await saveSettingsFromForm()) {
+  if (await saveSettingsFromForm({ toastId: "connSavedToast" })) {
+    editingConnection = false;
     await sendBg({ type: "ui:connect", reconnect: true });
   }
 });
 
-$("disconnectBtn").addEventListener("click", () => sendBg({ type: "ui:disconnect" }));
+$("disconnectBtn").addEventListener("click", () => {
+  editingConnection = false;
+  sendBg({ type: "ui:disconnect" });
+});
 
 // --- Chat Handling ---
 
@@ -1235,7 +1358,7 @@ $("chatForm").addEventListener("submit", async (e) => {
   if (currentState?.wsStatus !== "connected") {
     history.push({
       role: "error",
-      text: "Connect to your Pi Hub in Settings first.",
+      text: "Connect to your Hub in Settings first.",
       _animate: true,
     });
     renderChat();
