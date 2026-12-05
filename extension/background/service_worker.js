@@ -411,6 +411,21 @@ async function loadSettings() {
 
 const settingsReady = loadSettings();
 
+async function handleWorkerStartup() {
+  try {
+    await settingsReady;
+    updateActionBadge();
+    if (state.settings.autoConnect && state.settings.hubUrl && state.settings.token && !intentionalDisconnect) {
+      await connectToHub();
+    }
+  } catch (err) {
+    console.error("C-Thru Pane startup failed", err);
+  }
+}
+
+chrome.runtime.onStartup.addListener(handleWorkerStartup);
+chrome.runtime.onInstalled.addListener(handleWorkerStartup);
+
 async function saveSettings(partial) {
   await settingsReady;
   const next = { ...state.settings, ...partial };
@@ -486,9 +501,28 @@ async function broadcastUiState() {
 
 // --- MV3 Keepalive & Alarm-Based Reconnect (survives 30s SW idle suspension) ---
 
+const OFFSCREEN_PATH = "offscreen/offscreen.html";
+let offscreenUpdate = Promise.resolve();
+
+async function isOffscreenSender(sender) {
+  const url = chrome.runtime.getURL(OFFSCREEN_PATH);
+  if (sender.id !== chrome.runtime.id || sender.url !== url || sender.tab) return false;
+  if (!chrome.runtime.getContexts) return true;
+  if (!sender.documentId) return false;
+  const contexts = await chrome.runtime.getContexts({
+    contextTypes: ["OFFSCREEN_DOCUMENT"],
+    documentUrls: [url],
+    documentIds: [sender.documentId],
+  });
+  return contexts.length > 0;
+}
+
 async function hasOffscreenDocument() {
   if (chrome.runtime?.getContexts) {
-    const contexts = await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] });
+    const contexts = await chrome.runtime.getContexts({
+      contextTypes: ["OFFSCREEN_DOCUMENT"],
+      documentUrls: [chrome.runtime.getURL(OFFSCREEN_PATH)],
+    });
     return contexts.length > 0;
   }
   if (chrome.offscreen?.hasDocument) {
@@ -497,30 +531,31 @@ async function hasOffscreenDocument() {
   return false;
 }
 
-async function ensureOffscreenKeepalive() {
-  try {
-    if (chrome.offscreen && !(await hasOffscreenDocument())) {
-      await chrome.offscreen.createDocument({
-        url: "offscreen/offscreen.html",
-        reasons: ["WORKERS"],
-        justification: "Keep C-Thru Pane WebSocket alive while connected to Pi hub",
-      });
+function setOffscreenKeepalive(enabled) {
+  // Finish an in-flight document operation before starting the next one.
+  offscreenUpdate = offscreenUpdate.then(async () => {
+    if (!enabled) await chrome.alarms.clear("cthru_keepalive").catch(() => {});
+    try {
+      if (chrome.offscreen) {
+        const open = await hasOffscreenDocument();
+        if (enabled && !open) {
+          await chrome.offscreen.createDocument({
+            url: OFFSCREEN_PATH,
+            reasons: ["WORKERS"],
+            justification: "Keep C-Thru Pane WebSocket alive while connected to Pi hub",
+          });
+        } else if (!enabled && open) {
+          await chrome.offscreen.closeDocument();
+        }
+      }
+    } catch {
+      // The alarm provides a fallback when the offscreen document is unavailable.
     }
-  } catch {
-    // Fallback to alarms below if offscreen unavailable
-  }
-  chrome.alarms.create("cthru_keepalive", { periodInMinutes: 0.5 });
-}
-
-async function stopOffscreenKeepalive() {
-  chrome.alarms.clear("cthru_keepalive").catch(() => {});
-  try {
-    if (chrome.offscreen && (await hasOffscreenDocument())) {
-      await chrome.offscreen.closeDocument();
+    if (enabled && state.wsStatus === "connected") {
+      await chrome.alarms.create("cthru_keepalive", { periodInMinutes: 0.5 });
     }
-  } catch {
-    // ignore
-  }
+  }).catch(() => {});
+  return offscreenUpdate;
 }
 
 function scheduleReconnectAlarm() {
@@ -549,9 +584,8 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 // --- WebSocket Hub Connection ---
 
 function clearAllPendingApprovals(reason) {
-  for (const [id, entry] of state.pendingApprovals.entries()) {
+  for (const entry of state.pendingApprovals.values()) {
     entry.resolve({ approved: false, reason });
-    state.pendingApprovals.delete(id);
   }
 }
 
@@ -575,13 +609,18 @@ async function pushStateToHub() {
 
 async function connectToHub({ reconnect = false } = {}) {
   await settingsReady;
+  if (!reconnect && (
+    state.wsStatus === "connecting" ||
+    ws?.readyState === WebSocket.OPEN ||
+    ws?.readyState === WebSocket.CONNECTING
+  )) return;
   chrome.alarms.clear("cthru_reconnect").catch(() => {});
 
   if (ws) {
-    if (!reconnect && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     const oldWs = ws;
     ws = null;
     cancelConnectionWork("Hub socket replaced.");
+    setOffscreenKeepalive(false);
     try {
       oldWs.close(1000, "Reconnecting with updated settings");
     } catch {}
@@ -605,7 +644,7 @@ async function connectToHub({ reconnect = false } = {}) {
   intentionalDisconnect = false;
   state.wsStatus = "connecting";
   state.wsError = "";
-  await broadcastUiState();
+  await broadcastUiState().catch(() => {});
 
   if (attempt !== connectionAttempt) return;
   let socket;
@@ -654,7 +693,8 @@ async function connectToHub({ reconnect = false } = {}) {
       if (Array.isArray(msg.agents)) {
         applyAgentsList(msg.agents);
       }
-      await ensureOffscreenKeepalive();
+      await setOffscreenKeepalive(true);
+      if (ws !== socket || state.wsStatus !== "connected") return;
       await pushStateToHub();
       addAudit({ agent: "system", tool: "connect", status: "ok", detail: `Connected as ${msg.device_id}` });
       await broadcastUiState();
@@ -670,6 +710,7 @@ async function connectToHub({ reconnect = false } = {}) {
       intentionalDisconnect = true;
       state.wsStatus = "error";
       state.wsError = msg.error || "Authentication rejected";
+      setOffscreenKeepalive(false);
       addAudit({ agent: "system", tool: "auth", status: "denied", detail: state.wsError });
       await broadcastUiState();
     } else if (msg.type === "rpc_request" && state.wsStatus === "connected") {
@@ -690,6 +731,7 @@ async function connectToHub({ reconnect = false } = {}) {
     cancelConnectionWork("WebSocket transport error.");
     state.wsStatus = "error";
     state.wsError = "WebSocket transport error (check Tailscale / Hub URL).";
+    setOffscreenKeepalive(false);
     broadcastUiState();
   });
 
@@ -697,7 +739,7 @@ async function connectToHub({ reconnect = false } = {}) {
     if (ws !== socket) return; // stale socket close must not clobber a newer live socket
     ws = null;
     cancelConnectionWork("Disconnected from Pi Hub.");
-    stopOffscreenKeepalive();
+    setOffscreenKeepalive(false);
 
     if (authRejected || ev.code === 4003) {
       intentionalDisconnect = true;
@@ -736,7 +778,7 @@ async function disconnectFromHub() {
   }
   state.wsStatus = "disconnected";
   state.wsError = "";
-  await stopOffscreenKeepalive();
+  await setOffscreenKeepalive(false);
   await broadcastUiState();
 }
 
@@ -765,15 +807,61 @@ async function setPaused(nextPaused, reason = "User toggled Kill/Pause switch") 
 
 // --- Approval Queue ---
 
+async function showApprovalNotification(record) {
+  if (!chrome.notifications) return false;
+  try {
+    const contexts = await chrome.runtime.getContexts?.({
+      contextTypes: ["TAB", "POPUP", "SIDE_PANEL"],
+    });
+    if (contexts?.length) return false;
+  } catch {
+    // A failed context lookup still permits desktop approval.
+  }
+  if (!state.pendingApprovals.has(record.id)) return false;
+
+  const target = record.tool === "navigate" ? record.summary : record.domain || record.summary;
+  try {
+    // Use the callback on Chromium versions without promise-based notifications.
+    return await new Promise((resolve) => {
+      chrome.notifications.create(record.id, {
+        type: "basic",
+        iconUrl: "icons/icon128.png",
+        title: "C-Thru Pane approval required",
+        message: `${record.agentName} requests ${record.tool}\n${target}`.slice(0, 240),
+        buttons: [{ title: "Allow" }, { title: "Deny" }],
+        requireInteraction: true,
+      }, () => resolve(!chrome.runtime.lastError));
+    });
+  } catch {
+    // The approval remains available through the extension UI.
+    return false;
+  }
+}
+
+chrome.notifications?.onButtonClicked.addListener((id, buttonIndex) => {
+  if (buttonIndex !== 0 && buttonIndex !== 1) return;
+  state.pendingApprovals.get(id)?.resolve({
+    approved: buttonIndex === 0,
+    reason: buttonIndex === 0 ? "" : "Denied by user",
+  });
+});
+
+chrome.notifications?.onClosed.addListener((id) => {
+  state.pendingApprovals.get(id)?.resolve({ approved: false, reason: "Approval notification dismissed." });
+});
+
 function requestUserApproval(details, rpc) {
   rpc.check();
   // UI approval IDs are unique even if a replacement socket reuses an RPC ID.
   const record = { ...details, id: crypto.randomUUID() };
   return new Promise((resolve) => {
     const finish = (outcome) => {
+      if (!state.pendingApprovals.delete(record.id)) return;
       clearTimeout(timer);
       rpc.signal.removeEventListener("abort", abort);
-      state.pendingApprovals.delete(record.id);
+      notification.then((created) => {
+        if (created) return chrome.notifications.clear(record.id);
+      }).catch(() => {});
       broadcastUiState();
       resolve(outcome);
     };
@@ -784,6 +872,7 @@ function requestUserApproval(details, rpc) {
     );
     state.pendingApprovals.set(record.id, { record, resolve: finish });
     rpc.signal.addEventListener("abort", abort, { once: true });
+    const notification = showApprovalNotification(record);
     broadcastUiState();
   });
 }
@@ -972,7 +1061,7 @@ async function handleRpcRequest(msg, originSocket) {
         agentId,
         safetyMode: state.settings.safetyMode,
         paused: state.paused,
-        targetUrl: targetUrl === "about:blank" ? undefined : targetUrl,
+        targetUrl,
         approvedDomains: state.approvedDomains,
         extraBlockedDomains: state.settings.blockedDomains,
       });
@@ -1314,8 +1403,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
 
     switch (type) {
-      case "offscreen_keepalive":
-        if (ws && ws.readyState === WebSocket.OPEN) {
+      case "offscreen:keepalive":
+        if (!(await isOffscreenSender(sender))) {
+          sendResponse({ ok: false, error: "Invalid offscreen sender" });
+          return;
+        }
+        if (state.wsStatus === "connected" && ws?.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
         }
         sendResponse({ ok: true });
@@ -1605,10 +1698,5 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true;
 });
 
-// Initialize on service worker boot
-settingsReady.then(() => {
-  updateActionBadge();
-  if (state.settings.autoConnect && state.settings.hubUrl && state.settings.token) {
-    connectToHub();
-  }
-});
+// Initialize on worker wakes that do not emit a browser startup or install event.
+handleWorkerStartup();

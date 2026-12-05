@@ -60,6 +60,61 @@ def resolve_agent_binary(agent_or_adapter: str) -> str | None:
     return shutil.which(binary)
 
 
+WINDOWS_SHIM_SUFFIXES = (".cmd", ".bat")
+# Characters cmd.exe interprets outside double quotes. Arguments containing whitespace are
+# always double-quoted by subprocess.list2cmdline, so these are only dangerous in bare args.
+_CMD_BARE_METACHARS = frozenset("&|<>^()")
+
+
+def is_windows_cmd_shim(binary: str, *, os_name: str | None = None) -> bool:
+    """True when running on Windows and ``binary`` is a .cmd/.bat shim (e.g. npm's claude.cmd)."""
+    return (os_name or os.name) == "nt" and binary.lower().endswith(WINDOWS_SHIM_SUFFIXES)
+
+
+def _sanitize_cmd_shim_arg(arg: str) -> str:
+    """Make one argument survive cmd.exe re-parsing without changing its quoting state.
+
+    cmd.exe cannot carry newlines at all (it stops at the first one), toggles its quote
+    state on every ``"`` (list2cmdline's ``\\"`` escape does not apply to cmd), and expands
+    ``%VAR%`` even inside quotes. Those characters are rewritten to inert look-alikes so
+    the prompt still reads naturally to the agent; nothing else is touched.
+    """
+    out = arg.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ⏎ ")
+    out = out.replace('"', "”").replace("%", "％")
+    if out and not any(ch.isspace() for ch in out) and _CMD_BARE_METACHARS.intersection(out):
+        raise ValueError(
+            "Refusing to pass an unquoted argument containing cmd.exe metacharacters "
+            "through a .cmd/.bat shim."
+        )
+    return out
+
+
+def wrap_windows_cmd_shim(
+    argv: list[str],
+    *,
+    os_name: str | None = None,
+    comspec: str | None = None,
+) -> list[str]:
+    """Route Windows .cmd/.bat CLI shims through ``cmd.exe /d /s /c`` as an argv list.
+
+    CreateProcess cannot execute batch files directly; npm-installed CLIs (claude.cmd,
+    codex.cmd) need cmd.exe. The result is still an argv list for create_subprocess_exec
+    (shell=False) — never an interpolated shell string. POSIX argv and native .exe
+    binaries are returned unchanged.
+    """
+    if not argv or not is_windows_cmd_shim(argv[0], os_name=os_name):
+        return list(argv)
+    binary = argv[0]
+    if any(ch.isspace() or ch in _CMD_BARE_METACHARS or ch in '"%' for ch in binary):
+        raise ValueError(
+            f"Cannot safely launch '{binary}' through cmd.exe because its path contains spaces "
+            "or shell metacharacters. Install the CLI to a path without spaces, or install its "
+            "native .exe build."
+        )
+    shell = comspec or os.environ.get("COMSPEC") or "cmd.exe"
+    return [shell, "/d", "/s", "/c", binary, *(_sanitize_cmd_shim_arg(a) for a in argv[1:])]
+
+
 def build_prompt_with_context(
     user_message: str,
     *,
@@ -70,7 +125,9 @@ def build_prompt_with_context(
     """Attach safe browser context (device, opted-in tabs, optional picked element) to the user's message."""
     lines = [
         f"[C-Thru Pane Context: device_id={device_id}]",
-        "Use the c-thru-pane MCP tools (start with tabs_context if needed) to inspect or help with the user's opted-in browser tabs.",
+        "Use the c-thru-pane MCP tools to inspect or help with the user's opted-in browser tabs: start with "
+        "tabs_context (pass create_if_empty=true if no tabs are attached), prefer read_page/find_elements "
+        "over screenshots, and if an approval prompt times out, tell the user instead of retrying.",
     ]
     valid_tabs = [t for t in (attached_tabs or []) if isinstance(t, dict)] if isinstance(attached_tabs, list) else []
     if valid_tabs:
@@ -533,6 +590,10 @@ class AgentChatRunner:
             adapter=spec.adapter,
             profile=spec.profile,
         )
+        try:
+            argv = wrap_windows_cmd_shim(argv)
+        except ValueError as exc:
+            return str(exc)
 
         env = os.environ.copy()
         env["CTHRU_DEVICE"] = device_id

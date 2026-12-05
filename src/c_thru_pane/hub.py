@@ -28,6 +28,14 @@ from .security import (
 )
 
 
+NO_BROWSER_CONNECTED_MESSAGE = (
+    "No browser is connected to C-Thru Pane yet. Ask the user to make sure Chrome or Vivaldi "
+    "(or Brave/Edge) is open with the C-Thru Pane extension installed, then open its side panel "
+    "and click Connect (pair the browser first if it has never been paired). Once connected, call "
+    "browsers_list to confirm it is online and retry. Do not loop retrying until the user confirms."
+)
+
+
 class HubError(RuntimeError):
     """Structured error surfaced cleanly to MCP clients."""
 
@@ -380,18 +388,25 @@ class BridgeHub:
         if device_id:
             conn = self.devices.get(device_id)
             if not conn or conn.ws.closed:
-                available = ", ".join(c.device_id for c in online) or "none"
-                raise HubError(f"Browser device '{device_id}' is not connected. Online: {available}")
+                if not online:
+                    raise HubError(
+                        f"Browser device '{device_id}' is not connected. {NO_BROWSER_CONNECTED_MESSAGE}"
+                    )
+                available = ", ".join(c.device_id for c in online)
+                raise HubError(
+                    f"Browser device '{device_id}' is not connected. Online: {available}. "
+                    f"Ask the user to open that browser's C-Thru Pane side panel and click Connect, "
+                    f"or pass one of the online device_id values."
+                )
             return conn
         if not online:
-            raise HubError(
-                "No browser is connected. Open the C-Thru Pane side panel and click Connect."
-            )
+            raise HubError(NO_BROWSER_CONNECTED_MESSAGE)
         if len(online) == 1:
             return online[0]
         names = ", ".join(c.device_id for c in online)
         raise HubError(
-            f"Multiple browsers are connected ({names}). Pass device_id explicitly."
+            f"Multiple browsers are connected ({names}). Pass device_id explicitly "
+            f"(see browsers_list for labels)."
         )
 
     def is_current_socket(self, device_id: str, ws: web.WebSocketResponse) -> bool:
@@ -456,7 +471,9 @@ class BridgeHub:
             self._pending_rpcs.pop(req_id, None)
             self._audit("tool_timeout", device_id=conn.device_id, agent_id=agent_id, tool=tool)
             raise HubError(
-                f"Timed out waiting for '{tool}' on '{conn.device_id}' (approval may still be pending in browser)."
+                f"Timed out waiting for '{tool}' on '{conn.device_id}' (approval may still be pending in browser). "
+                "Do not repeat the action blindly: ask the user to answer the C-Thru Pane approval prompt, "
+                "then call tabs_context to check the current state before retrying once."
             ) from exc
         except Exception as exc:
             self._pending_rpcs.pop(req_id, None)
@@ -484,7 +501,10 @@ class BridgeHub:
 
         if tool_name == "browsers_list":
             browsers = self.list_browsers(locked_device_id=locked_device_id)
-            return [{"type": "text", "text": json.dumps({"browsers": browsers}, indent=2)}]
+            listing: dict[str, Any] = {"browsers": browsers}
+            if not browsers:
+                listing["hint"] = NO_BROWSER_CONNECTED_MESSAGE
+            return [{"type": "text", "text": json.dumps(listing, indent=2)}]
 
         requested_device = args.pop("device_id", None)
         if locked_device_id:

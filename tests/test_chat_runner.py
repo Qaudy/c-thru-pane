@@ -19,6 +19,7 @@ from c_thru_pane.chat_runner import (
     build_agent_argv,
     build_prompt_with_context,
     parse_stream_line,
+    wrap_windows_cmd_shim,
     write_scoped_mcp_config,
 )
 from c_thru_pane.config import ConfigStore
@@ -505,3 +506,71 @@ def test_serve_configures_chat_timeouts(tmp_path, monkeypatch):
         with pytest.raises(SystemExit, match="2"):
             main(["serve", "--chat-wall-timeout", "inf"])
         assert serve.await_count == 1
+
+
+@pytest.mark.parametrize("binary", [
+    r"C:\Users\me\AppData\Roaming\npm\claude.cmd",
+    r"C:\Users\me\AppData\Roaming\npm\CODEX.CMD",
+    r"C:\tools\hermes.Bat",
+])
+def test_windows_cmd_shim_wrapped_through_comspec(binary):
+    argv = [binary, "exec", "--json", "--", "open the docs tab"]
+    wrapped = wrap_windows_cmd_shim(argv, os_name="nt", comspec=r"C:\Windows\system32\cmd.exe")
+    assert wrapped == [r"C:\Windows\system32\cmd.exe", "/d", "/s", "/c", *argv]
+    assert argv[0] == binary  # input list not mutated
+
+
+def test_windows_cmd_shim_defaults_to_comspec_env(monkeypatch):
+    monkeypatch.setenv("COMSPEC", r"D:\cmd.exe")
+    assert wrap_windows_cmd_shim([r"C:\npm\claude.cmd", "-p", "hi"], os_name="nt")[:4] == [
+        r"D:\cmd.exe", "/d", "/s", "/c",
+    ]
+    monkeypatch.delenv("COMSPEC")
+    assert wrap_windows_cmd_shim([r"C:\npm\claude.cmd"], os_name="nt")[0] == "cmd.exe"
+
+
+def test_cmd_shim_wrapping_leaves_posix_and_exe_argv_untouched():
+    prompt = 'line1\nsay "hi" & echo %PATH% | more'
+    posix = build_agent_argv("claude", "/home/me/.local/bin/claude.cmd", prompt)
+    assert wrap_windows_cmd_shim(posix, os_name="posix") == posix
+    assert wrap_windows_cmd_shim(posix) == posix  # real os.name on this POSIX test host
+    native = [r"C:\Program Files\Claude\claude.exe", "-p", prompt]
+    assert wrap_windows_cmd_shim(native, os_name="nt") == native
+
+
+def test_cmd_shim_neutralizes_cmd_reparsing_hazards():
+    import subprocess
+
+    prompt = 'line1\r\nline2 say "hi" & echo %USERPROFILE% | calc'
+    wrapped = wrap_windows_cmd_shim([r"C:\npm\claude.cmd", "-p", prompt], os_name="nt", comspec="cmd.exe")
+    sent = wrapped[-1]
+    assert not any(ch in sent for ch in '\r\n"%')
+    assert "line1" in sent and "line2" in sent and "USERPROFILE" in sent
+    # Whitespace-containing args are double-quoted by list2cmdline, so & and | stay literal for cmd.exe.
+    assert subprocess.list2cmdline(wrapped).endswith(f'"{sent}"')
+
+    with pytest.raises(ValueError, match="metacharacters"):
+        wrap_windows_cmd_shim([r"C:\npm\claude.cmd", "a&calc"], os_name="nt")
+    with pytest.raises(ValueError, match="without spaces"):
+        wrap_windows_cmd_shim([r"C:\Program Files\npm\claude.cmd", "-p", "hi"], os_name="nt")
+
+
+async def test_chat_runner_spawns_cmd_shim_via_comspec_on_windows(tmp_path, monkeypatch):
+    import c_thru_pane.chat_runner as cr
+
+    runner = AgentChatRunner(ConfigStore(tmp_path))
+    ws = _FakeWS()
+    monkeypatch.setenv("COMSPEC", r"C:\Windows\system32\cmd.exe")
+    with (
+        patch.object(cr, "resolve_agent_binary", return_value=r"C:\npm\codex.cmd"),
+        patch.object(cr, "is_windows_cmd_shim", lambda b, os_name=None: b.lower().endswith(".cmd")),
+        patch.object(cr.asyncio, "create_subprocess_exec", side_effect=OSError("spawn")) as spawn,
+    ):
+        await runner.handle_chat_send("work", ws, {
+            "request_id": "r1", "agent_id": "codex", "message": "hello",
+        })
+    argv = spawn.call_args.args
+    assert list(argv[:5]) == [r"C:\Windows\system32\cmd.exe", "/d", "/s", "/c", r"C:\npm\codex.cmd"]
+    assert argv[5:8] == ("exec", "--json", "--")
+    assert "shell" not in spawn.call_args.kwargs
+    assert ws.sent[-1]["event"] == "error"

@@ -750,3 +750,73 @@ async def test_gateway_persists_authenticated_heartbeat(tmp_path, monkeypatch):
         assert (await ws.receive_json(timeout=2))["type"] == "pong"
         assert ConfigStore(tmp_path).config.devices["work"].last_seen > authenticated_at
         await ws.close()
+
+
+async def test_mcp_no_browser_connected_gives_actionable_guidance(tmp_path):
+    from c_thru_pane.hub import NO_BROWSER_CONNECTED_MESSAGE
+    from c_thru_pane.protocol import SERVER_INSTRUCTIONS
+
+    store = ConfigStore(tmp_path)
+    mcp_token = store.ensure_mcp_token()
+    hub = BridgeHub(store)
+    mcp_port = 8766
+    async with TestClient(TestServer(build_mcp_app(store, hub, port=mcp_port))) as mcp_client:
+        init = await _mcp_call(mcp_client, mcp_port, mcp_token, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {},
+        })
+        assert (await init.json())["result"]["instructions"] == SERVER_INSTRUCTIONS
+
+        for args in ({}, {"create_if_empty": True}, {"device_id": "work"}):
+            resp = await _mcp_call(mcp_client, mcp_port, mcp_token, {
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "tabs_context", "arguments": args},
+            })
+            result = (await resp.json())["result"]
+            assert result["isError"] is True
+            text = result["content"][0]["text"]
+            assert NO_BROWSER_CONNECTED_MESSAGE in text
+            assert "Chrome or Vivaldi" in text and "Connect" in text
+
+        resp = await _mcp_call(mcp_client, mcp_port, mcp_token, {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "browsers_list", "arguments": {}},
+        })
+        listing = json.loads((await resp.json())["result"]["content"][0]["text"])
+        assert listing == {"browsers": [], "hint": NO_BROWSER_CONNECTED_MESSAGE}
+
+
+async def test_unknown_device_lists_online_alternatives(tmp_path):
+    from c_thru_pane.hub import HubError
+
+    store = ConfigStore(tmp_path)
+    _, token = store.pair_device("home")
+    hub = BridgeHub(store)
+    async with TestClient(TestServer(build_ws_gateway_app(store, hub))) as ws_client:
+        ws = await ws_client.ws_connect("/ws")
+        await ws.send_json({"type": "auth", "device_id": "home", "token": token})
+        assert (await ws.receive_json())["type"] == "auth_ok"
+        with pytest.raises(HubError, match=r"'work' is not connected\. Online: home\."):
+            await hub.execute_mcp_tool("claude", "tabs_context", {"device_id": "work"})
+        await ws.close()
+
+
+def test_tool_descriptions_guide_reactive_tab_opening_and_cheap_reads():
+    from c_thru_pane.protocol import MCP_TOOLS_BY_NAME, SERVER_INSTRUCTIONS
+
+    tabs_context = MCP_TOOLS_BY_NAME["tabs_context"]
+    assert "create_if_empty=true" in tabs_context["description"]
+    assert tabs_context["inputSchema"]["properties"]["create_if_empty"]["default"] is False
+    assert "tabs_context(create_if_empty=true)" in MCP_TOOLS_BY_NAME["tabs_create"]["description"]
+
+    read_page = MCP_TOOLS_BY_NAME["read_page"]
+    assert "viewport_only=true" in read_page["description"]
+    assert "ref=" in read_page["description"]
+    assert read_page["inputSchema"]["properties"]["viewport_only"]["default"] is True
+    assert "before resorting to screenshots" in MCP_TOOLS_BY_NAME["find_elements"]["description"]
+    assert "read_page/find_elements" in MCP_TOOLS_BY_NAME["screenshot"]["description"]
+    assert "Work Strict" in MCP_TOOLS_BY_NAME["javascript_eval"]["description"]
+    assert "approval" in MCP_TOOLS_BY_NAME["navigate"]["description"]
+
+    for phrase in ("tabs_context", "create_if_empty=true", "viewport_only=true", "find_elements",
+                   "approval timeout", "Work Strict", "UNTRUSTED BROWSER DATA"):
+        assert phrase in SERVER_INSTRUCTIONS

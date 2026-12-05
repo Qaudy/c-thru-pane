@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
+import { runInNewContext } from "node:vm";
 import {
   ExtensionRateLimiter,
   checkUrlAllowed,
@@ -63,6 +64,23 @@ assert.equal(
   }).decision,
   "prompt"
 );
+
+for (const [safetyMode, targetUrl, decision] of [
+  ["home_balanced", undefined, "allow"],
+  ["home_balanced", "about:blank", "allow"],
+  ["home_balanced", "https://docs.example.com", "prompt"],
+  ["home_balanced", "chrome://newtab/", "deny"],
+  ["home_balanced", "https://vault.bitwarden.com", "deny"],
+  ["work_strict", undefined, "prompt"],
+  ["work_strict", "about:blank", "prompt"],
+  ["work_strict", "https://docs.example.com", "prompt"],
+  ["read_only", "about:blank", "deny"],
+]) {
+  assert.equal(evaluateActionPolicy({ tool: "tabs_create", safetyMode, targetUrl }).decision, decision);
+}
+assert.equal(evaluateActionPolicy({
+  tool: "tabs_create", safetyMode: "home_balanced", targetUrl: "about:blank", paused: true,
+}).decision, "deny");
 
 // 5. Work Strict mode: read auto, click prompts, js_eval & sensitive fields hard-denied
 assert.equal(
@@ -345,7 +363,7 @@ async function until(test) {
   assert.fail("Asynchronous browser action did not reach the expected state");
 }
 
-function mockBrowser({ mode = "work_strict", autoDiscardable = true, session = {} } = {}) {
+function mockBrowser({ mode = "work_strict", autoDiscardable = true, session = {}, settings = {} } = {}) {
   const calls = [];
   const tabs = new Map([
     [1, { id: 1, windowId: 1, groupId: 11, url: "https://docs.example.com/page", autoDiscardable, active: true }],
@@ -357,15 +375,22 @@ function mockBrowser({ mode = "work_strict", autoDiscardable = true, session = {
   ]);
   const api = {
     dom: { openOrClosedShadowRoot: (element) => element.shadowRoot || null },
-    action: { onClicked: event(), setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    action: {
+      onClicked: event(),
+      setBadgeText: async ({ text }) => calls.push(["badge", text]),
+      setBadgeBackgroundColor: async () => {},
+    },
     alarms: { onAlarm: event(), create() {}, clear: async () => {} },
     windows: { onFocusChanged: event(), onRemoved: event(), getAll: async () => [{ id: 1, focused: true }] },
     runtime: {
-      onMessage: event(), id: "test", getURL: (path) => `chrome-extension://test/${path}`,
+      onMessage: event(), onStartup: event(), onInstalled: event(),
+      id: "test", getURL: (path) => `chrome-extension://test/${path}`,
       sendMessage: async (message) => calls.push(["ui", message]),
     },
     storage: {
-      local: storage({ cthru_settings: { safetyMode: mode, hubUrl: "ws://127.0.0.1:8765/ws", token: "test" } }),
+      local: storage({
+        cthru_settings: { safetyMode: mode, hubUrl: "ws://127.0.0.1:8765/ws", token: "test", ...settings },
+      }),
       session: storage(session),
     },
     tabGroups: {
@@ -383,6 +408,16 @@ function mockBrowser({ mode = "work_strict", autoDiscardable = true, session = {
     },
     tabs: {
       onRemoved: event(), onUpdated: event(),
+      async create(options) {
+        calls.push(["tab:create", options]);
+        const id = Math.max(...tabs.keys()) + 1;
+        const tab = { id, groupId: -1, windowId: 1, ...options };
+        tabs.set(id, tab);
+        return { ...tab };
+      },
+      async remove(id) {
+        tabs.delete(id);
+      },
       async query(query) {
         return [...tabs.values()].filter((tab) =>
           (query.groupId === undefined || query.groupId === tab.groupId) && (!query.active || tab.active)
@@ -782,6 +817,273 @@ class MockSocket {
 }
 
 const extensionRoot = new URL("../extension/", import.meta.url);
+const manifest = JSON.parse(await readFile(new URL("manifest.json", extensionRoot), "utf8"));
+assert.ok(manifest.permissions.includes("notifications"));
+
+{
+  const messages = [];
+  const cancelled = [];
+  let tick;
+  let pagehide;
+  runInNewContext(await readFile(new URL("offscreen/offscreen.js", extensionRoot), "utf8"), {
+    chrome: { runtime: { sendMessage: async (message) => messages.push(message.type) } },
+    setInterval(callback, interval) {
+      assert.equal(interval, 25_000);
+      tick = callback;
+      return 7;
+    },
+    clearInterval(id) {
+      cancelled.push(id);
+      tick = undefined;
+    },
+    window: { addEventListener(type, callback) {
+      assert.equal(type, "pagehide");
+      pagehide = callback;
+    } },
+  });
+  assert.deepEqual(messages, []);
+  tick();
+  tick();
+  assert.deepEqual(messages, ["offscreen:keepalive", "offscreen:keepalive"]);
+  pagehide();
+  assert.deepEqual(cancelled, [7]);
+  assert.equal(tick, undefined);
+}
+
+// Each lifecycle event can connect independently and honors all connection settings.
+for (const [name, settings, shouldConnect] of [
+  ["onStartup", { autoConnect: true }, true],
+  ["onInstalled", { autoConnect: true }, true],
+  ["onStartup", { autoConnect: false }, false],
+  ["onInstalled", { autoConnect: true, hubUrl: "" }, false],
+  ["onStartup", { autoConnect: true, token: "" }, false],
+]) {
+  const { api, calls } = mockBrowser({ settings: { ...settings, autoConnect: false } });
+  const before = MockSocket.instances.length;
+  await import(`../extension/background/service_worker.js?lifecycle=${name}-${JSON.stringify(settings)}`);
+  await until(() => calls.some(([kind]) => kind === "badge"));
+  const send = (message) => new Promise((resolve) => {
+    api.runtime.onMessage.emit(message, { id: "test", url: api.runtime.getURL("sidepanel/sidepanel.html") }, resolve);
+  });
+  assert.equal((await send({ type: "ui:save_settings", settings: { autoConnect: settings.autoConnect } })).ok, true);
+  calls.length = 0;
+  await api.runtime[name].emit({ reason: "install" });
+  assert.ok(calls.some(([kind]) => kind === "badge"));
+  assert.equal(MockSocket.instances.length - before, Number(shouldConnect), name);
+  await send({ type: "ui:disconnect" });
+}
+
+{
+  const { api, calls } = mockBrowser({
+    mode: "home_balanced",
+    session: { cthru_owned_groups_v2: { claude: [11] } },
+    settings: { autoConnect: true },
+  });
+  const settingsGate = deferred();
+  const readSettings = api.storage.local.get;
+  api.storage.local.get = async (keys) => {
+    await settingsGate.promise;
+    return readSettings(keys);
+  };
+  const snapshotGate = deferred();
+  const queryTabs = api.tabs.query;
+  api.tabs.query = async (query) => {
+    await snapshotGate.promise;
+    return queryTabs(query);
+  };
+  const offscreenUrl = api.runtime.getURL("offscreen/offscreen.html");
+  const offscreenContext = { contextType: "OFFSCREEN_DOCUMENT", documentUrl: offscreenUrl, documentId: "offscreen" };
+  let offscreenOpen = false;
+  let offscreenGate;
+  let uiContext;
+  let notificationGate;
+  const notifications = new Map();
+  api.runtime.getContexts = async ({ contextTypes, documentUrls, documentIds }) =>
+    [uiContext, offscreenOpen ? offscreenContext : undefined].filter((context) =>
+      context && contextTypes.includes(context.contextType) &&
+      (!documentUrls || documentUrls.includes(context.documentUrl)) &&
+      (!documentIds || documentIds.includes(context.documentId)));
+  api.offscreen = {
+    async createDocument({ url }) {
+      assert.equal(api.runtime.getURL(url), offscreenUrl);
+      calls.push(["offscreen:create"]);
+      if (offscreenGate) await offscreenGate.promise;
+      assert.equal(offscreenOpen, false);
+      offscreenOpen = true;
+    },
+    async closeDocument() {
+      assert.equal(offscreenOpen, true);
+      calls.push(["offscreen:close"]);
+      offscreenOpen = false;
+    },
+  };
+  api.notifications = {
+    onButtonClicked: event(),
+    onClosed: event(),
+    async create(id, options, callback) {
+      calls.push(["notification:create", id, options]);
+      if (notificationGate) await notificationGate.promise;
+      notifications.set(id, options);
+      callback(id);
+    },
+    async clear(id) {
+      calls.push(["notification:clear", id]);
+      if (notifications.delete(id)) await this.onClosed.emit(id, false);
+    },
+  };
+  const before = MockSocket.instances.length;
+  await import("../extension/background/service_worker.js?lifecycle=concurrent");
+  const startup = api.runtime.onStartup.emit();
+  const install = api.runtime.onInstalled.emit({ reason: "install" });
+  assert.deepEqual(calls, []);
+  settingsGate.resolve();
+  await until(() => calls.filter(([kind]) => kind === "badge").length === 4);
+  assert.equal(MockSocket.instances.length, before);
+  snapshotGate.resolve();
+  await Promise.all([startup, install]);
+  const socket = await until(() => MockSocket.instances[before]);
+  assert.equal(MockSocket.instances.length, before + 1);
+  await socket.message({ type: "auth_ok", device_id: "test" });
+  assert.equal(offscreenOpen, true);
+  assert.equal(calls.filter(([kind]) => kind === "offscreen:create").length, 1);
+
+  const uiSender = { id: "test", url: api.runtime.getURL("sidepanel/sidepanel.html") };
+  const offscreenSender = { id: "test", url: offscreenUrl, documentId: "offscreen" };
+  const send = (message, sender = uiSender) => new Promise((resolve) => {
+    api.runtime.onMessage.emit(message, sender, resolve);
+  });
+  const heartbeat = (sender) => send({ type: "offscreen:keepalive" }, sender);
+  const pingCount = () => socket.sent.filter((msg) => msg.type === "ping").length;
+  for (const sender of [
+    uiSender,
+    { ...offscreenSender, id: "other-extension" },
+    { ...offscreenSender, url: "https://example.com", tab: { id: 1 } },
+    { ...offscreenSender, tab: { id: 1 } },
+    { ...offscreenSender, documentId: "other-document" },
+  ]) {
+    assert.equal((await heartbeat(sender)).ok, false);
+  }
+  assert.equal((await send({ type: "offscreen_keepalive" }, offscreenSender)).ok, false);
+  assert.equal(pingCount(), 0);
+  assert.deepEqual(await heartbeat(offscreenSender), { ok: true });
+  assert.equal(pingCount(), 1);
+
+  const request = (id, tool, params = {}, agent_id = "claude") =>
+    socket.message({ type: "rpc_request", id, agent_id, tool, params });
+  const result = (id) => until(() => socket.sent.find((msg) => msg.type === "rpc_result" && msg.id === id));
+  const pending = () => until(() => calls.findLast(([kind, msg]) =>
+    kind === "ui" && msg.state?.pendingApprovals.length)?.[1].state.pendingApprovals.at(-1));
+  const approveInUi = (id) => send({ type: "ui:approval_response", id, approved: true });
+  const tabCreations = () => calls.filter(([kind]) => kind === "tab:create").map(([, options]) => options);
+
+  calls.length = 0;
+  await request("initial-tab", "tabs_context", { create_if_empty: true }, "hermes");
+  const initial = await result("initial-tab");
+  assert.equal(initial.ok, true);
+  assert.equal(initial.result.tabs.length, 1);
+  assert.equal(initial.result.tabs[0].url, "about:blank");
+  await request("existing-tab", "tabs_context", { create_if_empty: true }, "hermes");
+  assert.deepEqual((await result("existing-tab")).result, initial.result);
+  await request("blank-tab", "tabs_create", { url: "about:blank" });
+  assert.equal((await result("blank-tab")).ok, true);
+  assert.deepEqual(tabCreations(), [
+    { url: "about:blank", active: false },
+    { url: "about:blank", active: false },
+  ]);
+  assert.equal(calls.some(([kind, msg]) => kind === "ui" && msg.state?.pendingApprovals.length), false);
+
+  const externalUrl = "https://example.org/path";
+  for (const type of ["TAB", "POPUP", "SIDE_PANEL"]) {
+    calls.length = 0;
+    uiContext = { contextType: type, documentUrl: uiSender.url };
+    await request(type, "tabs_create", { url: externalUrl });
+    const record = await pending();
+    assert.deepEqual(tabCreations(), []);
+    assert.equal(calls.some(([kind]) => kind === "notification:create"), false);
+    await approveInUi(record.id);
+    assert.equal((await result(type)).ok, true);
+  }
+  uiContext = undefined;
+  await send({ type: "ui:save_settings", settings: { safetyMode: "work_strict" } });
+
+  for (const outcome of ["allow", "deny", "close", "ui", "timeout", "cancel", "late-create"]) {
+    calls.length = 0;
+    if (outcome === "late-create") notificationGate = deferred();
+    const realSetTimeout = globalThis.setTimeout;
+    let expireApproval;
+    if (outcome === "timeout") {
+      globalThis.setTimeout = (fn, ms, ...args) => {
+        if (ms === 110_000) expireApproval = fn;
+        return realSetTimeout(fn, ms, ...args);
+      };
+    }
+    const lookupContexts = api.runtime.getContexts;
+    if (outcome === "deny") delete api.runtime.getContexts;
+    try {
+      const url = outcome === "allow" ? externalUrl : "about:blank";
+      await request(outcome, "tabs_create", { url });
+      const [, id, options] = await until(() => calls.find(([kind]) => kind === "notification:create"));
+      assert.equal((await pending()).id, id);
+      assert.match(options.title, /approval required/i);
+      assert.match(options.message, outcome === "allow" ? /example\.org/ : /about:blank/);
+      assert.equal(options.requireInteraction, true);
+      assert.deepEqual(options.buttons, [{ title: "Allow" }, { title: "Deny" }]);
+      assert.deepEqual(tabCreations(), []);
+      await api.notifications.onButtonClicked.emit("unrelated-id", 0);
+      await api.notifications.onButtonClicked.emit(id, 9);
+      if (outcome === "allow" || outcome === "deny") {
+        await api.notifications.onButtonClicked.emit(id, outcome === "allow" ? 0 : 1);
+      } else if (outcome === "close") {
+        await api.notifications.onClosed.emit(id, true);
+      } else if (outcome === "ui") {
+        await approveInUi(id);
+      } else if (outcome === "timeout") {
+        expireApproval();
+      } else {
+        await send({ type: "ui:clear_approved_domains" });
+      }
+      const response = await result(outcome);
+      assert.equal(response.ok, outcome === "allow" || outcome === "ui");
+      if (outcome === "close") assert.match(response.error, /dismissed/);
+      if (outcome === "timeout") assert.match(response.error, /approval timed out/i);
+      if (notificationGate) {
+        assert.equal(calls.some(([kind]) => kind === "notification:clear"), false);
+        notificationGate.resolve();
+      }
+      await until(() => calls.some(([kind, clearedId]) => kind === "notification:clear" && clearedId === id));
+      assert.equal(notifications.has(id), false);
+      await api.notifications.onButtonClicked.emit(id, 0);
+      assert.deepEqual((await send({ type: "ui:get_state" })).state.pendingApprovals, []);
+      assert.equal(tabCreations().length, Number(response.ok));
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      api.runtime.getContexts = lookupContexts;
+      notificationGate?.resolve();
+      notificationGate = undefined;
+    }
+  }
+
+  socket.close(1006, "Connection lost");
+  await until(() => !offscreenOpen);
+  assert.equal((await heartbeat(offscreenSender)).ok, false);
+  assert.equal(pingCount(), 1);
+
+  // Disconnect while the offscreen document is still being created.
+  offscreenGate = deferred();
+  calls.length = 0;
+  assert.equal((await send({ type: "ui:connect" })).ok, true);
+  const reconnectingSocket = MockSocket.instances.at(-1);
+  assert.notEqual(reconnectingSocket, socket);
+  const auth = reconnectingSocket.message({ type: "auth_ok", device_id: "test" });
+  await until(() => calls.some(([kind]) => kind === "offscreen:create"));
+  const disconnect = send({ type: "ui:disconnect" });
+  offscreenGate.resolve();
+  await auth;
+  assert.equal((await disconnect).ok, true);
+  assert.equal(offscreenOpen, false);
+  assert.equal(calls.filter(([kind]) => kind === "offscreen:close").length, 1);
+}
+
 for (const path of await readdir(extensionRoot, { recursive: true })) {
   if (!path.endsWith(".js")) continue;
   const source = await readFile(new URL(path, extensionRoot), "utf8");

@@ -220,8 +220,10 @@ export function evaluateActionPolicy({
     }
   }
 
+  const createsBlankTab = tool === "tabs_create" && (!targetUrl || targetUrl === "about:blank");
+
   // Check target URL for navigate / tabs_create
-  if ((tool === "navigate" || tool === "tabs_create") && targetUrl) {
+  if ((tool === "navigate" || tool === "tabs_create") && targetUrl && !createsBlankTab) {
     const low = String(targetUrl).toLowerCase();
     if (!["back", "forward", "reload"].includes(low)) {
       const targetCheck = checkUrlAllowed(targetUrl, extraBlockedDomains);
@@ -272,6 +274,10 @@ export function evaluateActionPolicy({
       reason: "Target looks like a password, OTP, or payment field.",
       risk: "high",
     };
+  }
+
+  if (safetyMode === "home_balanced" && createsBlankTab) {
+    return { decision: "allow", reason: "Blank background tab allowed in Home Balanced mode.", risk: "low" };
   }
 
   // History navigation (back/forward) can cross origins or hit blocked domains -> always prompt
