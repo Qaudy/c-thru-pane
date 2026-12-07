@@ -93,7 +93,22 @@
     <main class="view-container">
       <!-- View 1: Chat Workspace (Default) -->
       <section id="view-chat" class="view active" aria-label="Chat Workspace">
-        <div id="chatMessages" class="chat-messages"></div>
+        <div class="chat-canvas-wrap">
+          <div id="chatMessages" class="chat-messages"></div>
+          <button
+            id="scrollToBottomBtn"
+            class="scroll-bottom-btn"
+            type="button"
+            aria-label="Scroll to bottom"
+            title="Scroll to bottom"
+            tabindex="-1"
+          >
+            <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <polyline points="19 12 12 19 5 12"></polyline>
+            </svg>
+          </button>
+        </div>
 
         <!-- Floating Approval Sheet (rendered only when pending) -->
         <section
@@ -389,7 +404,10 @@
     <div id="agentPopover" class="agent-popover hidden" role="listbox" aria-label="Select Agent">
       <div class="popover-header">
         <span>Agents</span>
-        <span id="agentPopoverCount" class="popover-count">4</span>
+        <span class="popover-header-right">
+          <kbd id="agentShortcutHint" class="kbd-hint">Ctrl K</kbd>
+          <span id="agentPopoverCount" class="popover-count">4</span>
+        </span>
       </div>
       <div id="agentPopoverList" class="popover-list"></div>
     </div>

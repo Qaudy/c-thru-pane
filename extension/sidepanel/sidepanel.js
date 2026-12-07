@@ -65,8 +65,16 @@ let lastRenderedApprovalId = null;
 let lastAttachedAgentId = null;
 let lastAttachedTabIds = new Set();
 let popoverOpen = false;
+let popoverHighlightIndex = -1;
+let userScrolledUp = false;
 
-/** @type {Map<string, { requestId: string, agentId: string, entry: {role:string, text:string, tools:string[]}, bodyEl: HTMLElement|null, toolsEl: HTMLElement|null, streamingEl: HTMLElement|null }>} */
+const IS_MAC =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+
+const copyBtnTimers = new WeakMap();
+
+/** @type {Map<string, { requestId: string, agentId: string, entry: {role:string, text:string, tools:string[]}, bodyEl: HTMLElement|null, copyBtnEl: HTMLElement|null, toolsEl: HTMLElement|null, disclosureEl: HTMLElement|null, summaryLabelEl: HTMLElement|null, workingEl: HTMLElement|null, workingTextEl: HTMLElement|null, renderRafId: number|null }>} */
 const activeStreamsByAgent = new Map();
 
 /** @type {Map<string, Array<{role:string, text:string, tools?:string[]}>>} */
@@ -158,11 +166,285 @@ function createSvgIcon(name, size = 14) {
       add("line", { x1: 2, y1: 12, x2: 5, y2: 12 });
       add("line", { x1: 19, y1: 12, x2: 22, y2: 12 });
       break;
+    case "copy":
+      add("rect", { x: 9, y: 9, width: 13, height: 13, rx: 2, ry: 2 });
+      add("path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" });
+      break;
     default:
       add("circle", { cx: 12, cy: 12, r: 8 });
       break;
   }
   return svg;
+}
+
+// --- Safe Clipboard & Editorial Markdown Renderer (strict DOM creation) ---
+
+async function copyTextToClipboard(text) {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to legacy textarea copy
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
+function setCopyButtonContent(btn, iconName, labelText) {
+  btn.replaceChildren();
+  btn.appendChild(createSvgIcon(iconName, 12));
+  if (labelText) {
+    const lbl = document.createElement("span");
+    lbl.textContent = labelText;
+    btn.appendChild(lbl);
+  }
+}
+
+async function handleCopyClick(btn, text, idleLabel) {
+  const ok = await copyTextToClipboard(text);
+  if (!ok) return;
+  btn.classList.add("copied");
+  setCopyButtonContent(btn, "check", "Copied");
+  const prev = copyBtnTimers.get(btn);
+  if (prev) clearTimeout(prev);
+  copyBtnTimers.set(
+    btn,
+    setTimeout(() => {
+      copyBtnTimers.delete(btn);
+      btn.classList.remove("copied");
+      setCopyButtonContent(btn, "copy", idleLabel);
+    }, 1500)
+  );
+}
+
+function renderInlineMarkdown(parent, text) {
+  if (!text) return;
+  const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+?\*\*|\*[^*\n]+?\*)/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parent.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+    }
+    const token = match[0];
+    if (token.startsWith("`") && token.endsWith("`") && token.length >= 2) {
+      const code = document.createElement("code");
+      code.className = "md-inline-code";
+      code.textContent = token.slice(1, -1);
+      parent.appendChild(code);
+    } else if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
+      const strong = document.createElement("strong");
+      strong.textContent = token.slice(2, -2);
+      parent.appendChild(strong);
+    } else if (
+      token.startsWith("*") &&
+      token.endsWith("*") &&
+      token.length > 2 &&
+      !token.startsWith("* ") &&
+      !token.endsWith(" *")
+    ) {
+      const em = document.createElement("em");
+      em.textContent = token.slice(1, -1);
+      parent.appendChild(em);
+    } else {
+      parent.appendChild(document.createTextNode(token));
+    }
+    lastIndex = tokenRe.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    parent.appendChild(document.createTextNode(text.slice(lastIndex)));
+  }
+}
+
+function buildCodeBlockElement(lang, codeText) {
+  const wrap = document.createElement("div");
+  wrap.className = "md-code-block";
+
+  const header = document.createElement("div");
+  header.className = "md-code-header";
+
+  const langEl = document.createElement("span");
+  langEl.className = "md-code-lang";
+  langEl.textContent = (lang || "").trim() || "code";
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "md-code-copy";
+  copyBtn.setAttribute("aria-label", "Copy code");
+  setCopyButtonContent(copyBtn, "copy", "Copy");
+  copyBtn.addEventListener("click", () => {
+    handleCopyClick(copyBtn, codeText, "Copy");
+  });
+
+  header.append(langEl, copyBtn);
+
+  const pre = document.createElement("pre");
+  pre.className = "md-code-pre";
+  const code = document.createElement("code");
+  code.textContent = codeText;
+  pre.appendChild(code);
+
+  wrap.append(header, pre);
+  return wrap;
+}
+
+function renderMarkdownInto(containerEl, rawText) {
+  const text = String(rawText || "").replace(/\r\n?/g, "\n");
+  if (!text) {
+    containerEl.replaceChildren();
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  const lines = text.split("\n");
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Fenced code block (supports unclosed fences cleanly during streaming)
+    const fenceMatch = line.match(/^\s*```([^\n`]*)$/);
+    if (fenceMatch) {
+      const lang = fenceMatch[1].trim();
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length && /^\s*```\s*$/.test(lines[i])) {
+        i++;
+      }
+      frag.appendChild(buildCodeBlockElement(lang, codeLines.join("\n")));
+      continue;
+    }
+
+    // Blank line
+    if (/^\s*$/.test(line)) {
+      i++;
+      continue;
+    }
+
+    // Heading (#, ##, ###)
+    const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const tag = level === 1 ? "h3" : level === 2 ? "h4" : "h5";
+      const hEl = document.createElement(tag);
+      hEl.className = `md-h${level}`;
+      renderInlineMarkdown(hEl, headingMatch[2].trim());
+      frag.appendChild(hEl);
+      i++;
+      continue;
+    }
+
+    // Unordered list
+    if (/^\s*[-*•]\s+/.test(line)) {
+      const ul = document.createElement("ul");
+      ul.className = "md-list";
+      while (i < lines.length) {
+        const m = lines[i].match(/^\s*[-*•]\s+(.*)$/);
+        if (!m) break;
+        const li = document.createElement("li");
+        renderInlineMarkdown(li, m[1]);
+        ul.appendChild(li);
+        i++;
+      }
+      frag.appendChild(ul);
+      continue;
+    }
+
+    // Ordered list
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = document.createElement("ol");
+      ol.className = "md-list";
+      while (i < lines.length) {
+        const m = lines[i].match(/^\s*\d+\.\s+(.*)$/);
+        if (!m) break;
+        const li = document.createElement("li");
+        renderInlineMarkdown(li, m[1]);
+        ol.appendChild(li);
+        i++;
+      }
+      frag.appendChild(ol);
+      continue;
+    }
+
+    // Paragraph (consecutive plain lines until blank line or next block)
+    const paraLines = [];
+    while (
+      i < lines.length &&
+      !/^\s*$/.test(lines[i]) &&
+      !/^\s*```/.test(lines[i]) &&
+      !/^#{1,3}\s+/.test(lines[i]) &&
+      !/^\s*[-*•]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    if (paraLines.length > 0) {
+      const p = document.createElement("p");
+      p.className = "md-p";
+      paraLines.forEach((pLine, idx) => {
+        if (idx > 0) p.appendChild(document.createElement("br"));
+        renderInlineMarkdown(p, pLine);
+      });
+      frag.appendChild(p);
+    }
+  }
+
+  containerEl.replaceChildren(frag);
+}
+
+// --- Smart Scroll-to-Bottom ---
+
+function isChatNearBottom(box) {
+  if (!box) return true;
+  return box.scrollHeight - box.scrollTop - box.clientHeight <= 48;
+}
+
+function updateScrollBottomBtn() {
+  const box = $("chatMessages");
+  const btn = $("scrollToBottomBtn");
+  if (!box || !btn) return;
+  const hasMessages = getAgentHistory(selectedAgent).length > 0;
+  const canScroll = box.scrollHeight > box.clientHeight + 48;
+  const shouldShow = hasMessages && canScroll && userScrolledUp;
+  btn.classList.toggle("visible", shouldShow);
+  btn.tabIndex = shouldShow ? 0 : -1;
+}
+
+function scrollChatToBottom({ force = false, smooth = false } = {}) {
+  const box = $("chatMessages");
+  if (!box) return;
+  if (!force && userScrolledUp) {
+    updateScrollBottomBtn();
+    return;
+  }
+  userScrolledUp = false;
+  if (smooth) {
+    box.scrollTo({ top: box.scrollHeight, behavior: "smooth" });
+  } else {
+    box.scrollTop = box.scrollHeight;
+  }
+  updateScrollBottomBtn();
 }
 
 function setAgentTheme(agentId) {
@@ -252,14 +534,43 @@ function positionAgentPopover() {
   pop.style.top = `${Math.round(top)}px`;
 }
 
+function updatePopoverHighlight(shouldScroll = true) {
+  const listEl = $("agentPopoverList");
+  const pop = $("agentPopover");
+  if (!listEl || !pop) return;
+  const items = listEl.children;
+  if (items.length === 0) {
+    popoverHighlightIndex = -1;
+    pop.removeAttribute("aria-activedescendant");
+    return;
+  }
+  if (popoverHighlightIndex < 0 || popoverHighlightIndex >= items.length) {
+    popoverHighlightIndex = 0;
+  }
+  for (let i = 0; i < items.length; i++) {
+    const active = i === popoverHighlightIndex;
+    items[i].classList.toggle("highlighted", active);
+    if (active) {
+      pop.setAttribute("aria-activedescendant", items[i].id);
+      if (shouldScroll) {
+        items[i].scrollIntoView({ block: "nearest" });
+      }
+    }
+  }
+}
+
 function openAgentPopover() {
   const pop = $("agentPopover");
   const btn = $("agentSwitcherBtn");
+  const agents = getAgentsList();
+  const selIdx = agents.findIndex((a) => a.id === selectedAgent);
+  popoverHighlightIndex = selIdx >= 0 ? selIdx : 0;
+  popoverOpen = true;
   renderAgentPopoverList();
   pop.classList.remove("hidden");
   btn.setAttribute("aria-expanded", "true");
-  popoverOpen = true;
   positionAgentPopover();
+  updatePopoverHighlight(true);
 }
 
 function closeAgentPopover() {
@@ -267,8 +578,10 @@ function closeAgentPopover() {
   const pop = $("agentPopover");
   const btn = $("agentSwitcherBtn");
   pop.classList.add("hidden");
+  pop.removeAttribute("aria-activedescendant");
   btn.setAttribute("aria-expanded", "false");
   popoverOpen = false;
+  popoverHighlightIndex = -1;
 }
 
 function toggleAgentPopover() {
@@ -278,6 +591,7 @@ function toggleAgentPopover() {
 
 function selectAgent(agentId) {
   selectedAgent = agentId;
+  userScrolledUp = false;
   chrome.storage.local.set({ cthru_selected_agent: selectedAgent }).catch(() => {});
   setAgentTheme(selectedAgent);
   closeAgentPopover();
@@ -450,13 +764,15 @@ function renderAgentPopoverList() {
   const attached = currentState?.attachedTabs || {};
   $("agentPopoverCount").textContent = String(agents.length);
 
-  for (const agent of agents) {
+  agents.forEach((agent, idx) => {
     const isSelected = agent.id === selectedAgent;
+    const isHighlighted = popoverOpen && idx === popoverHighlightIndex;
     const count = (attached[agent.id] || []).length;
 
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = `agent-option${isSelected ? " selected" : ""}`;
+    btn.id = `agent-opt-${idx}`;
+    btn.className = `agent-option${isSelected ? " selected" : ""}${isHighlighted ? " highlighted" : ""}`;
     btn.setAttribute("role", "option");
     btn.setAttribute("aria-selected", String(isSelected));
 
@@ -499,9 +815,13 @@ function renderAgentPopoverList() {
     }
 
     btn.append(left, right);
+    btn.addEventListener("mouseenter", () => {
+      popoverHighlightIndex = idx;
+      updatePopoverHighlight(false);
+    });
     btn.addEventListener("click", () => selectAgent(agent.id));
     listEl.appendChild(btn);
-  }
+  });
 }
 
 function renderApprovals() {
@@ -756,6 +1076,62 @@ function updateToolDisclosure(disclosureEl, summaryLabelEl, tools, isStreaming) 
   }
 }
 
+function renderToolTimeline(toolsEl, tools, isStreaming) {
+  if (!toolsEl) return;
+  toolsEl.replaceChildren();
+  for (let i = 0; i < tools.length; i++) {
+    const isActive = Boolean(isStreaming && i === tools.length - 1);
+    const step = document.createElement("div");
+    step.className = isActive ? "tool-step active" : "tool-step";
+
+    const node = document.createElement("span");
+    node.className = "tool-step-node";
+    if (isActive) {
+      const spin = createSvgIcon("spinner", 11);
+      spin.classList.add("working-spinner");
+      node.appendChild(spin);
+    } else {
+      node.appendChild(createSvgIcon("check", 11));
+    }
+
+    const label = document.createElement("span");
+    label.className = "tool-step-label";
+    label.textContent = formatToolStep(tools[i]);
+
+    step.append(node, label);
+    toolsEl.appendChild(step);
+  }
+}
+
+function scheduleStreamBodyRender(stream) {
+  if (!stream || stream.renderRafId != null) return;
+  stream.renderRafId = requestAnimationFrame(() => {
+    stream.renderRafId = null;
+    if (selectedAgent === stream.agentId && stream.bodyEl) {
+      renderMarkdownInto(stream.bodyEl, stream.entry.text);
+      if (stream.copyBtnEl) {
+        stream.copyBtnEl.classList.toggle("hidden", !stream.entry.text.trim());
+      }
+      scrollChatToBottom({ force: false });
+    }
+  });
+}
+
+function flushStreamBodyRender(stream) {
+  if (!stream) return;
+  if (stream.renderRafId != null) {
+    cancelAnimationFrame(stream.renderRafId);
+    stream.renderRafId = null;
+  }
+  if (selectedAgent === stream.agentId && stream.bodyEl) {
+    renderMarkdownInto(stream.bodyEl, stream.entry.text);
+    if (stream.copyBtnEl) {
+      stream.copyBtnEl.classList.toggle("hidden", !stream.entry.text.trim());
+    }
+    scrollChatToBottom({ force: false });
+  }
+}
+
 function appendChatDom(entry, isStreaming = false) {
   const box = $("chatMessages");
   const meta = getAgentMeta(selectedAgent);
@@ -767,20 +1143,38 @@ function appendChatDom(entry, isStreaming = false) {
 
   let workingEl = null;
   let workingTextEl = null;
+  let copyBtnEl = null;
 
   if (entry.role !== "user") {
     const header = document.createElement("div");
     header.className = "msg-header";
 
+    const headerLeft = document.createElement("div");
+    headerLeft.className = "msg-header-left";
+
     if (entry.role === "assistant") {
       const dot = document.createElement("span");
       dot.className = "agent-dot";
-      header.appendChild(dot);
+      headerLeft.appendChild(dot);
     }
 
     const roleEl = document.createElement("span");
     roleEl.textContent = entry.role === "error" ? "Notice" : meta.name;
-    header.appendChild(roleEl);
+    headerLeft.appendChild(roleEl);
+    header.appendChild(headerLeft);
+
+    if (entry.role === "assistant") {
+      copyBtnEl = document.createElement("button");
+      copyBtnEl.type = "button";
+      copyBtnEl.className = `msg-copy-btn${!(entry.text || "").trim() ? " hidden" : ""}`;
+      copyBtnEl.setAttribute("aria-label", "Copy reply");
+      copyBtnEl.title = "Copy reply";
+      setCopyButtonContent(copyBtnEl, "copy", "");
+      copyBtnEl.addEventListener("click", () => {
+        handleCopyClick(copyBtnEl, entry.text || "", "");
+      });
+      header.appendChild(copyBtnEl);
+    }
 
     msgEl.appendChild(header);
   }
@@ -797,8 +1191,13 @@ function appendChatDom(entry, isStreaming = false) {
   }
 
   const bodyEl = document.createElement("div");
-  bodyEl.className = "msg-body";
-  bodyEl.textContent = entry.text || "";
+  if (entry.role === "assistant") {
+    bodyEl.className = "msg-body md-body";
+    renderMarkdownInto(bodyEl, entry.text || "");
+  } else {
+    bodyEl.className = "msg-body";
+    bodyEl.textContent = entry.text || "";
+  }
 
   // Collapsible steps disclosure (collapsed by default)
   const disclosureEl = document.createElement("details");
@@ -814,12 +1213,7 @@ function appendChatDom(entry, isStreaming = false) {
   const toolsEl = document.createElement("div");
   toolsEl.className = "tool-list";
   const tools = entry.tools || [];
-  for (const t of tools) {
-    const step = document.createElement("div");
-    step.className = "tool-step";
-    step.textContent = formatToolStep(t);
-    toolsEl.appendChild(step);
-  }
+  renderToolTimeline(toolsEl, tools, isStreaming);
   disclosureEl.append(summaryEl, toolsEl);
   updateToolDisclosure(disclosureEl, summaryLabelEl, tools, isStreaming);
 
@@ -840,8 +1234,7 @@ function appendChatDom(entry, isStreaming = false) {
   }
 
   box.appendChild(msgEl);
-  box.scrollTop = box.scrollHeight;
-  return { msgEl, bodyEl, toolsEl, disclosureEl, summaryLabelEl, workingEl, workingTextEl };
+  return { msgEl, bodyEl, copyBtnEl, toolsEl, disclosureEl, summaryLabelEl, workingEl, workingTextEl };
 }
 
 function renderChatEmptyState(box) {
@@ -934,6 +1327,7 @@ function renderChat() {
   const activeStream = activeStreamsByAgent.get(selectedAgent);
   if (activeStream) {
     activeStream.bodyEl = null;
+    activeStream.copyBtnEl = null;
     activeStream.toolsEl = null;
     activeStream.disclosureEl = null;
     activeStream.summaryLabelEl = null;
@@ -942,7 +1336,9 @@ function renderChat() {
   }
 
   if (entries.length === 0) {
+    userScrolledUp = false;
     renderChatEmptyState(box);
+    updateScrollBottomBtn();
     return;
   }
 
@@ -951,6 +1347,7 @@ function renderChat() {
     const refs = appendChatDom(e, isStreamEntry);
     if (isStreamEntry) {
       activeStream.bodyEl = refs.bodyEl;
+      activeStream.copyBtnEl = refs.copyBtnEl;
       activeStream.toolsEl = refs.toolsEl;
       activeStream.disclosureEl = refs.disclosureEl;
       activeStream.summaryLabelEl = refs.summaryLabelEl;
@@ -958,6 +1355,7 @@ function renderChat() {
       activeStream.workingTextEl = refs.workingTextEl;
     }
   }
+  scrollChatToBottom({ force: !userScrolledUp });
 }
 
 function renderAudit() {
@@ -1309,10 +1707,44 @@ document.addEventListener("click", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && popoverOpen) {
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    toggleAgentPopover();
+    return;
+  }
+  if (!popoverOpen) return;
+  const agents = getAgentsList();
+  if (e.key === "Escape") {
+    e.preventDefault();
     closeAgentPopover();
     $("agentSwitcherBtn").focus();
+  } else if (e.key === "ArrowDown") {
+    e.preventDefault();
+    if (agents.length > 0) {
+      popoverHighlightIndex = (popoverHighlightIndex + 1) % agents.length;
+      updatePopoverHighlight(true);
+    }
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    if (agents.length > 0) {
+      popoverHighlightIndex = (popoverHighlightIndex - 1 + agents.length) % agents.length;
+      updatePopoverHighlight(true);
+    }
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    if (popoverHighlightIndex >= 0 && popoverHighlightIndex < agents.length) {
+      selectAgent(agents[popoverHighlightIndex].id);
+    }
   }
+});
+
+$("chatMessages").addEventListener("scroll", () => {
+  userScrolledUp = !isChatNearBottom($("chatMessages"));
+  updateScrollBottomBtn();
+});
+
+$("scrollToBottomBtn").addEventListener("click", () => {
+  scrollChatToBottom({ force: true, smooth: true });
 });
 
 window.addEventListener("resize", () => {
@@ -1426,12 +1858,15 @@ $("chatForm").addEventListener("submit", async (e) => {
     agentId: agentForTurn,
     entry: assistantEntry,
     bodyEl: null,
+    copyBtnEl: null,
     toolsEl: null,
     disclosureEl: null,
     summaryLabelEl: null,
     workingEl: null,
     workingTextEl: null,
+    renderRafId: null,
   });
+  userScrolledUp = false;
   renderChat();
   updateChatComposerControls();
 
@@ -1465,7 +1900,11 @@ $("cancelChatBtn").addEventListener("click", () => {
   const stream = activeStreamsByAgent.get(selectedAgent);
   if (stream) {
     sendBg({ type: "ui:chat_cancel", sessionId: stream.requestId, agentId: selectedAgent });
+    flushStreamBodyRender(stream);
     if (stream.workingEl) stream.workingEl.remove();
+    if (stream.toolsEl) {
+      renderToolTimeline(stream.toolsEl, stream.entry.tools, false);
+    }
     if (stream.disclosureEl && stream.summaryLabelEl) {
       updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, false);
     }
@@ -1477,9 +1916,11 @@ $("cancelChatBtn").addEventListener("click", () => {
 $("resetChatBtn").addEventListener("click", () => {
   const stream = activeStreamsByAgent.get(selectedAgent);
   if (stream) {
+    if (stream.renderRafId != null) cancelAnimationFrame(stream.renderRafId);
     sendBg({ type: "ui:chat_cancel", sessionId: stream.requestId, agentId: selectedAgent });
     activeStreamsByAgent.delete(selectedAgent);
   }
+  userScrolledUp = false;
   chatHistory.set(selectedAgent, []);
   renderChat();
   updateChatComposerControls();
@@ -1490,12 +1931,13 @@ $("resetChatBtn").addEventListener("click", () => {
 
 function abortAllStreamsOnDisconnect() {
   if (activeStreamsByAgent.size === 0) return;
-  for (const [agentId, stream] of activeStreamsByAgent.entries()) {
+  for (const [, stream] of activeStreamsByAgent.entries()) {
     stream.entry.text += (stream.entry.text ? "\n\n" : "") + "Disconnected from Pi Hub.";
-    if (agentId === selectedAgent && stream.bodyEl) {
-      stream.bodyEl.textContent = stream.entry.text;
-    }
+    flushStreamBodyRender(stream);
     if (stream.workingEl) stream.workingEl.remove();
+    if (stream.toolsEl) {
+      renderToolTimeline(stream.toolsEl, stream.entry.tools, false);
+    }
     if (stream.disclosureEl && stream.summaryLabelEl) {
       updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, false);
     }
@@ -1573,18 +2015,14 @@ chrome.runtime.onMessage.addListener((msg) => {
     if (ev.event === "delta" && typeof ev.text === "string") {
       stream.entry.text += ev.text;
       if (selectedAgent === stream.agentId && stream.bodyEl) {
-        stream.bodyEl.textContent = stream.entry.text;
-        $("chatMessages").scrollTop = $("chatMessages").scrollHeight;
+        scheduleStreamBodyRender(stream);
       }
     } else if (ev.event === "tool" && ev.tool) {
       stream.entry.tools.push(ev.tool);
       if (selectedAgent === stream.agentId) {
         const niceLabel = formatToolStep(ev.tool);
         if (stream.toolsEl) {
-          const step = document.createElement("div");
-          step.className = "tool-step";
-          step.textContent = niceLabel;
-          stream.toolsEl.appendChild(step);
+          renderToolTimeline(stream.toolsEl, stream.entry.tools, true);
         }
         if (stream.disclosureEl && stream.summaryLabelEl) {
           updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, true);
@@ -1593,10 +2031,14 @@ chrome.runtime.onMessage.addListener((msg) => {
           const meta = getAgentMeta(stream.agentId);
           stream.workingTextEl.textContent = `${meta.name} is working · ${niceLabel}...`;
         }
-        $("chatMessages").scrollTop = $("chatMessages").scrollHeight;
+        scrollChatToBottom({ force: false });
       }
     } else if (ev.event === "done") {
+      flushStreamBodyRender(stream);
       if (stream.workingEl) stream.workingEl.remove();
+      if (stream.toolsEl) {
+        renderToolTimeline(stream.toolsEl, stream.entry.tools, false);
+      }
       if (stream.disclosureEl && stream.summaryLabelEl) {
         updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, false);
       }
@@ -1604,10 +2046,11 @@ chrome.runtime.onMessage.addListener((msg) => {
       updateChatComposerControls();
     } else if (ev.event === "error") {
       stream.entry.text += (stream.entry.text ? "\n\n" : "") + `Error: ${ev.error}`;
-      if (selectedAgent === stream.agentId && stream.bodyEl) {
-        stream.bodyEl.textContent = stream.entry.text;
-      }
+      flushStreamBodyRender(stream);
       if (stream.workingEl) stream.workingEl.remove();
+      if (stream.toolsEl) {
+        renderToolTimeline(stream.toolsEl, stream.entry.tools, false);
+      }
       if (stream.disclosureEl && stream.summaryLabelEl) {
         updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, false);
       }
@@ -1618,6 +2061,14 @@ chrome.runtime.onMessage.addListener((msg) => {
 });
 
 // Boot: restore last selected agent + persistent chat history + active streams
+if ($("agentShortcutHint")) {
+  $("agentShortcutHint").textContent = IS_MAC ? "⌘K" : "Ctrl K";
+}
+if ($("agentSwitcherBtn")) {
+  $("agentSwitcherBtn").title = IS_MAC
+    ? "Switch active agent (⌘K)"
+    : "Switch active agent (Ctrl+K)";
+}
 setAgentTheme(selectedAgent);
 renderTopBar();
 renderContextBar();
@@ -1659,11 +2110,13 @@ Promise.all([
           agentId: aid,
           entry,
           bodyEl: null,
+          copyBtnEl: null,
           toolsEl: null,
           disclosureEl: null,
           summaryLabelEl: null,
           workingEl: null,
           workingTextEl: null,
+          renderRafId: null,
         });
       }
     }
