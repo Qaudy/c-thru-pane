@@ -8,7 +8,7 @@
 
 Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom profiles), and any **MCP agent** work alongside you across your home and work browsers—running either **locally on the same machine** or **remotely** over SSH, Tailscale, or any TLS proxy.
 
-[![Version](https://img.shields.io/badge/version-0.3.7-111110?style=flat-square&labelColor=1A1A18)](https://github.com/Qaudy/c-thru-pane)
+[![Version](https://img.shields.io/badge/version-0.3.9-111110?style=flat-square&labelColor=1A1A18)](https://github.com/Qaudy/c-thru-pane)
 [![License: MIT](https://img.shields.io/badge/license-MIT-34D399?style=flat-square&labelColor=1A1A18)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3B82F6?style=flat-square&labelColor=1A1A18)](pyproject.toml)
 [![Manifest V3](https://img.shields.io/badge/extension-Manifest%20V3-F59E0B?style=flat-square&labelColor=1A1A18)](extension/manifest.json)
