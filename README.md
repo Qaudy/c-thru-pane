@@ -1,14 +1,14 @@
 <div align="center">
 
-<img src="extension/icons/icon128.png" alt="C-Thru Pane" width="84" height="84" />
+<img src="extension/icons/icon128.png" alt="C-Thru" width="84" height="84" />
 
-# C-Thru Pane
+# C-Thru
 
 **A security-first, non-blocking multi-agent browser companion for Chrome, Vivaldi, Brave, Edge, and Arc.**
 
 Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom profiles), and any **MCP agent** work alongside you across your home and work browsers—running either **locally on the same machine** or **remotely** over SSH, Tailscale, or any TLS proxy.
 
-[![Version](https://img.shields.io/badge/version-0.3.2-111110?style=flat-square&labelColor=1A1A18)](https://github.com/Qaudy/c-thru-pane)
+[![Version](https://img.shields.io/badge/version-0.3.3-111110?style=flat-square&labelColor=1A1A18)](https://github.com/Qaudy/c-thru-pane)
 [![License: MIT](https://img.shields.io/badge/license-MIT-34D399?style=flat-square&labelColor=1A1A18)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3B82F6?style=flat-square&labelColor=1A1A18)](pyproject.toml)
 [![Manifest V3](https://img.shields.io/badge/extension-Manifest%20V3-F59E0B?style=flat-square&labelColor=1A1A18)](extension/manifest.json)
@@ -20,9 +20,9 @@ Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom pr
 
 ---
 
-## Why C-Thru Pane?
+## Why C-Thru?
 
-Most browser automation tools hijack your window, steal focus, or run with all-or-nothing permissions. **C-Thru Pane** (`cthru`) is built to stay out of your way while keeping you in complete control:
+Most browser automation tools hijack your window, steal focus, or run with all-or-nothing permissions. **C-Thru** (`cthru`) is built to stay out of your way while keeping you in complete control:
 
 | Capability | How it works |
 | :--- | :--- |
@@ -133,9 +133,9 @@ uv run cthru pair work-vivaldi --label "Work Vivaldi"
 
 ### 3. Load the MV3 extension (zero build step)
 
-1. Download **`c-thru-pane-extension.zip`** from [GitHub Releases](https://github.com/Qaudy/c-thru-pane/releases) and unzip it (or use the [`extension/`](extension/) folder from your clone).
+1. Download **`c-thru-extension.zip`** from [GitHub Releases](https://github.com/Qaudy/c-thru-pane/releases) and unzip it (or use the [`extension/`](extension/) folder from your clone).
 2. Open `chrome://extensions` (or `vivaldi://extensions`), enable **Developer mode**, click **Load unpacked**, and select the unzipped folder.
-3. Click the **C-Thru Pane** toolbar icon (uses native Side Panel in Chrome/Brave/Edge, with an automatic docked popup fallback in Vivaldi).
+3. Click the **C-Thru** toolbar icon (uses native Side Panel in Chrome/Brave/Edge, with an automatic docked popup fallback in Vivaldi).
 4. Open **Settings** (gear icon):
    - **Hub WebSocket URL:** click **Use localhost** (`ws://127.0.0.1:8765/ws`) or enter your remote `wss://<your-host>/ws` URL
    - **Device Name:** `home-chrome` (matches `cthru pair`)

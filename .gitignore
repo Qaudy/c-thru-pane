@@ -6,4 +6,5 @@ __pycache__/
 dist/
 build/
 c-thru-pane-extension.zip
+c-thru-extension.zip
 .DS_Store

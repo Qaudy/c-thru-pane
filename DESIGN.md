@@ -1,7 +1,7 @@
-# C-Thru Pane — Design System (`DESIGN.md`)
+# C-Thru — Design System (`DESIGN.md`)
 
 ## Aesthetic Direction: Warm Matte Editorial (Operate Mode)
-C-Thru Pane lives in a narrow 340–420px browser side panel next to complex webpages. Its job is to **recede into the background** so the conversation and the webpage lead. Every border, pill, and icon must earn its pixels.
+C-Thru lives in a narrow 340–420px browser side panel next to complex webpages. Its job is to **recede into the background** so the conversation and the webpage lead. Every border, pill, and icon must earn its pixels.
 
 **Core Rules:**
 1. **Borderless chrome by default:** Top-bar and composer controls are quiet ghost buttons that reveal a subtle surface fill only on `:hover` or `:focus-visible`. Never stack bordered boxes inside bordered boxes.

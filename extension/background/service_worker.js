@@ -882,7 +882,7 @@ async function showApprovalNotification(record) {
       chrome.notifications.create(record.id, {
         type: "basic",
         iconUrl: "icons/icon128.png",
-        title: "C-Thru Pane approval required",
+        title: "C-Thru approval required",
         message: `${record.agentName} requests ${record.tool}\n${target}`.slice(0, 240),
         buttons: [{ title: "Allow" }, { title: "Deny" }],
         requireInteraction: true,
@@ -1113,7 +1113,7 @@ async function handleRpcRequest(msg, originSocket) {
               {
                 type: "basic",
                 iconUrl: "icons/icon128.png",
-                title: `${agentMeta.name} · C-Thru Pane`,
+                title: `${agentMeta.name} · C-Thru`,
                 message: text.slice(0, 240),
               },
               () => resolve(!chrome.runtime.lastError)
@@ -1710,7 +1710,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         } catch {
           sendResponse({
             ok: false,
-            error: "Reload this tab once so C-Thru Pane's overlay can attach.",
+            error: "Reload this tab once so C-Thru's overlay can attach.",
           });
         }
         return;

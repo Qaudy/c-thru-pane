@@ -650,7 +650,7 @@ function renderTopBar() {
     disconnected: "Offline",
     error: "Connection error",
   };
-  const deviceName = settings.deviceId || "C-Thru Pane";
+  const deviceName = settings.deviceId || "C-Thru";
   $("drawerNavBtn").title = `Settings & Activity · ${statusText[wsStatus] || wsStatus} (${deviceName})`;
 
   const killBtn = $("killBtn");

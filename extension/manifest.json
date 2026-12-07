@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "C-Thru Pane — Multi-Agent Browser Companion",
+  "name": "C-Thru — Multi-Agent Browser Companion",
   "version": "0.3.3",
   "description": "See-through, security-first, non-blocking browser companion for Antigravity, Codex, Claude, and Hermes across Chrome, Vivaldi, and Chromium browsers.",
   "icons": {
@@ -10,7 +10,7 @@
     "128": "icons/icon128.png"
   },
   "action": {
-    "default_title": "Open C-Thru Pane",
+    "default_title": "Open C-Thru",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png",
