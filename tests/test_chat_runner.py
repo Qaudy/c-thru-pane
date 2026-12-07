@@ -49,7 +49,7 @@ def test_build_agent_argv_no_shell_or_flag_injection(tmp_path: Path):
         "--format",
         "stream-json",
         "--source",
-        "tool",
+        "cthru",
         "--oneshot",
         "--query-file",
         "-",
@@ -87,7 +87,7 @@ def test_build_agent_argv_no_shell_or_flag_injection(tmp_path: Path):
     assert codex_resume[:5] == ["/bin/codex", "exec", "resume", "thr_7", "--json"]
     assert "--" in codex_resume
 
-    # Hermes profile argv builds `hermes -p <profile> chat --format stream-json --source tool --oneshot --resume <sid> --query-file -`
+    # Hermes profile argv builds `hermes -p <profile> chat --format stream-json --source cthru --oneshot --resume <sid> --query-file -`
     ivy_argv = build_agent_argv(
         "ivy", "/bin/hermes", evil_prompt, adapter="hermes", profile="ivy", session_id="local-abc123"
     )
@@ -99,7 +99,7 @@ def test_build_agent_argv_no_shell_or_flag_injection(tmp_path: Path):
         "--format",
         "stream-json",
         "--source",
-        "tool",
+        "cthru",
         "--oneshot",
         "--resume",
         "local-abc123",
@@ -320,7 +320,7 @@ print(json.dumps({{"type": "result", "session_id": "local-ivy1", "text": payload
     deltas = "".join(m["text"] for m in ws.sent if m.get("event") == "delta")
     info = json.loads(deltas)
     assert info["argv"] == [
-        "-p", "ivy", "chat", "--format", "stream-json", "--source", "tool", "--oneshot", "--query-file", "-"
+        "-p", "ivy", "chat", "--format", "stream-json", "--source", "cthru", "--oneshot", "--query-file", "-"
     ]
     assert "Check tabs" not in " ".join(info["argv"])
     assert "Check tabs" in info["stdin"]
