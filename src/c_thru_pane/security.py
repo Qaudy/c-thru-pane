@@ -18,6 +18,7 @@ PROFILE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 AGENT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$")
 AGENT_IDS = frozenset({"antigravity", "codex", "claude", "hermes"})
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 BLOCKED_URL_SCHEMES = frozenset(
     {
@@ -194,6 +195,35 @@ def check_url_allowed(url: str, extra_blocked_domains: tuple[str, ...] = ()) -> 
         if host == domain or host.endswith(f".{domain}"):
             return False, f"Blocked sensitive domain '{host}'"
     return True, ""
+
+
+def validate_hermes_api_url(url: str, *, allow_remote: bool = False) -> str:
+    """Validate a Hermes Gateway API base URL (loopback-only by default; HTTPS required for remote)."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("Hermes API URL cannot be empty")
+    clean = url.strip()
+    parsed = urlparse(clean)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(
+            f"Unsupported Hermes API URL scheme '{scheme or 'missing'}' (only http/https allowed)"
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Hermes API URL must not contain userinfo (username/password)")
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        raise ValueError("Hermes API URL is missing a hostname")
+    is_loopback = host in LOOPBACK_HOSTS
+    if not is_loopback:
+        if not allow_remote:
+            raise ValueError(
+                f"Refusing non-loopback Hermes API host '{host}' without allow_remote_api / --allow-remote-hermes-api"
+            )
+        if scheme != "https":
+            raise ValueError(
+                f"Remote Hermes API host '{host}' requires https:// (got {scheme}://)"
+            )
+    return clean
 
 
 def _scrub_kv_string(raw: str) -> tuple[str, bool]:

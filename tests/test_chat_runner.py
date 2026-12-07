@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+from aiohttp import web
 import pytest
 
 from c_thru_pane.agents import AgentSpec
@@ -19,6 +20,9 @@ from c_thru_pane.chat_runner import (
     build_agent_argv,
     build_prompt_with_context,
     parse_stream_line,
+    resolve_hermes_chat_completions_url,
+    uses_stdin_prompt,
+    validate_hermes_api_url,
     wrap_windows_cmd_shim,
     write_scoped_mcp_config,
 )
@@ -30,11 +34,28 @@ def test_build_agent_argv_no_shell_or_flag_injection(tmp_path: Path):
     evil_prompt = "Hello $(touch /tmp/pwned); rm -rf / && `id`"
     mcp_cfg = tmp_path / "mcp.json"
 
-    for agent in ("claude", "antigravity", "codex", "hermes"):
+    for agent in ("claude", "antigravity", "codex"):
         argv = build_agent_argv(agent, f"/bin/{agent}", evil_prompt, mcp_config_path=mcp_cfg)
         assert isinstance(argv, list)
         assert argv[0] == f"/bin/{agent}"
         assert evil_prompt in argv
+        assert uses_stdin_prompt(agent) is False
+
+    # Hermes never puts the prompt on argv; it uses --oneshot --query-file - over stdin
+    hermes_argv = build_agent_argv("hermes", "/bin/hermes", evil_prompt, mcp_config_path=mcp_cfg)
+    assert hermes_argv == [
+        "/bin/hermes",
+        "chat",
+        "--format",
+        "stream-json",
+        "--source",
+        "tool",
+        "--oneshot",
+        "--query-file",
+        "-",
+    ]
+    assert evil_prompt not in hermes_argv
+    assert uses_stdin_prompt("hermes") is True
 
     # Valid resume flags + strict MCP config & allowedTools for Claude
     claude_resume = build_agent_argv(
@@ -66,7 +87,7 @@ def test_build_agent_argv_no_shell_or_flag_injection(tmp_path: Path):
     assert codex_resume[:5] == ["/bin/codex", "exec", "resume", "thr_7", "--json"]
     assert "--" in codex_resume
 
-    # Hermes profile argv builds `hermes -p <profile> chat --format stream-json --source tool -q <prompt>` safely
+    # Hermes profile argv builds `hermes -p <profile> chat --format stream-json --source tool --oneshot --resume <sid> --query-file -`
     ivy_argv = build_agent_argv(
         "ivy", "/bin/hermes", evil_prompt, adapter="hermes", profile="ivy", session_id="local-abc123"
     )
@@ -79,11 +100,13 @@ def test_build_agent_argv_no_shell_or_flag_injection(tmp_path: Path):
         "stream-json",
         "--source",
         "tool",
+        "--oneshot",
         "--resume",
         "local-abc123",
-        "-q",
-        evil_prompt,
+        "--query-file",
+        "-",
     ]
+    assert evil_prompt not in ivy_argv
 
     # Flag/shell-injected Hermes profile names are strictly rejected
     for bad_prof in ("--evil", "-p", "ivy;rm", "../etc"):
@@ -249,7 +272,7 @@ time.sleep(30)
 
 
 async def test_chat_runner_hermes_profile_argv_and_scoped_env(tmp_path: Path):
-    """Hermes profile (`ivy`) runs `[hermes_bin, '-p', 'ivy', 'chat', '-q', prompt]` with scoped env."""
+    """Hermes profile (`ivy`) runs `--oneshot --query-file -` and receives prompt over stdin with scoped env."""
     profiles_dir = tmp_path / "profiles"
     (profiles_dir / "ivy").mkdir(parents=True)
     (profiles_dir / "ivy" / "config.yaml").write_text("model: test\n", encoding="utf-8")
@@ -258,8 +281,10 @@ async def test_chat_runner_hermes_profile_argv_and_scoped_env(tmp_path: Path):
     mock_hermes.write_text(
         f"""#!{sys.executable}
 import json, os, sys
+stdin_text = sys.stdin.read()
 payload = json.dumps({{
     "argv": sys.argv[1:],
+    "stdin": stdin_text,
     "agent": os.environ.get("CTHRU_AGENT"),
     "device": os.environ.get("CTHRU_DEVICE"),
     "has_scoped_token": os.environ.get("CTHRU_SCOPED_TOKEN", "").startswith("cts_"),
@@ -294,8 +319,11 @@ print(json.dumps({{"type": "result", "session_id": "local-ivy1", "text": payload
     assert any(m.get("event") == "done" for m in ws.sent)
     deltas = "".join(m["text"] for m in ws.sent if m.get("event") == "delta")
     info = json.loads(deltas)
-    assert info["argv"][:8] == ["-p", "ivy", "chat", "--format", "stream-json", "--source", "tool", "-q"]
-    assert "Check tabs" in info["argv"][8]
+    assert info["argv"] == [
+        "-p", "ivy", "chat", "--format", "stream-json", "--source", "tool", "--oneshot", "--query-file", "-"
+    ]
+    assert "Check tabs" not in " ".join(info["argv"])
+    assert "Check tabs" in info["stdin"]
     assert info["agent"] == "ivy"
     assert info["device"] == "home-vivaldi"
     assert info["has_scoped_token"] is True
@@ -653,3 +681,247 @@ print(json.dumps({{"type": "text", "text": json.dumps(sys.argv[1:])}}), flush=Tr
     await hub.revoke_and_disconnect("dev-a")
     assert ("dev-a", "hermes") not in runner._sessions
     assert runner._sessions.get(("dev-b", "hermes")) == "sess_dev-b"
+
+
+def test_validate_hermes_api_url():
+    # Loopback hosts are allowed by default on http and https
+    assert validate_hermes_api_url("http://127.0.0.1:8642") == "http://127.0.0.1:8642"
+    assert validate_hermes_api_url("http://localhost:8642/p/ivy/v1") == "http://localhost:8642/p/ivy/v1"
+    assert validate_hermes_api_url("http://[::1]:8642") == "http://[::1]:8642"
+    assert validate_hermes_api_url("https://127.0.0.1:8642") == "https://127.0.0.1:8642"
+
+    # Non-loopback hosts blocked by default
+    for url in ("http://192.168.1.10:8642", "https://hermes.example.com"):
+        with pytest.raises(ValueError, match="non-loopback"):
+            validate_hermes_api_url(url)
+
+    # Disallowed schemes & embedded userinfo always rejected
+    for bad in (
+        "",
+        "file:///etc/passwd",
+        "ftp://127.0.0.1:8642",
+        "http://user:pass@127.0.0.1:8642",
+        "https://token@hermes.example.com",
+        "http://@127.0.0.1:8642",
+    ):
+        with pytest.raises(ValueError):
+            validate_hermes_api_url(bad, allow_remote=True)
+
+    # Remote allowed ONLY over https:// when allow_remote=True
+    assert validate_hermes_api_url("https://hermes.example.com/p/ivy/v1", allow_remote=True) == (
+        "https://hermes.example.com/p/ivy/v1"
+    )
+    with pytest.raises(ValueError, match="https://"):
+        validate_hermes_api_url("http://hermes.example.com", allow_remote=True)
+
+
+def test_resolve_hermes_chat_completions_url():
+    assert resolve_hermes_chat_completions_url("http://127.0.0.1:8642") == (
+        "http://127.0.0.1:8642/v1/chat/completions"
+    )
+    assert resolve_hermes_chat_completions_url("http://127.0.0.1:8642/v1/") == (
+        "http://127.0.0.1:8642/v1/chat/completions"
+    )
+    assert resolve_hermes_chat_completions_url("http://127.0.0.1:8642/v1/chat/completions") == (
+        "http://127.0.0.1:8642/v1/chat/completions"
+    )
+    # Named profile -> shared gateway listener layout `/p/<profile>/v1/chat/completions`
+    assert resolve_hermes_chat_completions_url("http://127.0.0.1:8642", profile="ivy") == (
+        "http://127.0.0.1:8642/p/ivy/v1/chat/completions"
+    )
+    assert resolve_hermes_chat_completions_url("http://127.0.0.1:8642/v1", profile="ivy") == (
+        "http://127.0.0.1:8642/p/ivy/v1/chat/completions"
+    )
+    # Explicit per-profile URLs
+    assert resolve_hermes_chat_completions_url("http://127.0.0.1:8642/p/ivy/v1", profile="ivy") == (
+        "http://127.0.0.1:8642/p/ivy/v1/chat/completions"
+    )
+    assert resolve_hermes_chat_completions_url("http://127.0.0.1:8642/p/ivy", profile="ivy") == (
+        "http://127.0.0.1:8642/p/ivy/v1/chat/completions"
+    )
+
+
+def test_serve_hermes_transport_cli_flags_and_env(tmp_path, monkeypatch):
+    from c_thru_pane.cli import main
+
+    monkeypatch.setenv("CTHRU_HOME", str(tmp_path))
+    monkeypatch.setenv("CTHRU_HERMES_TRANSPORT", "auto")
+    monkeypatch.setenv("CTHRU_HERMES_API_URL", "http://127.0.0.1:9999")
+    monkeypatch.setenv("CTHRU_HERMES_API_KEY_ENV", "MY_HERMES_TOKEN")
+    with patch("c_thru_pane.cli._run_servers") as serve:
+        assert main(["serve", "--allow-remote-hermes-api"]) == 0
+        assert serve.await_args.kwargs == {
+            "chat_idle_timeout": 180.0,
+            "chat_wall_timeout": 900.0,
+            "hermes_transport": "auto",
+            "hermes_api_url": "http://127.0.0.1:9999",
+            "hermes_api_key_env": "MY_HERMES_TOKEN",
+            "allow_remote_hermes_api": True,
+        }
+
+
+async def test_hermes_api_sse_streaming_auth_session_and_tools(tmp_path: Path, monkeypatch):
+    """End-to-end SSE streaming against a real local aiohttp.web server with auth, tools, and X-Session-Id."""
+    received_requests: list[dict] = []
+
+    async def handle_completions(request: web.Request) -> web.StreamResponse:
+        body = await request.json()
+        received_requests.append(
+            {
+                "path": request.path,
+                "auth": request.headers.get("Authorization"),
+                "session_id": request.headers.get("X-Session-Id"),
+                "body": body,
+            }
+        )
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "text/event-stream",
+                "X-Session-Id": "hermes-sess-42",
+            },
+        )
+        await resp.prepare(request)
+        chunks = [
+            b": keepalive\n\n",
+            (
+                "data: "
+                + json.dumps(
+                    {
+                        "id": "chatcmpl-1",
+                        "choices": [
+                            {"delta": {"tool_calls": [{"function": {"name": "read_page"}}]}}
+                        ],
+                    }
+                )
+                + "\n\n"
+            ).encode("utf-8"),
+            (
+                "data: "
+                + json.dumps({"choices": [{"delta": {"content": "Hello "}}]})
+                + "\n\n"
+            ).encode("utf-8"),
+            (
+                "data: "
+                + json.dumps({"choices": [{"delta": {"content": "from Hermes API!"}}]})
+                + "\n\n"
+            ).encode("utf-8"),
+            b"data: [DONE]\n\n",
+        ]
+        for chunk in chunks:
+            await resp.write(chunk)
+        await resp.write_eof()
+        return resp
+
+    app = web.Application()
+    app.router.add_post("/p/ivy/v1/chat/completions", handle_completions)
+    server = web.AppRunner(app)
+    await server.setup()
+    site = web.TCPSite(server, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    try:
+        monkeypatch.setenv("HERMES_IVY_SECRET", "tok-ivy-999")
+        profiles_dir = tmp_path / "profiles"
+        (profiles_dir / "ivy").mkdir(parents=True)
+        store = ConfigStore(tmp_path / "cfg")
+        store.config_dir.mkdir(parents=True, exist_ok=True)
+        (store.config_dir / "agents.json").write_text(
+            json.dumps(
+                {
+                    "ivy": {
+                        "transport": "api",
+                        "api_url": f"http://127.0.0.1:{port}",
+                        "api_key_env": "HERMES_IVY_SECRET",
+                        "api_model": "hermes-ivy-custom",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        hub = BridgeHub(store, hermes_profiles_dir=profiles_dir, which_fn=lambda _: None)
+        runner = AgentChatRunner(store, hub=hub)
+
+        ws1 = _FakeWS()
+        await asyncio.wait_for(
+            runner.handle_chat_send(
+                "home-chrome",
+                ws1,  # type: ignore[arg-type]
+                {"request_id": "r_api_1", "agent_id": "ivy", "message": "First turn"},
+            ),
+            timeout=5.0,
+        )
+        assert any(m.get("event") == "done" for m in ws1.sent)
+        assert [m["tool"] for m in ws1.sent if m.get("event") == "tool"] == ["read_page"]
+        assert "".join(m["text"] for m in ws1.sent if m.get("event") == "delta") == "Hello from Hermes API!"
+        assert runner._sessions[("home-chrome", "ivy")] == "hermes-sess-42"
+
+        # Second turn sends persisted X-Session-Id header
+        ws2 = _FakeWS()
+        await asyncio.wait_for(
+            runner.handle_chat_send(
+                "home-chrome",
+                ws2,  # type: ignore[arg-type]
+                {"request_id": "r_api_2", "agent_id": "ivy", "message": "Second turn"},
+            ),
+            timeout=5.0,
+        )
+        assert len(received_requests) == 2
+        assert received_requests[0]["path"] == "/p/ivy/v1/chat/completions"
+        assert received_requests[0]["auth"] == "Bearer tok-ivy-999"
+        assert received_requests[0]["session_id"] is None
+        assert received_requests[0]["body"]["model"] == "hermes-ivy-custom"
+        assert received_requests[0]["body"]["stream"] is True
+        assert "First turn" in received_requests[0]["body"]["messages"][0]["content"]
+        assert received_requests[1]["session_id"] == "hermes-sess-42"
+    finally:
+        await server.cleanup()
+
+
+async def test_hermes_api_auto_mode_falls_back_to_cli_on_connect_refused(tmp_path: Path):
+    """In `auto` mode, connection refusal on the API port falls back cleanly to Hermes CLI stdin."""
+    import socket
+
+    # Grab an unused ephemeral port and immediately close it so connections are refused
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        closed_port = s.getsockname()[1]
+
+    mock_hermes = tmp_path / "mock_hermes.py"
+    mock_hermes.write_text(
+        f"""#!{sys.executable}
+import json, sys
+prompt = sys.stdin.read()
+print(json.dumps({{"type": "text", "text": f"CLI fallback got: {{prompt.splitlines()[-1]}}"}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    mock_hermes.chmod(0o755)
+
+    store = ConfigStore(tmp_path / "cfg")
+    hub = BridgeHub(store)
+    runner = AgentChatRunner(
+        store,
+        hub=hub,
+        hermes_transport="auto",
+        hermes_api_url=f"http://127.0.0.1:{closed_port}",
+    )
+    ws = _FakeWS()
+
+    with patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=str(mock_hermes)):
+        await asyncio.wait_for(
+            runner.handle_chat_send(
+                "work-chrome",
+                ws,  # type: ignore[arg-type]
+                {"request_id": "r_auto", "agent_id": "hermes", "message": "Fallback please"},
+            ),
+            timeout=5.0,
+        )
+
+    assert ws.sent[-1]["event"] == "done"
+    deltas = "".join(m["text"] for m in ws.sent if m.get("event") == "delta")
+    assert deltas == "CLI fallback got: Fallback please"
+    history = store.load_chat_history("work-chrome")["hermes"]
+    # User message must only be persisted once across fallback
+    assert [e["role"] for e in history] == ["user", "assistant"]

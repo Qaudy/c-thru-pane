@@ -8,7 +8,7 @@
 
 Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom profiles), and any **MCP agent** work alongside you across your home and work browsers—running either **locally on the same machine** or **remotely** over SSH, Tailscale, or any TLS proxy.
 
-[![Version](https://img.shields.io/badge/version-0.3.3-111110?style=flat-square&labelColor=1A1A18)](https://github.com/Qaudy/c-thru-pane)
+[![Version](https://img.shields.io/badge/version-0.3.7-111110?style=flat-square&labelColor=1A1A18)](https://github.com/Qaudy/c-thru-pane)
 [![License: MIT](https://img.shields.io/badge/license-MIT-34D399?style=flat-square&labelColor=1A1A18)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3B82F6?style=flat-square&labelColor=1A1A18)](pyproject.toml)
 [![Manifest V3](https://img.shields.io/badge/extension-Manifest%20V3-F59E0B?style=flat-square&labelColor=1A1A18)](extension/manifest.json)
@@ -171,6 +171,65 @@ uv run cthru config-snippets --agent my-bot
 
 ---
 
+## Hermes Transport: CLI (stdin) vs. Persistent Gateway API
+
+Side-panel chat with **Hermes** and all `~/.hermes/profiles/*` agents supports three transport modes:
+
+| Mode | How it works | Speed | Best for |
+| :--- | :--- | :--- | :--- |
+| **`cli`** *(default)* | Spawns `hermes [-p <profile>] chat --format stream-json --source tool --oneshot --query-file -` and pipes your prompt over **`stdin`** (never on `argv`). | ~2–5s cold start per turn | Zero-config setups with no gateway running |
+| **`auto`** *(recommended if using Hermes Gateway)* | Streams directly from your running Hermes Gateway API; if the API isn't running or refuses connections before output starts, automatically falls back to `cli`. | Instant first token (~50ms) | Best of both worlds — fast when gateway is up, resilient when it's not |
+| **`api`** | Always streams from the Hermes Gateway HTTP API (fails fast if unreachable instead of spawning CLI). | Instant first token (~50ms) | Always-on Hermes Gateway setups |
+
+### How Hermes Gateway routing works (one shared port `8642`)
+
+Modern Hermes runs a single shared local API server on **`http://127.0.0.1:8642`** and routes each profile by path prefix (check yours with `hermes gateway status`):
+
+- Default Hermes → `http://127.0.0.1:8642/v1/chat/completions`
+- Named profiles → `http://127.0.0.1:8642/p/<profile>/v1/chat/completions` (e.g. `/p/ivy/v1`, `/p/athena/v1`, `/p/kei/v1`)
+
+You only need to pass the base URL (`http://127.0.0.1:8642`) — C-Thru automatically appends `/p/<profile>/v1/chat/completions` for each profile and maintains per-device conversation continuity via `X-Session-Id`.
+
+#### Option 1: Enable globally via `cthru serve` flags or env vars
+
+```bash
+# Recommended: use persistent Gateway API when running, fall back to CLI if stopped
+uv run cthru serve --hermes-transport auto --hermes-api-url http://127.0.0.1:8642
+
+# If your Hermes API server requires a Bearer token, pass the env var NAME (not the raw key):
+CTHRU_HERMES_API_KEY="sk-..." uv run cthru serve \
+  --hermes-transport auto \
+  --hermes-api-url http://127.0.0.1:8642 \
+  --hermes-api-key-env CTHRU_HERMES_API_KEY
+```
+
+Supported environment variables: `CTHRU_HERMES_TRANSPORT` (`cli` | `auto` | `api`), `CTHRU_HERMES_API_URL` (default `http://127.0.0.1:8642`), `CTHRU_HERMES_API_KEY_ENV`, and `CTHRU_HERMES_API_KEY`.
+
+#### Option 2: Per-agent / custom-port overrides in `~/.config/c-thru-pane/agents.json`
+
+Per-agent entries override global `cthru serve` flags — useful if only specific profiles use the API, or if you run a standalone profile on its own port (e.g. `8643`):
+
+```json
+{
+  "ivy": {
+    "transport": "api",
+    "api_url": "http://127.0.0.1:8642/p/ivy/v1",
+    "api_key_env": "HERMES_IVY_API_KEY",
+    "api_model": "hermes-agent"
+  },
+  "standalone-bot": {
+    "adapter": "hermes",
+    "transport": "api",
+    "api_url": "http://127.0.0.1:8643/v1"
+  }
+}
+```
+
+> [!NOTE]
+> **Security:** Hermes API URLs are restricted to loopback (`127.0.0.1`, `localhost`, `::1`) by default and reject embedded credentials (`user:pass@host`). Passing `--allow-remote-hermes-api` (or `"allow_remote_api": true` per agent) allows remote hosts **only over `https://`**. Plaintext secrets are never accepted in `agents.json`—API keys are read strictly from environment variables (`api_key_env` or `CTHRU_HERMES_API_KEY`).
+
+---
+
 ## Safety Modes
 
 Every mode enforces hard blocks on browser internals (`chrome://`, `vivaldi://`, `file://`), password managers, and fail-closed pixel redaction on screenshots.
@@ -213,7 +272,8 @@ Every mode enforces hard blocks on browser internals (`chrome://`, `vivaldi://`,
 | `cthru status` | Show live connected devices, attached tabs, and active hub state |
 | `cthru revoke <device>` | Immediately revoke a device token and disconnect its live socket |
 | `cthru agents` | List auto-discovered CLIs, Hermes profiles, and custom agents |
-| `cthru wire [--dry-run]` | Safely wire `c-thru-pane` into detected agent MCP configs |
+| `cthru wire [--dry-run]` | Safely wire `c-thru-pane` into detected agent MCP configs (with per-agent `ctmcp_` tokens) |
+| `cthru mcp-token [agent]` | Inspect, rotate (`--rotate`), revoke (`--revoke`), or list (`--list`) per-agent MCP tokens |
 | `cthru config-snippets` | Print ready-to-paste MCP configs for any agent slug |
 | `cthru stdio --agent <id>` | Bridge an MCP `stdio` client to the local Hub |
 

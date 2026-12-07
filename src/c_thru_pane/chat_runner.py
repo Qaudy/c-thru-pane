@@ -25,16 +25,19 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
+import aiohttp
 from aiohttp import web
 
-from .agents import ADAPTER_BINARIES, CHAT_ADAPTERS, discover_agents, resolve_agent_spec
+from .agents import ADAPTER_BINARIES, CHAT_ADAPTERS, VALID_TRANSPORTS, AgentSpec, discover_agents, resolve_agent_spec
 from .config import ConfigStore
 from .hub import BridgeHub
 from .security import (
     frame_untrusted_browser_data,
     normalize_agent_id,
     scrub_url_secrets,
+    validate_hermes_api_url,
     validate_profile_name,
     validate_session_id,
 )
@@ -45,8 +48,36 @@ SUBPROC_LINE_LIMIT = 8 * 1024 * 1024  # 8 MiB
 MAX_STDERR_BYTES = 32 * 1024
 DEFAULT_CHAT_IDLE_TIMEOUT = 180.0
 DEFAULT_CHAT_WALL_TIMEOUT = 900.0
+DEFAULT_HERMES_TRANSPORT = "cli"
+DEFAULT_HERMES_API_URL = "http://127.0.0.1:8642"
+DEFAULT_HERMES_API_MODEL = "hermes-agent"
+_FALLBACK_TO_CLI = object()
 
 BINARY_NAMES: dict[str, str] = dict(ADAPTER_BINARIES)
+
+
+def uses_stdin_prompt(adapter: str) -> bool:
+    """True when the CLI adapter reads the prompt from stdin rather than argv."""
+    return adapter.strip().lower() == "hermes"
+
+
+def resolve_hermes_chat_completions_url(base_url: str, profile: str | None = None) -> str:
+    """Resolve the OpenAI-compatible Hermes Gateway `/chat/completions` URL for a base URL and optional profile."""
+    clean = base_url.strip().rstrip("/")
+    if clean.endswith("/chat/completions"):
+        return clean
+    parsed = urlparse(clean)
+    if "/p/" in parsed.path:
+        if clean.endswith("/v1"):
+            return f"{clean}/chat/completions"
+        return f"{clean}/v1/chat/completions"
+    if profile:
+        safe_profile = validate_profile_name(profile)
+        base = clean[:-3] if clean.endswith("/v1") else clean
+        return f"{base}/p/{safe_profile}/v1/chat/completions"
+    if clean.endswith("/v1"):
+        return f"{clean}/chat/completions"
+    return f"{clean}/v1/chat/completions"
 
 
 def resolve_agent_binary(agent_or_adapter: str) -> str | None:
@@ -262,10 +293,10 @@ def build_agent_argv(
         if profile:
             safe_profile = validate_profile_name(profile)
             argv.extend(["-p", safe_profile])
-        argv.extend(["chat", "--format", "stream-json", "--source", "tool"])
+        argv.extend(["chat", "--format", "stream-json", "--source", "tool", "--oneshot"])
         if safe_sid:
             argv.extend(["--resume", safe_sid])
-        argv.extend(["-q", prompt])
+        argv.extend(["--query-file", "-"])
         return argv
 
     raise ValueError(f"Unsupported agent '{agent_id}'")
@@ -448,7 +479,7 @@ class _ChatTurn:
 
 
 class AgentChatRunner:
-    """Dispatches Side Panel chat turns to the 4 installed agent CLIs on the Pi."""
+    """Dispatches Side Panel chat turns to installed agent CLIs or the Persistent Hermes Gateway API."""
 
     def __init__(
         self,
@@ -458,18 +489,199 @@ class AgentChatRunner:
         mcp_port: int = 8766,
         idle_timeout: float = DEFAULT_CHAT_IDLE_TIMEOUT,
         wall_timeout: float = DEFAULT_CHAT_WALL_TIMEOUT,
+        hermes_transport: str = DEFAULT_HERMES_TRANSPORT,
+        hermes_api_url: str = DEFAULT_HERMES_API_URL,
+        hermes_api_key_env: str | None = None,
+        allow_remote_hermes_api: bool = False,
     ):
         if not all(math.isfinite(seconds) and seconds > 0 for seconds in (idle_timeout, wall_timeout)):
             raise ValueError("Chat timeouts must be finite and positive")
+        clean_transport = hermes_transport.strip().lower()
+        if clean_transport not in VALID_TRANSPORTS:
+            raise ValueError(
+                f"Invalid hermes_transport '{hermes_transport}' (expected one of {sorted(VALID_TRANSPORTS)})"
+            )
         self.store = store
         self.hub = hub
         self.mcp_port = mcp_port
         self.idle_timeout = idle_timeout
         self.wall_timeout = wall_timeout
+        self.hermes_transport = clean_transport
+        self.hermes_api_url = hermes_api_url
+        self.hermes_api_key_env = hermes_api_key_env
+        self.allow_remote_hermes_api = allow_remote_hermes_api
         self._sessions: dict[tuple[str, str], str] = {}
         self._running: dict[tuple[str, str], _ChatTurn] = {}
         if hub is not None:
             hub.register_device_reset_hook(self.clear_device_sessions)
+
+    def _resolve_hermes_transport(self, spec: AgentSpec) -> str:
+        if spec.adapter != "hermes":
+            return "cli"
+        if "transport" in spec._explicit_fields or spec.transport != "cli":
+            return spec.transport
+        return self.hermes_transport
+
+    async def _run_hermes_api_turn(
+        self,
+        *,
+        spec: AgentSpec,
+        device_id: str,
+        agent_id: str,
+        ws: web.WebSocketResponse,
+        request_id: str,
+        prompt: str,
+        scope: str,
+        skey: tuple[str, str],
+        existing_sid: str | None,
+        allow_fallback: bool,
+    ) -> Any:
+        raw_api_url = spec.api_url or self.hermes_api_url
+        allow_remote = (
+            spec.allow_remote_api
+            if "allow_remote_api" in spec._explicit_fields
+            else (spec.allow_remote_api or self.allow_remote_hermes_api)
+        )
+        try:
+            validated_base = validate_hermes_api_url(raw_api_url, allow_remote=allow_remote)
+            endpoint_url = resolve_hermes_chat_completions_url(validated_base, profile=spec.profile)
+        except ValueError as exc:
+            return str(exc)
+
+        effective_key_env = spec.api_key_env or self.hermes_api_key_env
+        api_key: str | None = os.environ.get(effective_key_env) if effective_key_env else None
+        if not api_key:
+            api_key = os.environ.get("CTHRU_HERMES_API_KEY")
+
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        safe_sid = validate_session_id(existing_sid)
+        if safe_sid:
+            headers["X-Session-Id"] = safe_sid
+
+        body = {
+            "model": spec.api_model or DEFAULT_HERMES_API_MODEL,
+            "stream": True,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+
+        loop = asyncio.get_running_loop()
+        assistant_chunks: list[str] = []
+        assistant_tools: list[str] = []
+        streamed_any = False
+
+        def _persist_error(err_msg: str) -> str:
+            combined = "".join(assistant_chunks)
+            combined = f"{combined}\n\nError: {err_msg}" if combined else f"Error: {err_msg}"
+            self.store.append_chat_entries(
+                device_id,
+                agent_id,
+                [{"role": "assistant", "text": combined, "tools": assistant_tools}],
+                scope=scope,
+            )
+            return err_msg
+
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=min(self.idle_timeout, 15.0))
+        try:
+            async with asyncio.timeout(self.idle_timeout) as idle:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.post(endpoint_url, json=body, headers=headers) as resp:
+                        idle.reschedule(loop.time() + self.idle_timeout)
+                        if resp.status >= 400:
+                            err_body = (await resp.text())[:500].strip()
+                            err_msg = (
+                                f"Hermes API returned HTTP {resp.status}: {err_body}"
+                                if err_body
+                                else f"Hermes API returned HTTP {resp.status}"
+                            )
+                            return _persist_error(err_msg)
+
+                        resp_sid = validate_session_id(resp.headers.get("X-Session-Id"))
+                        captured_explicit_sid = bool(resp_sid)
+                        if resp_sid:
+                            self._sessions[skey] = resp_sid
+
+                        while True:
+                            raw_line = await resp.content.readline()
+                            if not raw_line:
+                                break
+                            idle.reschedule(loop.time() + self.idle_timeout)
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if not line or line.startswith(":"):
+                                continue
+                            if not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(chunk, dict):
+                                continue
+
+                            chunk_sid = validate_session_id(chunk.get("session_id"))
+                            if chunk_sid:
+                                self._sessions[skey] = chunk_sid
+                                captured_explicit_sid = True
+                            elif not captured_explicit_sid:
+                                fallback_sid = validate_session_id(chunk.get("id"))
+                                if fallback_sid:
+                                    self._sessions[skey] = fallback_sid
+
+                            choices = chunk.get("choices")
+                            if isinstance(choices, list) and choices:
+                                first = choices[0]
+                                if isinstance(first, dict):
+                                    delta = first.get("delta")
+                                    if isinstance(delta, dict):
+                                        tool_calls = delta.get("tool_calls")
+                                        if isinstance(tool_calls, list):
+                                            for tc in tool_calls:
+                                                if not isinstance(tc, dict):
+                                                    continue
+                                                fn = tc.get("function")
+                                                if (
+                                                    isinstance(fn, dict)
+                                                    and isinstance(fn.get("name"), str)
+                                                    and fn["name"].strip()
+                                                ):
+                                                    tool_name = fn["name"].strip()
+                                                    assistant_tools.append(tool_name)
+                                                    await self._send_event(ws, request_id, "tool", tool=tool_name)
+                                        content = delta.get("content")
+                                        if isinstance(content, str) and content:
+                                            streamed_any = True
+                                            assistant_chunks.append(content)
+                                            await self._send_event(ws, request_id, "delta", text=content)
+        except (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError) as exc:
+            if allow_fallback and not streamed_any:
+                logger.warning(
+                    "Hermes API at %s unavailable (%s); falling back to CLI transport",
+                    endpoint_url,
+                    exc,
+                )
+                return _FALLBACK_TO_CLI
+            return _persist_error(f"Hermes API connection error: {exc}")
+        except TimeoutError:
+            if not idle.expired():
+                raise
+            return _persist_error("Chat turn timed out waiting for agent output or exit.")
+
+        final_body = "".join(assistant_chunks)
+        if final_body or assistant_tools:
+            self.store.append_chat_entries(
+                device_id,
+                agent_id,
+                [{"role": "assistant", "text": final_body, "tools": assistant_tools}],
+                scope=scope,
+            )
+        return None
 
     def clear_device_sessions(self, device_id: str) -> None:
         """Drop all cached CLI --resume session IDs for a device (e.g. on revoke/re-pair)."""
@@ -591,9 +803,54 @@ class AgentChatRunner:
                 f"side-panel chat. Connect it over MCP instead (`cthru stdio --agent {spec.id}`)."
             )
 
-        binary = resolve_agent_binary(spec.adapter)
-        if not binary:
-            return f"CLI for '{spec.id}' ({BINARY_NAMES[spec.adapter]}) was not found on the Pi."
+        eff_transport = self._resolve_hermes_transport(spec)
+        binary: str | None = None
+        if eff_transport == "cli":
+            binary = resolve_agent_binary(spec.adapter)
+            if not binary:
+                return f"CLI for '{spec.id}' ({BINARY_NAMES[spec.adapter]}) was not found on the Pi."
+
+        prompt = build_prompt_with_context(
+            raw_message,
+            device_id=device_id,
+            attached_tabs=payload.get("attached_tabs"),
+            picked_element=payload.get("picked_element"),
+        )
+        scope = self.store.get_device_chat_scope(device_id)
+        # Keep CLI --resume / API X-Session-Id sessions strictly per-device even when transcript history is shared.
+        skey = (device_id, agent_id)
+        existing_sid = self._sessions.get(skey)
+
+        picked_raw = payload.get("picked_element")
+        picked_el = picked_raw.get("element") if isinstance(picked_raw, dict) else None
+        user_record: dict[str, Any] = {"role": "user", "text": raw_message}
+        if isinstance(picked_el, dict):
+            user_record["picked"] = {
+                "tag": str(picked_el.get("tag") or "")[:32],
+                "label": str(picked_el.get("text") or picked_el.get("ref") or "")[:120],
+            }
+        self.store.append_chat_entries(device_id, agent_id, [user_record], scope=scope)
+
+        if spec.adapter == "hermes" and eff_transport in {"api", "auto"}:
+            api_result = await self._run_hermes_api_turn(
+                spec=spec,
+                device_id=device_id,
+                agent_id=agent_id,
+                ws=ws,
+                request_id=request_id,
+                prompt=prompt,
+                scope=scope,
+                skey=skey,
+                existing_sid=existing_sid,
+                allow_fallback=(eff_transport == "auto"),
+            )
+            if api_result is not _FALLBACK_TO_CLI:
+                return api_result
+
+        if binary is None:
+            binary = resolve_agent_binary(spec.adapter)
+            if not binary:
+                return f"CLI for '{spec.id}' ({BINARY_NAMES[spec.adapter]}) was not found on the Pi."
 
         workspace = self.store.ensure_workspace(device_id, agent_id)
         if spec.adapter == "claude":
@@ -609,26 +866,6 @@ class AgentChatRunner:
                 mcp_token=turn.scoped_token,
             )
 
-        prompt = build_prompt_with_context(
-            raw_message,
-            device_id=device_id,
-            attached_tabs=payload.get("attached_tabs"),
-            picked_element=payload.get("picked_element"),
-        )
-        scope = self.store.get_device_chat_scope(device_id)
-        # Keep CLI --resume sessions strictly per-device even when transcript history is shared.
-        skey = (device_id, agent_id)
-        existing_sid = self._sessions.get(skey)
-
-        picked_raw = payload.get("picked_element")
-        picked_el = picked_raw.get("element") if isinstance(picked_raw, dict) else None
-        user_record: dict[str, Any] = {"role": "user", "text": raw_message}
-        if isinstance(picked_el, dict):
-            user_record["picked"] = {
-                "tag": str(picked_el.get("tag") or "")[:32],
-                "label": str(picked_el.get("text") or picked_el.get("ref") or "")[:120],
-            }
-        self.store.append_chat_entries(device_id, agent_id, [user_record], scope=scope)
         argv = build_agent_argv(
             agent_id,
             binary,
@@ -660,10 +897,12 @@ class AgentChatRunner:
         else:
             spawn_kwargs["start_new_session"] = True
 
+        use_stdin = uses_stdin_prompt(spec.adapter)
         turn.spawn_task = asyncio.create_task(asyncio.create_subprocess_exec(
             *argv,
             cwd=str(workspace),
             env=env,
+            stdin=asyncio.subprocess.PIPE if use_stdin else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=SUBPROC_LINE_LIMIT,
@@ -678,6 +917,18 @@ class AgentChatRunner:
         assistant_tools: list[str] = []
         try:
             async with asyncio.timeout(self.idle_timeout) as idle:
+                if use_stdin and proc.stdin is not None:
+                    try:
+                        proc.stdin.write(prompt.encode("utf-8"))
+                        await proc.stdin.drain()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    finally:
+                        try:
+                            proc.stdin.close()
+                        except Exception:
+                            pass
+
                 streamed_any = False
                 last_full_text = ""
 

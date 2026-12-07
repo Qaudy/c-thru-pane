@@ -8,7 +8,7 @@ import logging
 import os
 import re
 import shutil
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
@@ -21,9 +21,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger("c_thru_pane.agents")
 
 HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 VALID_ADAPTERS = frozenset({"claude", "codex", "antigravity", "hermes", "mcp"})
 CHAT_ADAPTERS = frozenset({"claude", "codex", "antigravity", "hermes"})
+VALID_TRANSPORTS = frozenset({"cli", "api", "auto"})
 VALID_CHROME_COLORS = frozenset(
     {"blue", "green", "orange", "purple", "pink", "cyan", "yellow", "red", "grey"}
 )
@@ -52,6 +54,12 @@ class AgentSpec:
     binary: str | None = None
     installed: bool = False
     source: str = "builtin"
+    transport: str = "cli"
+    api_url: str | None = None
+    api_key_env: str | None = None
+    api_model: str | None = None
+    allow_remote_api: bool = False
+    _explicit_fields: frozenset[str] = field(default_factory=frozenset, repr=False, compare=False)
 
     def to_wire_dict(self) -> dict[str, Any]:
         """Serialize for WebSocket `auth_ok.agents` and `/internal/status` payloads."""
@@ -269,6 +277,87 @@ def _load_custom_agent_entries(agents_json_path: Path) -> list[tuple[str, dict[s
     return entries
 
 
+def _parse_transport_overrides(
+    cfg: Mapping[str, Any],
+    agent_id: str,
+    *,
+    base_transport: str = "cli",
+    base_api_url: str | None = None,
+    base_api_key_env: str | None = None,
+    base_api_model: str | None = None,
+    base_allow_remote_api: bool = False,
+    base_explicit: frozenset[str] = frozenset(),
+) -> tuple[str, str | None, str | None, str | None, bool, frozenset[str]]:
+    """Parse and validate optional Hermes API transport settings from agents.json."""
+    if "api_key" in cfg:
+        logger.warning(
+            "Ignoring plaintext 'api_key' for agent %r in agents.json; use 'api_key_env' instead",
+            agent_id,
+        )
+
+    explicit = set(base_explicit)
+
+    transport = base_transport
+    if "transport" in cfg:
+        raw_t = cfg.get("transport")
+        if isinstance(raw_t, str) and raw_t.strip().lower() in VALID_TRANSPORTS:
+            transport = raw_t.strip().lower()
+            explicit.add("transport")
+        else:
+            logger.warning("Ignoring invalid transport %r for agent %r", raw_t, agent_id)
+
+    api_url = base_api_url
+    if "api_url" in cfg:
+        raw_url = cfg.get("api_url")
+        if raw_url is None or raw_url == "":
+            api_url = None
+            explicit.add("api_url")
+        elif isinstance(raw_url, str) and raw_url.strip():
+            api_url = raw_url.strip()
+            explicit.add("api_url")
+        else:
+            logger.warning("Ignoring invalid api_url %r for agent %r", raw_url, agent_id)
+
+    api_key_env = base_api_key_env
+    if "api_key_env" in cfg:
+        raw_env = cfg.get("api_key_env")
+        if raw_env is None or raw_env == "":
+            api_key_env = None
+            explicit.add("api_key_env")
+        elif isinstance(raw_env, str) and ENV_VAR_NAME_RE.fullmatch(raw_env.strip()):
+            api_key_env = raw_env.strip()
+            explicit.add("api_key_env")
+        else:
+            logger.warning(
+                "Ignoring invalid api_key_env %r for agent %r (must match ^[A-Za-z_][A-Za-z0-9_]*$)",
+                raw_env,
+                agent_id,
+            )
+
+    api_model = base_api_model
+    if "api_model" in cfg:
+        raw_model = cfg.get("api_model")
+        if raw_model is None or raw_model == "":
+            api_model = None
+            explicit.add("api_model")
+        elif isinstance(raw_model, str) and raw_model.strip():
+            api_model = raw_model.strip()
+            explicit.add("api_model")
+        else:
+            logger.warning("Ignoring invalid api_model %r for agent %r", raw_model, agent_id)
+
+    allow_remote_api = base_allow_remote_api
+    if "allow_remote_api" in cfg:
+        raw_remote = cfg.get("allow_remote_api")
+        if isinstance(raw_remote, bool):
+            allow_remote_api = raw_remote
+            explicit.add("allow_remote_api")
+        else:
+            logger.warning("Ignoring non-boolean allow_remote_api %r for agent %r", raw_remote, agent_id)
+
+    return transport, api_url, api_key_env, api_model, allow_remote_api, frozenset(explicit)
+
+
 def _merge_custom_agents(
     registry: dict[str, AgentSpec],
     agents_json_path: Path,
@@ -312,10 +401,28 @@ def _merge_custom_agents(
             if isinstance(cfg.get("binary"), str) and cfg["binary"].strip():
                 binary = cfg["binary"].strip()
 
+            (
+                transport,
+                api_url,
+                api_key_env,
+                api_model,
+                allow_remote_api,
+                explicit_fields,
+            ) = _parse_transport_overrides(
+                cfg,
+                clean_id,
+                base_transport=existing.transport,
+                base_api_url=existing.api_url,
+                base_api_key_env=existing.api_key_env,
+                base_api_model=existing.api_model,
+                base_allow_remote_api=existing.allow_remote_api,
+                base_explicit=existing._explicit_fields,
+            )
+
             installed = existing.installed
             if isinstance(cfg.get("installed"), bool):
                 installed = cfg["installed"]
-            elif adapter == "mcp":
+            elif adapter == "mcp" or (adapter == "hermes" and transport == "api"):
                 installed = True
 
             registry[clean_id] = replace(
@@ -328,6 +435,12 @@ def _merge_custom_agents(
                 profile=profile,
                 binary=binary,
                 installed=installed,
+                transport=transport,
+                api_url=api_url,
+                api_key_env=api_key_env,
+                api_model=api_model,
+                allow_remote_api=allow_remote_api,
+                _explicit_fields=explicit_fields,
             )
             continue
 
@@ -345,12 +458,21 @@ def _merge_custom_agents(
             except ValueError:
                 logger.warning("Ignoring invalid profile %r for custom agent %r", cfg["profile"], clean_id)
 
+        (
+            transport,
+            api_url,
+            api_key_env,
+            api_model,
+            allow_remote_api,
+            explicit_fields,
+        ) = _parse_transport_overrides(cfg, clean_id)
+
         default_color, default_btn_bg, default_chrome = deterministic_palette_for(clean_id)
         bin_path = resolved_bins.get(adapter)
         if isinstance(cfg.get("binary"), str) and cfg["binary"].strip():
             bin_path = cfg["binary"].strip()
         installed = bool(cfg["installed"]) if isinstance(cfg.get("installed"), bool) else (
-            True if adapter == "mcp" else bool(bin_path)
+            True if (adapter == "mcp" or (adapter == "hermes" and transport == "api")) else bool(bin_path)
         )
         name = (
             str(cfg["name"]).strip()[:48]
@@ -369,6 +491,12 @@ def _merge_custom_agents(
             binary=bin_path,
             installed=installed,
             source="custom",
+            transport=transport,
+            api_url=api_url,
+            api_key_env=api_key_env,
+            api_model=api_model,
+            allow_remote_api=allow_remote_api,
+            _explicit_fields=explicit_fields,
         )
 
 

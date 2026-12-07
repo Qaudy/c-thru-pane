@@ -119,6 +119,71 @@ def test_discover_agents_merges_custom_agents_json(tmp_path: Path):
     assert reg["goose"].installed is True
 
 
+def test_discover_agents_parses_hermes_transport_settings(tmp_path: Path):
+    store = ConfigStore(tmp_path / "cfg")
+    store.config_dir.mkdir(parents=True, exist_ok=True)
+    profiles_dir = tmp_path / "profiles"
+    (profiles_dir / "ivy").mkdir(parents=True)
+    (profiles_dir / "ivy" / "config.yaml").write_text("model: x\n", encoding="utf-8")
+
+    (store.config_dir / "agents.json").write_text(
+        json.dumps(
+            {
+                "ivy": {
+                    "transport": "api",
+                    "api_url": "http://127.0.0.1:8642/p/ivy/v1",
+                    "api_key_env": "HERMES_IVY_KEY",
+                    "api_model": "hermes-ivy",
+                    "allow_remote_api": False,
+                    "api_key": "sk-must-be-ignored",
+                },
+                "hermes-remote": {
+                    "adapter": "hermes",
+                    "profile": "ops",
+                    "transport": "auto",
+                    "api_url": "https://hermes.example.com",
+                    "api_key_env": "HERMES_OPS_KEY",
+                    "api_model": "hermes-ops",
+                    "allow_remote_api": True,
+                },
+                "bad-cfg": {
+                    "adapter": "hermes",
+                    "transport": "grpc",
+                    "api_key_env": "not-valid-env!",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reg = discover_agents(
+        store,
+        hermes_profiles_dir=profiles_dir,
+        which_fn=lambda _: None,
+    )
+    ivy = reg["ivy"]
+    assert ivy.transport == "api"
+    assert ivy.api_url == "http://127.0.0.1:8642/p/ivy/v1"
+    assert ivy.api_key_env == "HERMES_IVY_KEY"
+    assert ivy.api_model == "hermes-ivy"
+    assert ivy.allow_remote_api is False
+    assert ivy.installed is True
+    assert not hasattr(ivy, "api_key")
+
+    remote = reg["hermes-remote"]
+    assert remote.adapter == "hermes"
+    assert remote.profile == "ops"
+    assert remote.transport == "auto"
+    assert remote.api_url == "https://hermes.example.com"
+    assert remote.api_key_env == "HERMES_OPS_KEY"
+    assert remote.api_model == "hermes-ops"
+    assert remote.allow_remote_api is True
+
+    bad = reg["bad-cfg"]
+    assert bad.transport == "cli"
+    assert bad.api_key_env is None
+
+
 def test_resolve_agent_spec_dynamic_and_builtin_fallback():
     spec = resolve_agent_spec("my-bot", {})
     assert spec.id == "my-bot"

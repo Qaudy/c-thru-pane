@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import signal
 import sys
 import urllib.error
@@ -16,8 +17,14 @@ from datetime import datetime
 
 from aiohttp import web
 
-from .agents import discover_agents
-from .chat_runner import DEFAULT_CHAT_IDLE_TIMEOUT, DEFAULT_CHAT_WALL_TIMEOUT, AgentChatRunner
+from .agents import ENV_VAR_NAME_RE, VALID_TRANSPORTS, discover_agents
+from .chat_runner import (
+    DEFAULT_CHAT_IDLE_TIMEOUT,
+    DEFAULT_CHAT_WALL_TIMEOUT,
+    DEFAULT_HERMES_API_URL,
+    DEFAULT_HERMES_TRANSPORT,
+    AgentChatRunner,
+)
 from .config import ConfigStore
 from .hub import BridgeHub
 from .mcp_server import build_mcp_app
@@ -35,12 +42,24 @@ async def _run_servers(
     chat_idle_timeout: float,
     chat_wall_timeout: float,
     strict_agent_tokens: bool = False,
+    hermes_transport: str = DEFAULT_HERMES_TRANSPORT,
+    hermes_api_url: str = DEFAULT_HERMES_API_URL,
+    hermes_api_key_env: str | None = None,
+    allow_remote_hermes_api: bool = False,
 ) -> None:
     created_mcp = store.ensure_mcp_token()
     created_admin = store.ensure_admin_token()
     hub = BridgeHub(store)
     chat_runner = AgentChatRunner(
-        store, hub=hub, mcp_port=mcp_port, idle_timeout=chat_idle_timeout, wall_timeout=chat_wall_timeout
+        store,
+        hub=hub,
+        mcp_port=mcp_port,
+        idle_timeout=chat_idle_timeout,
+        wall_timeout=chat_wall_timeout,
+        hermes_transport=hermes_transport,
+        hermes_api_url=hermes_api_url,
+        hermes_api_key_env=hermes_api_key_env,
+        allow_remote_hermes_api=allow_remote_hermes_api,
     )
 
     ws_app = build_ws_gateway_app(store, hub, chat_handler=chat_runner)
@@ -319,6 +338,29 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Reject legacy global mcp.token and require per-agent or scoped tokens",
     )
+    env_hermes_transport = (os.environ.get("CTHRU_HERMES_TRANSPORT") or DEFAULT_HERMES_TRANSPORT).strip().lower()
+    p_serve.add_argument(
+        "--hermes-transport",
+        choices=["cli", "api", "auto"],
+        default=env_hermes_transport,
+        help="Hermes chat transport: cli (stdin), api (persistent gateway HTTP), or auto (API with CLI fallback)",
+    )
+    p_serve.add_argument(
+        "--hermes-api-url",
+        default=os.environ.get("CTHRU_HERMES_API_URL") or DEFAULT_HERMES_API_URL,
+        help="Base URL for Persistent Hermes Gateway API (default: %(default)s)",
+    )
+    p_serve.add_argument(
+        "--hermes-api-key-env",
+        default=os.environ.get("CTHRU_HERMES_API_KEY_ENV") or None,
+        help="Environment variable name holding the Hermes API bearer token",
+    )
+    p_serve.add_argument(
+        "--allow-remote-hermes-api",
+        action="store_true",
+        default=False,
+        help="Allow non-loopback Hermes API URLs (requires https://)",
+    )
 
     p_pair = sub.add_parser("pair", help="Create or rotate a pairing token for a browser device")
     p_pair.add_argument("device_id", help="Short device name, e.g. home-vivaldi or work-chrome")
@@ -391,6 +433,12 @@ def main(argv: list[str] | None = None) -> int:
             for seconds in (args.chat_idle_timeout, args.chat_wall_timeout)
         ):
             p_serve.error("Chat timeouts must be finite and positive")
+        if args.hermes_transport not in VALID_TRANSPORTS:
+            p_serve.error(f"Invalid --hermes-transport '{args.hermes_transport}'")
+        if args.hermes_api_key_env and not ENV_VAR_NAME_RE.fullmatch(args.hermes_api_key_env):
+            p_serve.error(
+                f"Invalid --hermes-api-key-env '{args.hermes_api_key_env}' (must be an env var name)"
+            )
         ws_port = args.ws_port or store.config.ws_port
         mcp_port = args.mcp_port or store.config.mcp_port
         serve_kwargs: dict[str, object] = {
@@ -399,6 +447,14 @@ def main(argv: list[str] | None = None) -> int:
         }
         if args.strict_agent_tokens:
             serve_kwargs["strict_agent_tokens"] = True
+        if args.hermes_transport != DEFAULT_HERMES_TRANSPORT:
+            serve_kwargs["hermes_transport"] = args.hermes_transport
+        if args.hermes_api_url != DEFAULT_HERMES_API_URL:
+            serve_kwargs["hermes_api_url"] = args.hermes_api_url
+        if args.hermes_api_key_env:
+            serve_kwargs["hermes_api_key_env"] = args.hermes_api_key_env
+        if args.allow_remote_hermes_api:
+            serve_kwargs["allow_remote_hermes_api"] = True
         asyncio.run(_run_servers(store, ws_port, mcp_port, **serve_kwargs))
         return 0
     if args.command == "pair":
