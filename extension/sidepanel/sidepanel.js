@@ -932,7 +932,8 @@ function renderContextBar() {
     lastAttachedTabIds = new Set(tabs.map((t) => t.tab_id));
   }
 
-  for (const tab of tabs) {
+  if (tabs.length === 1) {
+    const tab = tabs[0];
     const isNewChip = !switchedAgent && !lastAttachedTabIds.has(tab.tab_id);
     const chip = document.createElement("span");
     chip.className = `tab-chip${tab.blocked ? " blocked" : ""}${isNewChip ? " chip-enter" : ""}`;
@@ -954,6 +955,32 @@ function renderContextBar() {
 
     chip.append(title, x);
     tabsList.appendChild(chip);
+  } else if (tabs.length > 1) {
+    const primary = tabs[0];
+    const extraCount = tabs.length - 1;
+    const hasBlocked = tabs.some((t) => t.blocked);
+    const isNewChip = !switchedAgent && tabs.some((t) => !lastAttachedTabIds.has(t.tab_id));
+
+    const stackBtn = document.createElement("button");
+    stackBtn.type = "button";
+    stackBtn.className = `tab-chip tab-stack-chip${hasBlocked ? " blocked" : ""}${isNewChip ? " chip-enter" : ""}`;
+    stackBtn.title = tabs.map((t) => t.title || t.url || `Tab ${t.tab_id}`).join("\n");
+    stackBtn.setAttribute("aria-label", `${tabs.length} attached tabs — click to manage`);
+
+    const title = document.createElement("span");
+    title.className = "tab-chip-title";
+    title.textContent = primary.blocked ? `[Blocked] ${primary.title}` : primary.title;
+
+    const countBadge = document.createElement("span");
+    countBadge.className = "tab-stack-count";
+    countBadge.textContent = `+${extraCount}`;
+
+    stackBtn.append(title, countBadge);
+    stackBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleTabPickerPopover();
+    });
+    tabsList.appendChild(stackBtn);
   }
   lastAttachedTabIds = new Set(tabs.map((t) => t.tab_id));
 
