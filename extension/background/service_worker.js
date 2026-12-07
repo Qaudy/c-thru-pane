@@ -45,6 +45,7 @@ const state = {
   wsStatus: "disconnected", // disconnected | connecting | connected | error
   wsError: "",
   allowChat: true,
+  chatHistoryScope: "device", // device | shared (synced with Hub)
   paused: false,
   policyRevision: 0,
   approvedDomains: new Set(), // per-agent session allowlist: `${agentId}:${host}`
@@ -139,6 +140,45 @@ function finishChatRequest(agentId) {
   for (const [tabId, entry] of activeOverlays) {
     if (entry.agentMeta?.id === agentId) clearOverlayState(tabId, { notify: "idle" });
   }
+}
+
+function applyHubChatHistory(rawHistory, nextScope = null) {
+  if (nextScope === "device" || nextScope === "shared") {
+    state.chatHistoryScope = nextScope;
+  }
+  if (rawHistory && typeof rawHistory === "object") {
+    chatHistoryByAgent.clear();
+    for (const [aid, entries] of Object.entries(rawHistory)) {
+      if (isValidAgentSlug(aid) && Array.isArray(entries)) {
+        chatHistoryByAgent.set(
+          aid.trim().toLowerCase(),
+          entries.slice(-MAX_CHAT_HISTORY_PER_AGENT).map((e) => ({
+            role: typeof e?.role === "string" ? e.role : "assistant",
+            text: typeof e?.text === "string" ? e.text : "",
+            ...(e?.picked && typeof e.picked === "object"
+              ? {
+                  picked: {
+                    tag: String(e.picked.tag || "").slice(0, 32),
+                    label: String(e.picked.label || "").slice(0, 120),
+                  },
+                }
+              : {}),
+            ...(Array.isArray(e?.tools) ? { tools: e.tools.filter((t) => typeof t === "string") } : {}),
+          }))
+        );
+      }
+    }
+    scheduleChatHistoryPersist(true);
+  }
+  const historyObj = {};
+  for (const [aid, entries] of chatHistoryByAgent.entries()) {
+    historyObj[aid] = entries;
+  }
+  broadcastUi({
+    type: "ui:chat_history_sync",
+    scope: state.chatHistoryScope,
+    history: historyObj,
+  });
 }
 
 function applyChatEventToHistory(ev, targetAgent) {
@@ -494,6 +534,7 @@ async function buildUiStateSnapshot() {
     wsStatus: state.wsStatus,
     wsError: state.wsError,
     allowChat: state.allowChat,
+    chatHistoryScope: state.chatHistoryScope,
     paused: state.paused,
     approvedDomains: Array.from(state.approvedDomains),
     attachedTabs,
@@ -702,10 +743,16 @@ async function connectToHub({ reconnect = false } = {}) {
       if (Array.isArray(msg.agents)) {
         applyAgentsList(msg.agents);
       }
+      if (msg.chat_history_scope || msg.chat_history) {
+        applyHubChatHistory(msg.chat_history, msg.chat_history_scope);
+      }
       await setOffscreenKeepalive(true);
       if (ws !== socket || state.wsStatus !== "connected") return;
       await pushStateToHub();
       addAudit({ agent: "system", tool: "connect", status: "ok", detail: `Connected as ${msg.device_id}` });
+      await broadcastUiState();
+    } else if (msg.type === "chat_history_sync") {
+      applyHubChatHistory(msg.history, msg.scope);
       await broadcastUiState();
     } else if (msg.type === "agents_updated") {
       if (Array.isArray(msg.agents)) {
@@ -1689,7 +1736,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         for (const [aid, reqId] of activeChatRequests.entries()) {
           activeObj[aid] = reqId;
         }
-        sendResponse({ ok: true, history: historyObj, activeRequests: activeObj });
+        sendResponse({
+          ok: true,
+          scope: state.chatHistoryScope,
+          history: historyObj,
+          activeRequests: activeObj,
+        });
+        return;
+      }
+
+      case "ui:set_chat_scope": {
+        const nextScope = msg.scope === "shared" ? "shared" : "device";
+        state.chatHistoryScope = nextScope;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "set_chat_scope", scope: nextScope }));
+        }
+        await broadcastUiState();
+        sendResponse({ ok: true, scope: nextScope });
         return;
       }
 

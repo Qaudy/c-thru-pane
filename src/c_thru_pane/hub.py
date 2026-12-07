@@ -516,6 +516,59 @@ class BridgeHub:
         else:
             device_id = requested_device or default_device_id
 
+        if tool_name == "chat_post":
+            text = str(args.get("message") or "").strip()[:16_000]
+            if not text:
+                raise HubError("Missing non-empty 'message' parameter.")
+            # Resolve target device (or save to Hub even if the paired browser is currently offline)
+            target_dev = device_id
+            online_conn = None
+            try:
+                online_conn = self._resolve_device(target_dev)
+                target_dev = online_conn.device_id
+            except HubError:
+                if target_dev:
+                    self.store.reload_if_changed()
+                    rec = self.store.config.devices.get(target_dev)
+                    if not rec or rec.revoked or not rec.allow_mcp:
+                        raise
+                else:
+                    raise
+            scope = self.store.get_device_chat_scope(target_dev)
+            self.store.append_chat_entries(
+                target_dev,
+                clean_agent,
+                [{"role": "assistant", "text": text}],
+                scope=scope,
+            )
+            if online_conn is None:
+                return [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "ok": True,
+                                "agent": clean_agent,
+                                "device_id": target_dev,
+                                "scope": scope,
+                                "saved_on_hub": True,
+                                "delivered_live": False,
+                                "note": "Browser is currently offline; message saved on Hub and will appear when it reconnects.",
+                            },
+                            indent=2,
+                        ),
+                    }
+                ]
+            _, result = await self.call_device(
+                target_dev,
+                agent_id=clean_agent,
+                tool=tool_name,
+                params={**args, "message": text},
+                timeout=35.0,
+            )
+            result = {**result, "saved_on_hub": True, "scope": scope, "delivered_live": True}
+            return [{"type": "text", "text": json.dumps(result, indent=2)}]
+
         needs_approval_budget = (
             tool_name in MUTATING_TOOLS
             or (tool_name == "tabs_context" and bool(args.get("create_if_empty")))

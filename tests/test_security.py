@@ -270,7 +270,7 @@ def test_tool_argument_schema_validation_blocks_scroll_injection():
 
 
 def test_v013_tool_schemas_and_sets():
-    assert __version__ == "0.3.1"
+    assert __version__ == "0.3.2"
 
     # MUTATING_TOOLS & UNTRUSTED_OUTPUT_TOOLS membership
     assert "hover" in MUTATING_TOOLS
@@ -403,3 +403,26 @@ def test_validate_profile_name():
     for bad in ("", "-p", "--flag", ".hidden", "ivy;rm", "a/b", "ivy space", "p" * 65):
         with pytest.raises(ValueError):
             validate_profile_name(bad)
+
+
+def test_hub_chat_history_device_and_shared_scopes(tmp_path):
+    store = ConfigStore(tmp_path)
+    store.pair_device("home-chrome")
+    store.pair_device("work-vivaldi")
+
+    # Default scope is per-device (work and home stay isolated)
+    assert store.get_device_chat_scope("home-chrome") == "device"
+    store.append_chat_entries("home-chrome", "kei", [{"role": "user", "text": "home only"}])
+    assert store.load_chat_history("home-chrome")["kei"][0]["text"] == "home only"
+    assert "kei" not in store.load_chat_history("work-vivaldi")
+
+    # Switching home-chrome and work-vivaldi to shared gives both the same shared thread
+    assert store.set_device_chat_scope("home-chrome", "shared") == "shared"
+    assert store.set_device_chat_scope("work-vivaldi", "shared") == "shared"
+    store.append_chat_entries("home-chrome", "kei", [{"role": "assistant", "text": "shared hello"}])
+    assert store.load_chat_history("work-vivaldi")["kei"][0]["text"] == "shared hello"
+
+    # Clearing shared history removes it for both while leaving device-scoped history intact
+    store.clear_chat_history("work-vivaldi", "kei")
+    assert "kei" not in store.load_chat_history("home-chrome")
+    assert store.load_chat_history("home-chrome", scope="device")["kei"][0]["text"] == "home only"

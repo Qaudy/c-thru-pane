@@ -447,7 +447,10 @@ class AgentChatRunner:
         self._running: dict[tuple[str, str], _ChatTurn] = {}
 
     async def handle_chat_reset(self, device_id: str, agent_id: str) -> None:
-        self._sessions.pop((device_id, agent_id), None)
+        scope = self.store.get_device_chat_scope(device_id)
+        skey = ("shared", agent_id) if scope == "shared" else (device_id, agent_id)
+        self._sessions.pop(skey, None)
+        self.store.clear_chat_history(device_id, agent_id, scope=scope)
 
     async def handle_chat_cancel(self, device_id: str, session_id: str) -> None:
         for (owner, _), turn in self._running.items():
@@ -579,8 +582,19 @@ class AgentChatRunner:
             attached_tabs=payload.get("attached_tabs"),
             picked_element=payload.get("picked_element"),
         )
-        skey = (device_id, agent_id)
+        scope = self.store.get_device_chat_scope(device_id)
+        skey = ("shared", agent_id) if scope == "shared" else (device_id, agent_id)
         existing_sid = self._sessions.get(skey)
+
+        picked_raw = payload.get("picked_element")
+        picked_el = picked_raw.get("element") if isinstance(picked_raw, dict) else None
+        user_record: dict[str, Any] = {"role": "user", "text": raw_message}
+        if isinstance(picked_el, dict):
+            user_record["picked"] = {
+                "tag": str(picked_el.get("tag") or "")[:32],
+                "label": str(picked_el.get("text") or picked_el.get("ref") or "")[:120],
+            }
+        self.store.append_chat_entries(device_id, agent_id, [user_record], scope=scope)
         argv = build_agent_argv(
             agent_id,
             binary,
@@ -626,6 +640,8 @@ class AgentChatRunner:
         proc = await asyncio.shield(turn.spawn_task)
         turn.stderr_task = asyncio.create_task(_drain_stderr(proc.stderr))
         loop = asyncio.get_running_loop()
+        assistant_chunks: list[str] = []
+        assistant_tools: list[str] = []
         try:
             async with asyncio.timeout(self.idle_timeout) as idle:
                 streamed_any = False
@@ -642,9 +658,11 @@ class AgentChatRunner:
                     if parsed.get("session_id"):
                         self._sessions[skey] = parsed["session_id"]
                     if parsed.get("tool"):
+                        assistant_tools.append(str(parsed["tool"]))
                         await self._send_event(ws, request_id, "tool", tool=parsed["tool"])
                     if parsed.get("delta"):
                         streamed_any = True
+                        assistant_chunks.append(parsed["delta"])
                         await self._send_event(ws, request_id, "delta", text=parsed["delta"])
                     elif parsed.get("full_text"):
                         full = parsed["full_text"]
@@ -652,8 +670,10 @@ class AgentChatRunner:
                             diff = full[len(last_full_text):] if full.startswith(last_full_text) else full
                             last_full_text = full
                             if diff:
+                                assistant_chunks.append(diff)
                                 await self._send_event(ws, request_id, "delta", text=diff)
                     elif parsed.get("final_text") and not streamed_any and not last_full_text:
+                        assistant_chunks.append(parsed["final_text"])
                         await self._send_event(ws, request_id, "delta", text=parsed["final_text"])
 
                 rc = await proc.wait()
@@ -661,9 +681,35 @@ class AgentChatRunner:
         except TimeoutError:
             if not idle.expired():
                 raise
-            return "Chat turn timed out waiting for agent output or exit."
+            err_msg = "Chat turn timed out waiting for agent output or exit."
+            combined = "".join(assistant_chunks)
+            combined = f"{combined}\n\nError: {err_msg}" if combined else f"Error: {err_msg}"
+            self.store.append_chat_entries(
+                device_id,
+                agent_id,
+                [{"role": "assistant", "text": combined, "tools": assistant_tools}],
+                scope=scope,
+            )
+            return err_msg
         if rc != 0:
-            return err_text or f"{agent_id} exited with code {rc}"
+            err_msg = err_text or f"{agent_id} exited with code {rc}"
+            combined = "".join(assistant_chunks)
+            combined = f"{combined}\n\nError: {err_msg}" if combined else f"Error: {err_msg}"
+            self.store.append_chat_entries(
+                device_id,
+                agent_id,
+                [{"role": "assistant", "text": combined, "tools": assistant_tools}],
+                scope=scope,
+            )
+            return err_msg
+        final_body = "".join(assistant_chunks)
+        if final_body or assistant_tools:
+            self.store.append_chat_entries(
+                device_id,
+                agent_id,
+                [{"role": "assistant", "text": final_body, "tools": assistant_tools}],
+                scope=scope,
+            )
         return None
 
     async def _cleanup_turn(self, turn: _ChatTurn) -> None:

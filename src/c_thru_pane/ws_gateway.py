@@ -195,6 +195,8 @@ def build_ws_gateway_app(
             paused=bool(auth.get("paused", False)),
             extension_version=str(auth.get("extension_version") or "0.1.0")[:32],
         )
+        chat_scope = store.get_device_chat_scope(conn.device_id)
+        chat_history = store.load_chat_history(conn.device_id, scope=chat_scope)
         await ws.send_str(
             json.dumps(
                 {
@@ -205,6 +207,8 @@ def build_ws_gateway_app(
                     "allow_mcp": record.allow_mcp,
                     "protocol_version": PROTOCOL_VERSION,
                     "agents": hub.list_agents(),
+                    "chat_history_scope": chat_scope,
+                    "chat_history": chat_history,
                 }
             )
         )
@@ -234,6 +238,24 @@ def build_ws_gateway_app(
                         conn.last_heartbeat = time.time()
                         store.record_device_seen(conn.record)
                         await ws.send_str(json.dumps({"type": "pong", "ts": data.get("ts")}))
+                    elif mtype == "set_chat_scope":
+                        if not await hub.enforce_live_device_validity(conn.device_id):
+                            break
+                        try:
+                            new_scope = store.set_device_chat_scope(
+                                conn.device_id, str(data.get("scope") or "device")
+                            )
+                        except ValueError as exc:
+                            await ws.send_json({"type": "chat_scope_error", "error": str(exc)})
+                            continue
+                        synced_history = store.load_chat_history(conn.device_id, scope=new_scope)
+                        await ws.send_json(
+                            {
+                                "type": "chat_history_sync",
+                                "scope": new_scope,
+                                "history": synced_history,
+                            }
+                        )
                     elif mtype == "chat_send":
                         if not await hub.enforce_live_device_validity(conn.device_id):
                             break

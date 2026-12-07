@@ -1099,6 +1099,17 @@ function renderSafetyModeRadios(modeKey) {
   });
 }
 
+function renderChatScopeRadios(scopeKey) {
+  const group = $("chatScopeGroup");
+  if (!group) return;
+  const eff = scopeKey === "shared" ? "shared" : "device";
+  group.querySelectorAll(".mode-option").forEach((btn) => {
+    const active = btn.dataset.scope === eff;
+    btn.classList.toggle("selected", active);
+    btn.setAttribute("aria-checked", String(active));
+  });
+}
+
 function renderSettings({ force = false } = {}) {
   renderAgentColors();
   if (!currentState) return;
@@ -1114,6 +1125,7 @@ function renderSettings({ force = false } = {}) {
     $("saveBlockedBtn")?.classList.add("hidden");
   }
   renderSafetyModeRadios(s.safetyMode || "work_strict");
+  renderChatScopeRadios(currentState.chatHistoryScope || "device");
 
   const tokenPill = $("tokenSavedHint");
   tokenPill.classList.toggle("hidden", !s.hasToken);
@@ -1239,6 +1251,20 @@ $("safetyModeGroup").querySelectorAll(".mode-option").forEach((btn) => {
     if (!nextMode) return;
     renderSafetyModeRadios(nextMode);
     await saveSettingsFromForm({ toastId: "safetySavedToast" });
+  });
+});
+
+$("chatScopeGroup").querySelectorAll(".mode-option").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const nextScope = btn.dataset.scope;
+    if (!nextScope) return;
+    renderChatScopeRadios(nextScope);
+    const res = await sendBg({ type: "ui:set_chat_scope", scope: nextScope });
+    if (res?.ok) {
+      flashSavedToast("chatScopeSavedToast");
+    } else if (res?.error) {
+      showLocalError(res.error);
+    }
   });
 });
 
@@ -1497,6 +1523,29 @@ chrome.runtime.onMessage.addListener((msg) => {
     renderContextBar();
     switchView("chat");
     $("chatInput").focus();
+  } else if (msg.type === "ui:chat_history_sync") {
+    if (msg.scope && currentState) {
+      currentState.chatHistoryScope = msg.scope;
+      renderChatScopeRadios(msg.scope);
+    }
+    if (msg.history && typeof msg.history === "object") {
+      chatHistory.clear();
+      for (const [aid, entries] of Object.entries(msg.history)) {
+        if (Array.isArray(entries)) {
+          chatHistory.set(
+            aid,
+            entries.map((e) => ({
+              role: e.role,
+              text: e.text || "",
+              ...(e.picked ? { picked: e.picked } : {}),
+              tools: Array.isArray(e.tools) ? [...e.tools] : [],
+              requestId: e.requestId || "",
+            }))
+          );
+        }
+      }
+      renderChat();
+    }
   } else if (msg.type === "ui:chat_post" && msg.agentId && msg.entry) {
     const history = getAgentHistory(msg.agentId);
     history.push({

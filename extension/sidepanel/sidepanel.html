@@ -339,6 +339,33 @@
 
             <section class="flat-section">
               <div class="section-head">
+                <h2 class="section-title">Chat History</h2>
+                <span id="chatScopeSavedToast" class="saved-toast hidden" role="status" aria-live="polite">Saved</span>
+              </div>
+
+              <div class="field">
+                <span class="field-label">Hub Persistence Scope</span>
+                <div id="chatScopeGroup" class="mode-list" role="radiogroup" aria-label="Chat History Scope">
+                  <button type="button" class="mode-option" data-scope="device" role="radio" aria-checked="true">
+                    <span class="mode-radio" aria-hidden="true"></span>
+                    <span class="mode-option-body">
+                      <span class="mode-option-title">This browser only</span>
+                      <span class="mode-option-desc">Saved on Hub per device · keeps work &amp; home separate</span>
+                    </span>
+                  </button>
+                  <button type="button" class="mode-option" data-scope="shared" role="radio" aria-checked="false">
+                    <span class="mode-radio" aria-hidden="true"></span>
+                    <span class="mode-option-body">
+                      <span class="mode-option-title">Shared across browsers</span>
+                      <span class="mode-option-desc">Saved on Hub per agent · same thread on opted-in devices</span>
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <section class="flat-section">
+              <div class="section-head">
                 <h2 class="section-title">Agent Colors</h2>
                 <span id="colorsSavedToast" class="saved-toast hidden" role="status" aria-live="polite">Saved</span>
               </div>

@@ -23,6 +23,38 @@ except ImportError:  # POSIX
 from .security import generate_token, hash_token, normalize_agent_id, validate_device_id, verify_token
 
 LAST_SEEN_WRITE_INTERVAL = 60.0
+CHAT_HISTORY_SCOPES = frozenset({"device", "shared"})
+MAX_CHAT_HISTORY_PER_AGENT = 80
+MAX_CHAT_TEXT_CHARS = 16_000
+
+
+def normalize_chat_scope(scope: str | None) -> str:
+    val = str(scope or "device").strip().lower()
+    if val not in CHAT_HISTORY_SCOPES:
+        raise ValueError(f"Invalid chat history scope '{scope}'. Use 'device' or 'shared'.")
+    return val
+
+
+def _sanitize_chat_entry(raw: dict) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    role = str(raw.get("role") or "assistant").strip().lower()
+    if role not in {"user", "assistant", "error"}:
+        role = "assistant"
+    text = str(raw.get("text") or "")[:MAX_CHAT_TEXT_CHARS]
+    out: dict = {"role": role, "text": text}
+    tools = raw.get("tools")
+    if isinstance(tools, list):
+        clean_tools = [str(t)[:120] for t in tools if isinstance(t, str) and t.strip()][:60]
+        if clean_tools:
+            out["tools"] = clean_tools
+    picked = raw.get("picked")
+    if isinstance(picked, dict):
+        tag = str(picked.get("tag") or "")[:32]
+        label = str(picked.get("label") or "")[:120]
+        if tag or label:
+            out["picked"] = {"tag": tag, "label": label}
+    return out
 
 
 def default_config_dir() -> Path:
@@ -85,6 +117,7 @@ class DeviceRecord:
     revoked: bool = False
     label: str = ""
     last_seen: float = 0.0
+    chat_history_scope: str = "device"
 
 
 @dataclass
@@ -110,6 +143,7 @@ class ConfigStore:
         self.mcp_token_path = self.config_dir / "mcp.token"
         self.admin_token_path = self.config_dir / "admin.token"
         self.workspaces_dir = self.config_dir / "workspaces"
+        self.chats_dir = self.config_dir / "chats"
         self.runtime_dir = self.config_dir / "runtime"
         self._state_sig: tuple[int, int] | None = None
         self.config = self._load_unlocked()
@@ -345,3 +379,116 @@ class ConfigStore:
         """Private 0700 directory outside agent workspaces for transient scoped MCP configs."""
         _ensure_private_dir(self.runtime_dir)
         return self.runtime_dir
+
+    # --- Hub-Persisted Chat History (per-device or shared across opted-in devices) ---
+
+    def get_device_chat_scope(self, device_id: str) -> str:
+        self.reload_if_changed()
+        rec = self.config.devices.get(device_id)
+        if not rec:
+            return "device"
+        scope = getattr(rec, "chat_history_scope", "device")
+        return scope if scope in CHAT_HISTORY_SCOPES else "device"
+
+    def set_device_chat_scope(self, device_id: str, scope: str) -> str:
+        clean_scope = normalize_chat_scope(scope)
+        with self._locked(exclusive=True):
+            self.config = self._load_unlocked()
+            rec = self.config.devices.get(device_id)
+            if not rec or rec.revoked:
+                raise ValueError(f"Unknown or revoked device '{device_id}'")
+            rec.chat_history_scope = clean_scope
+            self._save_unlocked()
+        return clean_scope
+
+    def _chat_scope_dir(self, device_id: str, scope: str) -> Path:
+        if scope == "shared":
+            return self.chats_dir / "shared"
+        clean_dev = validate_device_id(device_id)
+        return self.chats_dir / "devices" / clean_dev
+
+    def _chat_thread_path(self, device_id: str, agent_id: str, scope: str) -> Path:
+        clean_agent = normalize_agent_id(agent_id)
+        return self._chat_scope_dir(device_id, scope) / f"{clean_agent}.json"
+
+    def load_chat_history(self, device_id: str, *, scope: str | None = None) -> dict[str, list[dict]]:
+        eff_scope = normalize_chat_scope(scope) if scope is not None else self.get_device_chat_scope(device_id)
+        scope_dir = self._chat_scope_dir(device_id, eff_scope)
+        out: dict[str, list[dict]] = {}
+        with self._locked(exclusive=False):
+            if not scope_dir.is_dir() or scope_dir.is_symlink():
+                return out
+            for path in sorted(scope_dir.glob("*.json")):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    aid = normalize_agent_id(path.stem)
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                except (ValueError, OSError, json.JSONDecodeError):
+                    continue
+                raw_entries = raw.get("entries") if isinstance(raw, dict) else raw
+                if not isinstance(raw_entries, list):
+                    continue
+                clean = [
+                    e
+                    for item in raw_entries[-MAX_CHAT_HISTORY_PER_AGENT:]
+                    if (e := _sanitize_chat_entry(item)) is not None
+                ]
+                if clean:
+                    out[aid] = clean
+        return out
+
+    def append_chat_entries(
+        self,
+        device_id: str,
+        agent_id: str,
+        entries: list[dict],
+        *,
+        scope: str | None = None,
+    ) -> list[dict]:
+        eff_scope = normalize_chat_scope(scope) if scope is not None else self.get_device_chat_scope(device_id)
+        clean_new = [e for item in entries if (e := _sanitize_chat_entry(item)) is not None]
+        if not clean_new:
+            return []
+        path = self._chat_thread_path(device_id, agent_id, eff_scope)
+        with self._locked(exclusive=True):
+            existing: list[dict] = []
+            if path.is_file() and not path.is_symlink():
+                try:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    raw_entries = raw.get("entries") if isinstance(raw, dict) else raw
+                    if isinstance(raw_entries, list):
+                        existing = [
+                            e
+                            for item in raw_entries
+                            if (e := _sanitize_chat_entry(item)) is not None
+                        ]
+                except (OSError, json.JSONDecodeError):
+                    existing = []
+            merged = (existing + clean_new)[-MAX_CHAT_HISTORY_PER_AGENT:]
+            _write_private_json(
+                path,
+                {
+                    "scope": eff_scope,
+                    "agent_id": normalize_agent_id(agent_id),
+                    "updated_at": time.time(),
+                    "entries": merged,
+                },
+            )
+        return merged
+
+    def clear_chat_history(
+        self,
+        device_id: str,
+        agent_id: str,
+        *,
+        scope: str | None = None,
+    ) -> None:
+        eff_scope = normalize_chat_scope(scope) if scope is not None else self.get_device_chat_scope(device_id)
+        path = self._chat_thread_path(device_id, agent_id, eff_scope)
+        with self._locked(exclusive=True):
+            try:
+                if path.exists() and not path.is_symlink():
+                    path.unlink()
+            except OSError:
+                pass
