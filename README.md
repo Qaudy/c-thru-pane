@@ -1,8 +1,6 @@
 <div align="center">
 
-<img src="extension/icons/icon128.png" alt="C-Thru" width="84" height="84" />
-
-# C-Thru
+<img src="docs/images/hero-banner.png" alt="C-Thru — Security-first multi-agent browser companion" width="100%" />
 
 **A security-first, non-blocking multi-agent browser companion for Chrome, Vivaldi, Brave, Edge, and Arc.**
 
