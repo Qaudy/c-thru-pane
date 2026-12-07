@@ -1715,6 +1715,104 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: true });
         return;
 
+      case "ui:list_window_tabs": {
+        const tabs = await chrome.tabs.query({ currentWindow: true });
+        const result = [];
+        for (const t of tabs) {
+          if (!t?.id) continue;
+          const url = t.url || "";
+          const blank = isBlankOrNewTabUrl(url);
+          if (!blank) {
+            const check = checkUrlAllowed(url, state.settings.blockedDomains);
+            if (!check.allowed) continue;
+          }
+          const owner = await tabGroups.getTabOwner(t);
+          let domain = "";
+          if (!blank && url) {
+            try {
+              domain = new URL(url).hostname;
+            } catch {
+              domain = "";
+            }
+          }
+          result.push({
+            id: t.id,
+            title: (t.title || domain || "New Tab").slice(0, 120),
+            domain,
+            active: Boolean(t.active),
+            attachedTo: owner || null,
+          });
+        }
+        sendResponse({ ok: true, tabs: result });
+        return;
+      }
+
+      case "ui:attach_tab": {
+        const targetTabId = Number(msg.tabId);
+        let tab;
+        try {
+          tab = await chrome.tabs.get(targetTabId);
+        } catch {
+          sendResponse({ ok: false, error: "Tab no longer exists." });
+          return;
+        }
+        const url = tab.url || "";
+        if (!isBlankOrNewTabUrl(url)) {
+          const check = checkUrlAllowed(url, state.settings.blockedDomains);
+          if (!check.allowed) {
+            sendResponse({ ok: false, error: `Cannot attach tab: ${check.reason}` });
+            return;
+          }
+        }
+        const fallbackId = state.agents[0]?.id || "antigravity";
+        const agentId = isValidAgentSlug(msg.agentId)
+          ? msg.agentId.trim().toLowerCase()
+          : fallbackId;
+        const agentMeta = resolveAgentMeta(agentId);
+        cancelRpcs("Tab is being reassigned.", (rpc) => rpc.tabId === tab.id);
+        await cdp.enqueueTab(tab.id, async () => {
+          await tabGroups.attachTab(agentId, tab.id, agentMeta);
+          await cdp.setTabOwner(tab.id, agentId, url);
+        });
+        await pushStateToHub();
+        await broadcastUiState();
+        addAudit({
+          agent: agentId,
+          tool: "attach_tab",
+          status: "ok",
+          detail: tab.title || scrubUrl(url) || `tab ${tab.id}`,
+        });
+        sendResponse({ ok: true, tabId: tab.id });
+        return;
+      }
+
+      case "ui:new_attached_tab": {
+        const fallbackId = state.agents[0]?.id || "antigravity";
+        const agentId = isValidAgentSlug(msg.agentId)
+          ? msg.agentId.trim().toLowerCase()
+          : fallbackId;
+        const agentMeta = resolveAgentMeta(agentId);
+        const created = await chrome.tabs.create({ active: true });
+        if (!created?.id) {
+          sendResponse({ ok: false, error: "Could not open a new tab." });
+          return;
+        }
+        await cdp.enqueueTab(created.id, async () => {
+          await tabGroups.attachTab(agentId, created.id, agentMeta);
+          await cdp.setTabOwner(created.id, agentId, created.url || "about:blank");
+        });
+        await pushStateToHub();
+        await broadcastUiState();
+        addAudit({
+          agent: agentId,
+          tool: "attach_tab",
+          status: "ok",
+          detail: "New Tab",
+        });
+        sendResponse({ ok: true, tabId: created.id });
+        return;
+      }
+
       case "ui:attach_current_tab": {
         const active = await getActiveWebpageTab();
         if (!active?.id) {

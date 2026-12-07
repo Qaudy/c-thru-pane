@@ -67,6 +67,7 @@ let lastAttachedAgentId = null;
 let lastAttachedTabIds = new Set();
 let popoverOpen = false;
 let popoverHighlightIndex = -1;
+let tabPickerOpen = false;
 let userScrolledUp = false;
 
 const IS_MAC =
@@ -492,6 +493,7 @@ function updatePopoverHighlight(shouldScroll = true) {
 }
 
 function openAgentPopover() {
+  closeTabPickerPopover();
   const pop = $("agentPopover");
   const btn = $("agentSwitcherBtn");
   const agents = getAgentsList();
@@ -715,19 +717,11 @@ function renderAgentPopoverList() {
     dot.className = "agent-dot";
     dot.style.background = agent.color;
 
-    const metaWrap = document.createElement("div");
-    metaWrap.className = "agent-option-meta";
-
     const nameEl = document.createElement("span");
     nameEl.className = "agent-option-name";
     nameEl.textContent = agent.name;
 
-    const subEl = document.createElement("span");
-    subEl.className = "agent-option-sub";
-    subEl.textContent = agent.adapter || "Agent";
-
-    metaWrap.append(nameEl, subEl);
-    left.append(dot, metaWrap);
+    left.append(dot, nameEl);
 
     const right = document.createElement("div");
     right.className = "agent-option-right";
@@ -1530,6 +1524,145 @@ async function attachCurrentTab() {
   }
 }
 
+function positionTabPickerPopover() {
+  const btn = $("attachTabBtn");
+  const pop = $("tabPickerPopover");
+  if (!btn || !pop) return;
+  const rect = btn.getBoundingClientRect();
+  const margin = 12;
+  const popWidth = Math.min(288, window.innerWidth - margin * 2);
+  pop.style.width = `${popWidth}px`;
+  const left = Math.max(margin, Math.min(rect.left, window.innerWidth - popWidth - margin));
+  const bottom = Math.max(margin, window.innerHeight - rect.top + 8);
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.bottom = `${Math.round(bottom)}px`;
+  pop.style.top = "auto";
+}
+
+function closeTabPickerPopover() {
+  if (!tabPickerOpen) return;
+  const pop = $("tabPickerPopover");
+  const btn = $("attachTabBtn");
+  if (pop) pop.classList.add("hidden");
+  if (btn) btn.setAttribute("aria-expanded", "false");
+  tabPickerOpen = false;
+}
+
+function renderTabPickerList(tabs) {
+  const listEl = $("tabPickerList");
+  if (!listEl) return;
+  listEl.replaceChildren();
+
+  if (!Array.isArray(tabs) || tabs.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "tab-picker-empty";
+    empty.textContent = "No attachable tabs open in this window.";
+    listEl.appendChild(empty);
+    return;
+  }
+
+  const currentAgentMeta = getAgentMeta(selectedAgent);
+  for (const tab of tabs) {
+    const isMine = tab.attachedTo === selectedAgent;
+    const otherOwner = tab.attachedTo && !isMine ? getAgentMeta(tab.attachedTo) : null;
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `agent-option tab-option${isMine ? " selected" : ""}`;
+    btn.setAttribute("role", "menuitemcheckbox");
+    btn.setAttribute("aria-checked", String(isMine));
+
+    const left = document.createElement("div");
+    left.className = "agent-option-left";
+
+    const dot = document.createElement("span");
+    dot.className = "agent-dot tab-option-dot";
+    if (isMine) {
+      dot.style.background = currentAgentMeta.color;
+    } else if (otherOwner) {
+      dot.style.background = otherOwner.color;
+    } else if (tab.active) {
+      dot.style.background = "var(--text)";
+    } else {
+      dot.style.background = "var(--border-strong)";
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "agent-option-meta";
+
+    const titleEl = document.createElement("span");
+    titleEl.className = "agent-option-name";
+    titleEl.textContent = tab.title || "Untitled tab";
+    meta.appendChild(titleEl);
+
+    if (tab.domain) {
+      const domEl = document.createElement("span");
+      domEl.className = "tab-option-domain";
+      domEl.textContent = tab.domain;
+      meta.appendChild(domEl);
+    }
+
+    left.append(dot, meta);
+
+    const right = document.createElement("div");
+    right.className = "agent-option-right";
+
+    if (isMine) {
+      const checkWrap = document.createElement("span");
+      checkWrap.className = "agent-option-check";
+      checkWrap.appendChild(createSvgIcon("check", 14));
+      right.appendChild(checkWrap);
+    } else if (otherOwner) {
+      const ownerPill = document.createElement("span");
+      ownerPill.className = "tab-option-owner";
+      ownerPill.textContent = otherOwner.name;
+      right.appendChild(ownerPill);
+    }
+
+    btn.append(left, right);
+    btn.addEventListener("click", async () => {
+      if (isMine) {
+        await sendBg({ type: "ui:detach_tab", tabId: tab.id });
+      } else {
+        const res = await sendBg({
+          type: "ui:attach_tab",
+          tabId: tab.id,
+          agentId: selectedAgent,
+        });
+        if (res && !res.ok && res.error) {
+          showLocalError(res.error);
+          return;
+        }
+        showLocalError("");
+      }
+      // Refresh list in place so user can toggle multiple tabs cleanly
+      const refreshed = await sendBg({ type: "ui:list_window_tabs" });
+      if (refreshed?.ok && tabPickerOpen) {
+        renderTabPickerList(refreshed.tabs);
+      }
+    });
+    listEl.appendChild(btn);
+  }
+}
+
+async function openTabPickerPopover() {
+  closeAgentPopover();
+  const pop = $("tabPickerPopover");
+  const btn = $("attachTabBtn");
+  if (!pop || !btn) return;
+  const res = await sendBg({ type: "ui:list_window_tabs" });
+  renderTabPickerList(res?.ok ? res.tabs : []);
+  tabPickerOpen = true;
+  pop.classList.remove("hidden");
+  btn.setAttribute("aria-expanded", "true");
+  positionTabPickerPopover();
+}
+
+function toggleTabPickerPopover() {
+  if (tabPickerOpen) closeTabPickerPopover();
+  else openTabPickerPopover();
+}
+
 for (const id of ["hubUrlInput", "deviceIdInput", "tokenInput"]) {
   $(id).addEventListener("input", () => {
     settingsDirty = true;
@@ -1638,11 +1771,19 @@ $("agentSwitcherBtn").addEventListener("click", (e) => {
 });
 
 document.addEventListener("click", (e) => {
-  if (!popoverOpen) return;
-  const pop = $("agentPopover");
-  const btn = $("agentSwitcherBtn");
-  if (!pop.contains(e.target) && !btn.contains(e.target)) {
-    closeAgentPopover();
+  if (popoverOpen) {
+    const pop = $("agentPopover");
+    const btn = $("agentSwitcherBtn");
+    if (!pop.contains(e.target) && !btn.contains(e.target)) {
+      closeAgentPopover();
+    }
+  }
+  if (tabPickerOpen) {
+    const tabPop = $("tabPickerPopover");
+    const tabBtn = $("attachTabBtn");
+    if (tabPop && tabBtn && !tabPop.contains(e.target) && !tabBtn.contains(e.target)) {
+      closeTabPickerPopover();
+    }
   }
 });
 
@@ -1650,6 +1791,12 @@ document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
     e.preventDefault();
     toggleAgentPopover();
+    return;
+  }
+  if (tabPickerOpen && e.key === "Escape") {
+    e.preventDefault();
+    closeTabPickerPopover();
+    $("attachTabBtn")?.focus();
     return;
   }
   if (!popoverOpen) return;
@@ -1714,7 +1861,20 @@ $("errorDismissBtn").addEventListener("click", () => {
   renderErrorBanner();
 });
 
-$("attachTabBtn").addEventListener("click", () => attachCurrentTab());
+$("attachTabBtn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  toggleTabPickerPopover();
+});
+
+$("newAttachedTabBtn")?.addEventListener("click", async () => {
+  closeTabPickerPopover();
+  const res = await sendBg({ type: "ui:new_attached_tab", agentId: selectedAgent });
+  if (res && !res.ok && res.error) {
+    showLocalError(res.error);
+  } else {
+    showLocalError("");
+  }
+});
 
 $("pickElemBtn").addEventListener("click", async () => {
   const res = await sendBg({ type: "ui:start_element_picker", agentId: selectedAgent });

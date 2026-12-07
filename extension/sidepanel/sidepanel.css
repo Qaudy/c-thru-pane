@@ -1981,6 +1981,63 @@ textarea:focus-visible {
   text-overflow: ellipsis;
 }
 
+/* --- Floating Tab Picker Popover --- */
+
+.tab-picker-popover {
+  width: 288px;
+  max-height: 300px;
+}
+
+.tab-option-dot {
+  flex-shrink: 0;
+}
+
+.tab-option-domain {
+  font-size: 12px;
+  color: var(--subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tab-option-owner {
+  font-size: 12px;
+  color: var(--subtle);
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 999px;
+  padding: 2px 7px;
+  white-space: nowrap;
+}
+
+.tab-picker-empty {
+  padding: 12px 10px;
+  font-size: 12px;
+  color: var(--subtle);
+}
+
+.tab-picker-footer {
+  border-top: 1px solid var(--border);
+  margin-top: 6px;
+  padding-top: 6px;
+}
+
+.tab-picker-new-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  transition: background-color 120ms var(--ease);
+}
+
+.tab-picker-new-btn:hover {
+  background: var(--surface-hover);
+}
+
 .agent-option-sub {
   font-size: 12px;
   color: var(--subtle);

@@ -140,8 +140,10 @@
                   id="attachTabBtn"
                   class="icon-btn icon-btn-sm"
                   type="button"
-                  aria-label="Attach current tab"
-                  title="Attach active browser tab to this agent"
+                  aria-label="Attach or open tab"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
+                  title="Attach or open a tab for this agent"
                 >
                   <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <line x1="12" y1="5" x2="12" y2="19"></line>
@@ -411,6 +413,25 @@
         <kbd id="agentShortcutHint" class="kbd-hint">Ctrl K</kbd>
       </div>
       <div id="agentPopoverList" class="popover-list"></div>
+    </div>
+
+    <!-- Floating Tab Picker Popover (anchored above bottom-left + button) -->
+    <div id="tabPickerPopover" class="agent-popover tab-picker-popover hidden" role="menu" aria-label="Attach browser tab">
+      <div class="popover-header">
+        <span class="popover-header-left">
+          <span>Attach tab</span>
+        </span>
+      </div>
+      <div id="tabPickerList" class="popover-list"></div>
+      <div class="tab-picker-footer">
+        <button id="newAttachedTabBtn" class="tab-picker-new-btn" type="button">
+          <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="12" y1="5" x2="12" y2="19"></line>
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+          <span>New tab</span>
+        </button>
+      </div>
     </div>
   </div>
 
