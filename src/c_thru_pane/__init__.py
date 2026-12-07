@@ -1,3 +1,3 @@
 """C-Thru Pane — see-through, security-first multi-agent browser hub."""
 
-__version__ = "0.3.9"
+__version__ = "0.4.0"
