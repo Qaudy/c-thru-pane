@@ -1029,10 +1029,17 @@ function updateToolDisclosure(disclosureEl, summaryLabelEl, tools, isStreaming) 
   }
 }
 
-function renderToolTimeline(toolsEl, tools, isStreaming) {
+function renderToolTimeline(toolsEl, tools, isStreaming, notes = []) {
   if (!toolsEl) return;
   toolsEl.replaceChildren();
+  const safeNotes = Array.isArray(notes) ? notes : [];
   for (let i = 0; i < tools.length; i++) {
+    if (safeNotes[i]) {
+      const noteEl = document.createElement("div");
+      noteEl.className = "tool-note-item";
+      noteEl.textContent = safeNotes[i];
+      toolsEl.appendChild(noteEl);
+    }
     const isActive = Boolean(isStreaming && i === tools.length - 1);
     const step = document.createElement("div");
     step.className = isActive ? "tool-step active" : "tool-step";
@@ -1174,7 +1181,8 @@ function appendChatDom(entry, isStreaming = false) {
   const toolsEl = document.createElement("div");
   toolsEl.className = "tool-list";
   const tools = entry.tools || [];
-  renderToolTimeline(toolsEl, tools, isStreaming);
+  const notes = entry.notes || [];
+  renderToolTimeline(toolsEl, tools, isStreaming, notes);
   disclosureEl.append(summaryEl, toolsEl);
   updateToolDisclosure(disclosureEl, summaryLabelEl, tools, isStreaming);
 
@@ -2148,11 +2156,18 @@ chrome.runtime.onMessage.addListener((msg) => {
         scheduleStreamBodyRender(stream);
       }
     } else if (ev.event === "tool" && ev.tool) {
+      const toolIdx = stream.entry.tools.length;
+      if (!Array.isArray(stream.entry.notes)) stream.entry.notes = [];
+      if (stream.entry.text && stream.entry.text.trim()) {
+        stream.entry.notes[toolIdx] = stream.entry.text.trim();
+        stream.entry.text = "";
+        flushStreamBodyRender(stream);
+      }
       stream.entry.tools.push(ev.tool);
       if (selectedAgent === stream.agentId) {
         const niceLabel = formatToolStep(ev.tool);
         if (stream.toolsEl) {
-          renderToolTimeline(stream.toolsEl, stream.entry.tools, true);
+          renderToolTimeline(stream.toolsEl, stream.entry.tools, true, stream.entry.notes);
         }
         if (stream.disclosureEl && stream.summaryLabelEl) {
           updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, true);
@@ -2164,10 +2179,19 @@ chrome.runtime.onMessage.addListener((msg) => {
         scrollChatToBottom({ force: false });
       }
     } else if (ev.event === "done") {
+      if (!stream.entry.text.trim() && Array.isArray(stream.entry.notes)) {
+        for (let i = stream.entry.notes.length - 1; i >= 0; i--) {
+          if (stream.entry.notes[i]) {
+            stream.entry.text = stream.entry.notes[i];
+            stream.entry.notes[i] = "";
+            break;
+          }
+        }
+      }
       flushStreamBodyRender(stream);
       if (stream.workingEl) stream.workingEl.remove();
       if (stream.toolsEl) {
-        renderToolTimeline(stream.toolsEl, stream.entry.tools, false);
+        renderToolTimeline(stream.toolsEl, stream.entry.tools, false, stream.entry.notes);
       }
       if (stream.disclosureEl && stream.summaryLabelEl) {
         updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, false);
@@ -2179,7 +2203,7 @@ chrome.runtime.onMessage.addListener((msg) => {
       flushStreamBodyRender(stream);
       if (stream.workingEl) stream.workingEl.remove();
       if (stream.toolsEl) {
-        renderToolTimeline(stream.toolsEl, stream.entry.tools, false);
+        renderToolTimeline(stream.toolsEl, stream.entry.tools, false, stream.entry.notes);
       }
       if (stream.disclosureEl && stream.summaryLabelEl) {
         updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, false);

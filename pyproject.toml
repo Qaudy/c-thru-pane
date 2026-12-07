@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "c-thru-pane"
-version = "0.3.8"
+version = "0.3.9"
 description = "See-through, security-first multi-agent browser companion (Antigravity, Codex, Claude, Hermes) for Chrome, Vivaldi, and Chromium browsers"
 readme = "README.md"
 requires-python = ">=3.11"
