@@ -20,6 +20,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,13 +76,18 @@ def _sanitize_cmd_shim_arg(arg: str) -> str:
     """Make one argument survive cmd.exe re-parsing without changing its quoting state.
 
     cmd.exe cannot carry newlines at all (it stops at the first one), toggles its quote
-    state on every ``"`` (list2cmdline's ``\\"`` escape does not apply to cmd), and expands
-    ``%VAR%`` even inside quotes. Those characters are rewritten to inert look-alikes so
-    the prompt still reads naturally to the agent; nothing else is touched.
+    state on every ``"`` (list2cmdline's ``\\"`` escape does not apply to cmd), expands
+    ``%VAR%`` even inside quotes, and expands ``!VAR!`` when delayed expansion is on.
+    Those characters are rewritten to inert look-alikes so the prompt still reads
+    naturally to the agent; nothing else is touched.
+
+    Only ASCII space and tab trigger double-quoting in ``subprocess.list2cmdline`` —
+    Unicode whitespace such as NBSP (``\\u00a0``) does NOT, so bare-metachar checks
+    must test ASCII space/tab only.
     """
     out = arg.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ⏎ ")
-    out = out.replace('"', "”").replace("%", "％")
-    if out and not any(ch.isspace() for ch in out) and _CMD_BARE_METACHARS.intersection(out):
+    out = out.replace('"', "”").replace("%", "％").replace("!", "！")
+    if out and not any(ch in (" ", "\t") for ch in out) and _CMD_BARE_METACHARS.intersection(out):
         raise ValueError(
             "Refusing to pass an unquoted argument containing cmd.exe metacharacters "
             "through a .cmd/.bat shim."
@@ -95,7 +101,7 @@ def wrap_windows_cmd_shim(
     os_name: str | None = None,
     comspec: str | None = None,
 ) -> list[str]:
-    """Route Windows .cmd/.bat CLI shims through ``cmd.exe /d /s /c`` as an argv list.
+    """Route Windows .cmd/.bat CLI shims through ``cmd.exe /d /v:off /s /c`` as an argv list.
 
     CreateProcess cannot execute batch files directly; npm-installed CLIs (claude.cmd,
     codex.cmd) need cmd.exe. The result is still an argv list for create_subprocess_exec
@@ -105,14 +111,14 @@ def wrap_windows_cmd_shim(
     if not argv or not is_windows_cmd_shim(argv[0], os_name=os_name):
         return list(argv)
     binary = argv[0]
-    if any(ch.isspace() or ch in _CMD_BARE_METACHARS or ch in '"%' for ch in binary):
+    if any(ch.isspace() or ch in _CMD_BARE_METACHARS or ch in '"%!' for ch in binary):
         raise ValueError(
             f"Cannot safely launch '{binary}' through cmd.exe because its path contains spaces "
             "or shell metacharacters. Install the CLI to a path without spaces, or install its "
             "native .exe build."
         )
     shell = comspec or os.environ.get("COMSPEC") or "cmd.exe"
-    return [shell, "/d", "/s", "/c", binary, *(_sanitize_cmd_shim_arg(a) for a in argv[1:])]
+    return [shell, "/d", "/v:off", "/s", "/c", binary, *(_sanitize_cmd_shim_arg(a) for a in argv[1:])]
 
 
 def build_prompt_with_context(
@@ -377,17 +383,34 @@ async def _terminate_process_group(proc: asyncio.subprocess.Process, grace: floa
                 except ProcessLookupError:
                     pass
     elif proc.returncode is None:
-        try:
-            proc.terminate()
-        except ProcessLookupError:
-            pass
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=grace)
-        except asyncio.TimeoutError:
+        killed_tree = False
+        if sys.platform == "win32":
             try:
-                proc.kill()
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill",
+                    "/T",
+                    "/F",
+                    "/PID",
+                    str(proc.pid),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                rc = await asyncio.wait_for(killer.wait(), timeout=grace)
+                killed_tree = rc == 0
+            except (OSError, asyncio.TimeoutError):
+                killed_tree = False
+        if not killed_tree and proc.returncode is None:
+            try:
+                proc.terminate()
             except ProcessLookupError:
                 pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=grace)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
 
     # asyncio's subprocess wait can depend on pipe EOF. Close our read ends so
     # an inherited descriptor or a paused reader cannot delay reaping the leader.
@@ -445,11 +468,21 @@ class AgentChatRunner:
         self.wall_timeout = wall_timeout
         self._sessions: dict[tuple[str, str], str] = {}
         self._running: dict[tuple[str, str], _ChatTurn] = {}
+        if hub is not None:
+            hub.register_device_reset_hook(self.clear_device_sessions)
+
+    def clear_device_sessions(self, device_id: str) -> None:
+        """Drop all cached CLI --resume session IDs for a device (e.g. on revoke/re-pair)."""
+        for key in [k for k in self._sessions if k[0] == device_id]:
+            self._sessions.pop(key, None)
 
     async def handle_chat_reset(self, device_id: str, agent_id: str) -> None:
+        self._sessions.pop((device_id, agent_id), None)
+        self.store.reload_if_changed()
+        rec = self.store.config.devices.get(device_id)
+        if rec is not None and not rec.allow_chat:
+            return
         scope = self.store.get_device_chat_scope(device_id)
-        skey = ("shared", agent_id) if scope == "shared" else (device_id, agent_id)
-        self._sessions.pop(skey, None)
         self.store.clear_chat_history(device_id, agent_id, scope=scope)
 
     async def handle_chat_cancel(self, device_id: str, session_id: str) -> None:
@@ -583,7 +616,8 @@ class AgentChatRunner:
             picked_element=payload.get("picked_element"),
         )
         scope = self.store.get_device_chat_scope(device_id)
-        skey = ("shared", agent_id) if scope == "shared" else (device_id, agent_id)
+        # Keep CLI --resume sessions strictly per-device even when transcript history is shared.
+        skey = (device_id, agent_id)
         existing_sid = self._sessions.get(skey)
 
         picked_raw = payload.get("picked_element")

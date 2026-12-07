@@ -15,9 +15,13 @@ import {
 } from "../shared/constants.js";
 import {
   ExtensionRateLimiter,
+  appendBoundedStreamText,
+  buildApprovalNotificationOptions,
   checkUrlAllowed,
   evaluateActionPolicy,
   isBlankOrNewTabUrl,
+  isHighRiskApprovalNotification,
+  normalizeSafetyMode,
   scrubUrl,
   validateHubUrl,
 } from "../shared/policy.js";
@@ -57,7 +61,11 @@ const tabGroups = new TabGroupManager();
 tabGroups.registerAgents(state.agents);
 const cdp = new CdpEngine();
 const rateLimiter = new ExtensionRateLimiter(30);
+const chatPostRateLimiter = new ExtensionRateLimiter(10);
 const activeRpcs = new Set();
+let pickerActiveTabId = null;
+const activeApprovalNotifications = new Set();
+const reopenedInPanelNotifications = new Set();
 
 function cancelRpcs(reason, matches = () => true) {
   for (const rpc of activeRpcs) {
@@ -110,6 +118,7 @@ function scheduleChatHistoryPersist(immediate = false) {
           role: e.role,
           text: e.text || "",
           ...(e.picked ? { picked: e.picked } : {}),
+          ...(e.source === "mcp" ? { source: "mcp" } : {}),
           ...(Array.isArray(e.tools) && e.tools.length > 0 ? { tools: e.tools.slice(-60) } : {}),
         }));
       }
@@ -142,6 +151,20 @@ function finishChatRequest(agentId) {
   }
 }
 
+function clearCachedChatHistory() {
+  if (chatPersistTimer) {
+    clearTimeout(chatPersistTimer);
+    chatPersistTimer = null;
+  }
+  chatHistoryByAgent.clear();
+  chrome.storage.local.remove(["cthru_chat_history"]).catch(() => {});
+  broadcastUi({
+    type: "ui:chat_history_sync",
+    scope: state.chatHistoryScope,
+    history: {},
+  });
+}
+
 function applyHubChatHistory(rawHistory, nextScope = null) {
   if (nextScope === "device" || nextScope === "shared") {
     state.chatHistoryScope = nextScope;
@@ -163,6 +186,7 @@ function applyHubChatHistory(rawHistory, nextScope = null) {
                   },
                 }
               : {}),
+            ...(e?.source === "mcp" ? { source: "mcp" } : {}),
             ...(Array.isArray(e?.tools) ? { tools: e.tools.filter((t) => typeof t === "string") } : {}),
           }))
         );
@@ -187,7 +211,7 @@ function applyChatEventToHistory(ev, targetAgent) {
   if (!targetEntry) return;
 
   if (ev.event === "delta" && typeof ev.text === "string") {
-    targetEntry.text = (targetEntry.text || "") + ev.text;
+    targetEntry.text = appendBoundedStreamText(targetEntry.text, ev.text).text;
     scheduleChatHistoryPersist(false);
   } else if (ev.event === "tool" && ev.tool) {
     if (!Array.isArray(targetEntry.tools)) targetEntry.tools = [];
@@ -236,6 +260,9 @@ function scheduleOverlayIdle(tabId, agentMeta) {
 }
 
 function clearOverlayState(tabId, { notify = "clear" } = {}) {
+  if (tabId === pickerActiveTabId) {
+    pickerActiveTabId = null;
+  }
   const entry = activeOverlays.get(tabId);
   if (entry?.idleTimer) {
     clearTimeout(entry.idleTimer);
@@ -404,6 +431,26 @@ chrome.windows.onRemoved.addListener(async (winId) => {
   } catch {}
 });
 
+async function openCThruPanel() {
+  let targetWinId = lastNormalWindowId;
+  if (targetWinId === null && chrome.windows?.getAll) {
+    try {
+      const normalWins = await chrome.windows.getAll({ windowTypes: ["normal"] });
+      const focused = normalWins.find((w) => w.focused) || normalWins[0];
+      if (focused?.id !== undefined) targetWinId = focused.id;
+    } catch {}
+  }
+  if (chrome.sidePanel?.open && targetWinId !== null && targetWinId !== undefined) {
+    try {
+      await chrome.sidePanel.open({ windowId: targetWinId });
+      return;
+    } catch {
+      // Fall through to Vivaldi popup fallback
+    }
+  }
+  await openVivaldiPopupFallback().catch(() => {});
+}
+
 // Do NOT set openPanelOnActionClick: true (which suppresses action.onClicked on Vivaldi).
 // Instead invoke sidePanel.open synchronously inside action.onClicked and fall back on error.
 chrome.action.onClicked.addListener((tab) => {
@@ -427,6 +474,7 @@ async function loadSettings() {
     state.settings = {
       ...DEFAULT_SETTINGS,
       ...stored.cthru_settings,
+      safetyMode: normalizeSafetyMode(stored.cthru_settings.safetyMode),
       agentColors: sanitizeAgentColors(stored.cthru_settings.agentColors),
     };
   }
@@ -449,6 +497,7 @@ async function loadSettings() {
                   },
                 }
               : {}),
+            ...(e?.source === "mcp" ? { source: "mcp" } : {}),
             ...(Array.isArray(e?.tools) ? { tools: e.tools.filter((t) => typeof t === "string") } : {}),
           }))
         );
@@ -462,6 +511,7 @@ const settingsReady = loadSettings();
 
 async function handleWorkerStartup() {
   try {
+    chrome.storage?.local?.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => {});
     await settingsReady;
     updateActionBadge();
     if (state.settings.autoConnect && state.settings.hubUrl && state.settings.token && !intentionalDisconnect) {
@@ -478,6 +528,7 @@ chrome.runtime.onInstalled.addListener(handleWorkerStartup);
 async function saveSettings(partial) {
   await settingsReady;
   const next = { ...state.settings, ...partial };
+  next.safetyMode = normalizeSafetyMode(next.safetyMode);
   next.agentColors = sanitizeAgentColors(next.agentColors);
   if (JSON.stringify(state.settings) !== JSON.stringify(next)) {
     state.settings = next;
@@ -763,6 +814,7 @@ async function connectToHub({ reconnect = false } = {}) {
     } else if (msg.type === "auth_error") {
       authRejected = true;
       cancelConnectionWork("Hub authentication rejected.");
+      clearCachedChatHistory();
       intentionalDisconnect = true;
       state.wsStatus = "error";
       state.wsError = msg.error || "Authentication rejected";
@@ -798,6 +850,7 @@ async function connectToHub({ reconnect = false } = {}) {
     setOffscreenKeepalive(false);
 
     if (authRejected || ev.code === 4003) {
+      clearCachedChatHistory();
       intentionalDisconnect = true;
       state.wsStatus = "error";
       if (!state.wsError) state.wsError = "Device token revoked or unauthorized.";
@@ -846,6 +899,7 @@ async function setPaused(nextPaused, reason = "User toggled Kill/Pause switch") 
   policyChanged(state.paused ? "Paused by Kill Switch." : "Pause state changed.");
   const stored = chrome.storage.local.set({ cthru_paused: state.paused });
   if (state.paused) {
+    pickerActiveTabId = null;
     activeChatAgents.clear();
     activeChatRequests.clear();
     clearAllActiveOverlays("clear");
@@ -854,6 +908,7 @@ async function setPaused(nextPaused, reason = "User toggled Kill/Pause switch") 
     addAudit({ agent: "system", tool: "kill_switch", status: "paused", detail: reason });
   } else {
     rateLimiter.reset();
+    chatPostRateLimiter.reset();
     addAudit({ agent: "system", tool: "kill_switch", status: "resumed", detail: "Resumed" });
   }
   await stored;
@@ -863,8 +918,20 @@ async function setPaused(nextPaused, reason = "User toggled Kill/Pause switch") 
 
 // --- Approval Queue ---
 
+function clearStaleApprovalNotifications() {
+  if (!chrome.notifications?.clear) return;
+  for (const notifId of Array.from(activeApprovalNotifications)) {
+    if (!state.pendingApprovals.has(notifId)) {
+      activeApprovalNotifications.delete(notifId);
+      reopenedInPanelNotifications.delete(notifId);
+      Promise.resolve(chrome.notifications.clear(notifId)).catch(() => {});
+    }
+  }
+}
+
 async function showApprovalNotification(record) {
   if (!chrome.notifications) return false;
+  clearStaleApprovalNotifications();
   try {
     const contexts = await chrome.runtime.getContexts?.({
       contextTypes: ["TAB", "POPUP", "SIDE_PANEL"],
@@ -875,19 +942,16 @@ async function showApprovalNotification(record) {
   }
   if (!state.pendingApprovals.has(record.id)) return false;
 
-  const target = record.tool === "navigate" ? record.summary : record.domain || record.summary;
+  const options = buildApprovalNotificationOptions(record);
   try {
     // Use the callback on Chromium versions without promise-based notifications.
-    return await new Promise((resolve) => {
-      chrome.notifications.create(record.id, {
-        type: "basic",
-        iconUrl: "icons/icon128.png",
-        title: "C-Thru approval required",
-        message: `${record.agentName} requests ${record.tool}\n${target}`.slice(0, 240),
-        buttons: [{ title: "Allow" }, { title: "Deny" }],
-        requireInteraction: true,
-      }, () => resolve(!chrome.runtime.lastError));
+    const created = await new Promise((resolve) => {
+      chrome.notifications.create(record.id, options, () => resolve(!chrome.runtime.lastError));
     });
+    if (created) {
+      activeApprovalNotifications.add(record.id);
+    }
+    return created;
   } catch {
     // The approval remains available through the extension UI.
     return false;
@@ -896,13 +960,36 @@ async function showApprovalNotification(record) {
 
 chrome.notifications?.onButtonClicked.addListener((id, buttonIndex) => {
   if (buttonIndex !== 0 && buttonIndex !== 1) return;
-  state.pendingApprovals.get(id)?.resolve({
-    approved: buttonIndex === 0,
-    reason: buttonIndex === 0 ? "" : "Denied by user",
-  });
+  const pending = state.pendingApprovals.get(id);
+  if (!pending) return;
+  if (buttonIndex === 0) {
+    if (isHighRiskApprovalNotification(pending.record)) {
+      reopenedInPanelNotifications.add(id);
+      activeApprovalNotifications.delete(id);
+      Promise.resolve(chrome.notifications.clear(id)).catch(() => {});
+      openCThruPanel().catch(() => {});
+      return;
+    }
+    pending.resolve({ approved: true, reason: "" });
+  } else {
+    pending.resolve({ approved: false, reason: "Denied by user" });
+  }
+});
+
+chrome.notifications?.onClicked?.addListener((id) => {
+  if (state.pendingApprovals.has(id)) {
+    reopenedInPanelNotifications.add(id);
+    activeApprovalNotifications.delete(id);
+    Promise.resolve(chrome.notifications.clear(id)).catch(() => {});
+    openCThruPanel().catch(() => {});
+  } else if (typeof id === "string" && id.startsWith("chat_")) {
+    openCThruPanel().catch(() => {});
+  }
 });
 
 chrome.notifications?.onClosed.addListener((id) => {
+  activeApprovalNotifications.delete(id);
+  if (reopenedInPanelNotifications.delete(id)) return;
   state.pendingApprovals.get(id)?.resolve({ approved: false, reason: "Approval notification dismissed." });
 });
 
@@ -913,9 +1000,11 @@ function requestUserApproval(details, rpc) {
   return new Promise((resolve) => {
     const finish = (outcome) => {
       if (!state.pendingApprovals.delete(record.id)) return;
+      reopenedInPanelNotifications.delete(record.id);
       clearTimeout(timer);
       rpc.signal.removeEventListener("abort", abort);
       notification.then((created) => {
+        activeApprovalNotifications.delete(record.id);
         if (created) return chrome.notifications.clear(record.id);
       }).catch(() => {});
       broadcastUiState();
@@ -1001,6 +1090,19 @@ function summarizeParams(tool, params, probe = null) {
 
 const SENSITIVE_TARGET_TOOLS = new Set(["click", "hover", "drag", "type_text", "form_input", "press_key"]);
 
+function isCrossOriginNavigation(tool, currentUrl, targetUrl) {
+  if (tool !== "navigate" || !targetUrl) return false;
+  const low = String(targetUrl).trim().toLowerCase();
+  if (low === "back" || low === "forward") return true;
+  if (low === "reload") return false;
+  if (!currentUrl || isBlankOrNewTabUrl(currentUrl)) return false;
+  try {
+    return new URL(currentUrl).origin !== new URL(targetUrl).origin;
+  } catch {
+    return true;
+  }
+}
+
 function authorizationOrigin(url) {
   if (isBlankOrNewTabUrl(url)) return "";
   const origin = new URL(url).origin;
@@ -1072,22 +1174,28 @@ async function handleRpcRequest(msg, originSocket) {
 
     // 0. Handle chat_post (post an agent message into the side-panel chat without touching any webpage)
     if (tool === "chat_post") {
+      if (state.paused) {
+        throw new Error("Device is PAUSED via the Kill/Pause switch.");
+      }
+      if (!state.allowChat) {
+        throw new Error("Side-panel chat is disabled for this device on the Pi.");
+      }
+      if (!chatPostRateLimiter.allow(agentId)) {
+        throw new Error(`Rate limit exceeded for chat_post (max 10/min for ${agentMeta.name}).`);
+      }
       const text = String(params.message || "").trim().slice(0, 16_000);
       if (!text) {
         throw new Error("Missing non-empty 'message' parameter.");
       }
-      const switchAgent = params.switch_agent !== false;
+      const switchAgent = params.switch_agent === true;
       const shouldNotify = params.notify !== false;
-      const entry = { role: "assistant", text, tools: [] };
+      const entry = { role: "assistant", text, tools: [], source: "mcp" };
       const bgHist = getBgChatHistory(agentId);
       bgHist.push(entry);
       if (bgHist.length > MAX_CHAT_HISTORY_PER_AGENT) {
         bgHist.splice(0, bgHist.length - MAX_CHAT_HISTORY_PER_AGENT);
       }
       scheduleChatHistoryPersist(true);
-      if (switchAgent) {
-        chrome.storage.local.set({ cthru_selected_agent: agentId }).catch(() => {});
-      }
       let uiOpen = false;
       try {
         const contexts = await chrome.runtime.getContexts?.({
@@ -1096,6 +1204,9 @@ async function handleRpcRequest(msg, originSocket) {
         uiOpen = Boolean(contexts?.length);
       } catch {
         uiOpen = false;
+      }
+      if (switchAgent && !uiOpen) {
+        chrome.storage.local.set({ cthru_selected_agent: agentId }).catch(() => {});
       }
       broadcastUi({
         type: "ui:chat_post",
@@ -1316,6 +1427,8 @@ async function handleRpcRequest(msg, originSocket) {
         reason: policy.reason,
         risk: policy.risk,
         domain,
+        sensitive: Boolean(probe?.sensitive || probe?.status === "unknown"),
+        crossOrigin: isCrossOriginNavigation(tool, currentUrl, params.url),
         canAllowDomain:
           Boolean(domain) &&
           tool !== "javascript_eval" &&
@@ -1478,6 +1591,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  if (tabId === pickerActiveTabId) pickerActiveTabId = null;
   cancelRpcs("Tab closed.", (rpc) => rpc.tabId === tabId && rpc.tool !== "tabs_close");
   clearOverlayState(tabId, { notify: "none" });
   scheduleTabSync();
@@ -1540,6 +1654,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const next = { ...msg.settings };
         if (!next.token) {
           delete next.token; // preserve existing saved token when field left blank
+        }
+        if ("safetyMode" in next) {
+          next.safetyMode = normalizeSafetyMode(next.safetyMode);
         }
         await saveSettings(next);
         await pushStateToHub();
@@ -1706,6 +1823,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               agent: pickerAgentMeta,
             });
           }
+          pickerActiveTabId = active.id;
           sendResponse({ ok: true });
         } catch {
           sendResponse({
@@ -1717,6 +1835,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case "overlay:element_picked":
+        if (pickerActiveTabId === null || sender.tab?.id !== pickerActiveTabId) {
+          sendResponse({ ok: false, error: "Element picker is not active for this tab." });
+          return;
+        }
+        pickerActiveTabId = null;
         broadcastUi({
           type: "ui:element_picked",
           tabId: sender.tab?.id,

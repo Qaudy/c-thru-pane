@@ -101,8 +101,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 },
                 "switch_agent": {
                     "type": "boolean",
-                    "default": True,
-                    "description": "Switch the side panel to this agent's thread (default true).",
+                    "default": False,
+                    "description": "Switch the side panel to this agent's thread (default false).",
                 },
                 "notify": {
                     "type": "boolean",

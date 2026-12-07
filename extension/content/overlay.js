@@ -905,7 +905,7 @@
   }
 
   function onPickerClick(e) {
-    if (!pickerActive) return;
+    if (!pickerActive || !e.isTrusted) return;
     e.preventDefault();
     e.stopImmediatePropagation();
     const el = document.elementFromPoint(e.clientX, e.clientY);
@@ -948,6 +948,7 @@
   }
 
   function onPickerKey(e) {
+    if (!pickerActive || !e.isTrusted) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopImmediatePropagation();

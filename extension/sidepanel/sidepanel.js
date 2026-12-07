@@ -7,7 +7,8 @@ import {
   SAFETY_MODES,
   buildDynamicAgentMeta,
 } from "../shared/constants.js";
-import { validateHubUrl } from "../shared/policy.js";
+import { parseMarkdownBlocks } from "../shared/markdown.js";
+import { appendBoundedStreamText, validateHubUrl } from "../shared/policy.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -305,104 +306,35 @@ function buildCodeBlockElement(lang, codeText) {
 }
 
 function renderMarkdownInto(containerEl, rawText) {
-  const text = String(rawText || "").replace(/\r\n?/g, "\n");
-  if (!text) {
+  const blocks = parseMarkdownBlocks(rawText);
+  if (blocks.length === 0) {
     containerEl.replaceChildren();
     return;
   }
 
   const frag = document.createDocumentFragment();
-  const lines = text.split("\n");
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i];
-
-    // Fenced code block (supports unclosed fences cleanly during streaming)
-    const fenceMatch = line.match(/^\s*```([^\n`]*)$/);
-    if (fenceMatch) {
-      const lang = fenceMatch[1].trim();
-      const codeLines = [];
-      i++;
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
-        codeLines.push(lines[i]);
-        i++;
-      }
-      if (i < lines.length && /^\s*```\s*$/.test(lines[i])) {
-        i++;
-      }
-      frag.appendChild(buildCodeBlockElement(lang, codeLines.join("\n")));
-      continue;
-    }
-
-    // Blank line
-    if (/^\s*$/.test(line)) {
-      i++;
-      continue;
-    }
-
-    // Heading (#, ##, ###)
-    const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
-    if (headingMatch) {
-      const level = headingMatch[1].length;
-      const tag = level === 1 ? "h3" : level === 2 ? "h4" : "h5";
+  for (const block of blocks) {
+    if (block.type === "code") {
+      frag.appendChild(buildCodeBlockElement(block.lang, block.text));
+    } else if (block.type === "heading") {
+      const tag = block.level === 1 ? "h3" : block.level === 2 ? "h4" : "h5";
       const hEl = document.createElement(tag);
-      hEl.className = `md-h${level}`;
-      renderInlineMarkdown(hEl, headingMatch[2].trim());
+      hEl.className = `md-h${block.level}`;
+      renderInlineMarkdown(hEl, block.text);
       frag.appendChild(hEl);
-      i++;
-      continue;
-    }
-
-    // Unordered list
-    if (/^\s*[-*•]\s+/.test(line)) {
-      const ul = document.createElement("ul");
-      ul.className = "md-list";
-      while (i < lines.length) {
-        const m = lines[i].match(/^\s*[-*•]\s+(.*)$/);
-        if (!m) break;
+    } else if (block.type === "ul" || block.type === "ol") {
+      const listEl = document.createElement(block.type);
+      listEl.className = "md-list";
+      for (const item of block.items) {
         const li = document.createElement("li");
-        renderInlineMarkdown(li, m[1]);
-        ul.appendChild(li);
-        i++;
+        renderInlineMarkdown(li, item);
+        listEl.appendChild(li);
       }
-      frag.appendChild(ul);
-      continue;
-    }
-
-    // Ordered list
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const ol = document.createElement("ol");
-      ol.className = "md-list";
-      while (i < lines.length) {
-        const m = lines[i].match(/^\s*\d+\.\s+(.*)$/);
-        if (!m) break;
-        const li = document.createElement("li");
-        renderInlineMarkdown(li, m[1]);
-        ol.appendChild(li);
-        i++;
-      }
-      frag.appendChild(ol);
-      continue;
-    }
-
-    // Paragraph (consecutive plain lines until blank line or next block)
-    const paraLines = [];
-    while (
-      i < lines.length &&
-      !/^\s*$/.test(lines[i]) &&
-      !/^\s*```/.test(lines[i]) &&
-      !/^#{1,3}\s+/.test(lines[i]) &&
-      !/^\s*[-*•]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i])
-    ) {
-      paraLines.push(lines[i]);
-      i++;
-    }
-    if (paraLines.length > 0) {
+      frag.appendChild(listEl);
+    } else if (block.type === "p" && block.lines.length > 0) {
       const p = document.createElement("p");
       p.className = "md-p";
-      paraLines.forEach((pLine, idx) => {
+      block.lines.forEach((pLine, idx) => {
         if (idx > 0) p.appendChild(document.createElement("br"));
         renderInlineMarkdown(p, pLine);
       });
@@ -1161,6 +1093,14 @@ function appendChatDom(entry, isStreaming = false) {
     const roleEl = document.createElement("span");
     roleEl.textContent = entry.role === "error" ? "Notice" : meta.name;
     headerLeft.appendChild(roleEl);
+
+    if (entry.source === "mcp") {
+      const sourceBadge = document.createElement("span");
+      sourceBadge.className = "msg-source-badge";
+      sourceBadge.textContent = "via MCP";
+      headerLeft.appendChild(sourceBadge);
+    }
+
     header.appendChild(headerLeft);
 
     if (entry.role === "assistant") {
@@ -1980,6 +1920,7 @@ chrome.runtime.onMessage.addListener((msg) => {
               role: e.role,
               text: e.text || "",
               ...(e.picked ? { picked: e.picked } : {}),
+              ...(e.source === "mcp" ? { source: "mcp" } : {}),
               tools: Array.isArray(e.tools) ? [...e.tools] : [],
               requestId: e.requestId || "",
             }))
@@ -1993,10 +1934,12 @@ chrome.runtime.onMessage.addListener((msg) => {
     history.push({
       role: msg.entry.role || "assistant",
       text: msg.entry.text || "",
+      ...(msg.entry.source === "mcp" ? { source: "mcp" } : {}),
       tools: Array.isArray(msg.entry.tools) ? [...msg.entry.tools] : [],
       _animate: true,
     });
-    if (msg.switchAgent && msg.agentId !== selectedAgent) {
+    const composerHasText = Boolean($("chatInput")?.value.trim());
+    if (msg.switchAgent && msg.agentId !== selectedAgent && !composerHasText) {
       selectAgent(msg.agentId);
     } else if (msg.agentId === selectedAgent) {
       renderChat();
@@ -2013,7 +1956,7 @@ chrome.runtime.onMessage.addListener((msg) => {
     if (!stream) return;
 
     if (ev.event === "delta" && typeof ev.text === "string") {
-      stream.entry.text += ev.text;
+      stream.entry.text = appendBoundedStreamText(stream.entry.text, ev.text).text;
       if (selectedAgent === stream.agentId && stream.bodyEl) {
         scheduleStreamBodyRender(stream);
       }
@@ -2093,6 +2036,7 @@ Promise.all([
             role: e.role,
             text: e.text || "",
             ...(e.picked ? { picked: e.picked } : {}),
+            ...(e.source === "mcp" ? { source: "mcp" } : {}),
             tools: Array.isArray(e.tools) ? [...e.tools] : [],
             requestId: e.requestId || "",
           }))

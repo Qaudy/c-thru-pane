@@ -196,15 +196,19 @@ def build_ws_gateway_app(
             extension_version=str(auth.get("extension_version") or "0.1.0")[:32],
         )
         chat_scope = store.get_device_chat_scope(conn.device_id)
-        chat_history = store.load_chat_history(conn.device_id, scope=chat_scope)
+        chat_history = (
+            store.load_chat_history(conn.device_id, scope=chat_scope)
+            if conn.record.allow_chat
+            else {}
+        )
         await ws.send_str(
             json.dumps(
                 {
                     "type": "auth_ok",
                     "device_id": conn.device_id,
-                    "label": record.label,
-                    "allow_chat": record.allow_chat,
-                    "allow_mcp": record.allow_mcp,
+                    "label": conn.record.label,
+                    "allow_chat": conn.record.allow_chat,
+                    "allow_mcp": conn.record.allow_mcp,
                     "protocol_version": PROTOCOL_VERSION,
                     "agents": hub.list_agents(),
                     "chat_history_scope": chat_scope,
@@ -241,6 +245,14 @@ def build_ws_gateway_app(
                     elif mtype == "set_chat_scope":
                         if not await hub.enforce_live_device_validity(conn.device_id):
                             break
+                        if not conn.record.allow_chat:
+                            await ws.send_json(
+                                {
+                                    "type": "chat_scope_error",
+                                    "error": "Side-panel chat is disabled for this device on the Pi.",
+                                }
+                            )
+                            continue
                         try:
                             new_scope = store.set_device_chat_scope(
                                 conn.device_id, str(data.get("scope") or "device")
@@ -270,7 +282,7 @@ def build_ws_gateway_app(
                             await ws.send_json({**error, "error": str(exc)})
                             continue
                         error["agent_id"] = aid
-                        if not record.allow_chat or chat_handler is None:
+                        if not conn.record.allow_chat or chat_handler is None:
                             await ws.send_json({
                                 **error, "error": "Side-panel chat is disabled for this device on the Pi."
                             })
@@ -292,16 +304,40 @@ def build_ws_gateway_app(
                             )
                             # Allow admission before consuming any queued chat_cancel frame.
                             await asyncio.sleep(0)
-                    elif mtype == "chat_cancel" and chat_handler is not None:
-                        await chat_handler.handle_chat_cancel(
-                            conn.device_id, str(data.get("session_id") or "")
-                        )
-                    elif mtype == "chat_reset" and chat_handler is not None:
-                        try:
-                            aid = normalize_agent_id(data.get("agent_id"))
-                        except ValueError:
-                            aid = "antigravity"
-                        await chat_handler.handle_chat_reset(conn.device_id, aid)
+                    elif mtype == "chat_cancel":
+                        if not await hub.enforce_live_device_validity(conn.device_id):
+                            break
+                        if not conn.record.allow_chat:
+                            await ws.send_json(
+                                {
+                                    "type": "chat_event",
+                                    "event": "error",
+                                    "error": "Side-panel chat is disabled for this device on the Pi.",
+                                }
+                            )
+                            continue
+                        if chat_handler is not None:
+                            await chat_handler.handle_chat_cancel(
+                                conn.device_id, str(data.get("session_id") or "")
+                            )
+                    elif mtype == "chat_reset":
+                        if not await hub.enforce_live_device_validity(conn.device_id):
+                            break
+                        if not conn.record.allow_chat:
+                            await ws.send_json(
+                                {
+                                    "type": "chat_event",
+                                    "event": "error",
+                                    "error": "Side-panel chat is disabled for this device on the Pi.",
+                                }
+                            )
+                            continue
+                        if chat_handler is not None:
+                            try:
+                                aid = normalize_agent_id(data.get("agent_id"))
+                            except ValueError:
+                                aid = "antigravity"
+                            await chat_handler.handle_chat_reset(conn.device_id, aid)
                 elif msg.type in {WSMsgType.ERROR, WSMsgType.CLOSE}:
                     break
         finally:

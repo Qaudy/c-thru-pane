@@ -560,6 +560,20 @@ textarea:focus-visible {
   height: 7px;
 }
 
+.msg-source-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--subtle);
+  letter-spacing: 0.01em;
+}
+
 .msg-copy-btn {
   display: inline-flex;
   align-items: center;

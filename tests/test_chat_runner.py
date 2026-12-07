@@ -516,14 +516,14 @@ def test_serve_configures_chat_timeouts(tmp_path, monkeypatch):
 def test_windows_cmd_shim_wrapped_through_comspec(binary):
     argv = [binary, "exec", "--json", "--", "open the docs tab"]
     wrapped = wrap_windows_cmd_shim(argv, os_name="nt", comspec=r"C:\Windows\system32\cmd.exe")
-    assert wrapped == [r"C:\Windows\system32\cmd.exe", "/d", "/s", "/c", *argv]
+    assert wrapped == [r"C:\Windows\system32\cmd.exe", "/d", "/v:off", "/s", "/c", *argv]
     assert argv[0] == binary  # input list not mutated
 
 
 def test_windows_cmd_shim_defaults_to_comspec_env(monkeypatch):
     monkeypatch.setenv("COMSPEC", r"D:\cmd.exe")
-    assert wrap_windows_cmd_shim([r"C:\npm\claude.cmd", "-p", "hi"], os_name="nt")[:4] == [
-        r"D:\cmd.exe", "/d", "/s", "/c",
+    assert wrap_windows_cmd_shim([r"C:\npm\claude.cmd", "-p", "hi"], os_name="nt")[:5] == [
+        r"D:\cmd.exe", "/d", "/v:off", "/s", "/c",
     ]
     monkeypatch.delenv("COMSPEC")
     assert wrap_windows_cmd_shim([r"C:\npm\claude.cmd"], os_name="nt")[0] == "cmd.exe"
@@ -541,16 +541,19 @@ def test_cmd_shim_wrapping_leaves_posix_and_exe_argv_untouched():
 def test_cmd_shim_neutralizes_cmd_reparsing_hazards():
     import subprocess
 
-    prompt = 'line1\r\nline2 say "hi" & echo %USERPROFILE% | calc'
+    prompt = 'line1\r\nline2 say "hi" & echo %USERPROFILE% !SECRET! | calc'
     wrapped = wrap_windows_cmd_shim([r"C:\npm\claude.cmd", "-p", prompt], os_name="nt", comspec="cmd.exe")
     sent = wrapped[-1]
-    assert not any(ch in sent for ch in '\r\n"%')
-    assert "line1" in sent and "line2" in sent and "USERPROFILE" in sent
+    assert not any(ch in sent for ch in '\r\n"%!')
+    assert "line1" in sent and "line2" in sent and "USERPROFILE" in sent and "SECRET" in sent
     # Whitespace-containing args are double-quoted by list2cmdline, so & and | stay literal for cmd.exe.
     assert subprocess.list2cmdline(wrapped).endswith(f'"{sent}"')
 
     with pytest.raises(ValueError, match="metacharacters"):
         wrap_windows_cmd_shim([r"C:\npm\claude.cmd", "a&calc"], os_name="nt")
+    # Unicode NBSP (\u00a0) does NOT cause list2cmdline to quote, so it must NOT bypass metachar check
+    with pytest.raises(ValueError, match="metacharacters"):
+        wrap_windows_cmd_shim([r"C:\npm\claude.cmd", "a\u00a0&calc"], os_name="nt")
     with pytest.raises(ValueError, match="without spaces"):
         wrap_windows_cmd_shim([r"C:\Program Files\npm\claude.cmd", "-p", "hi"], os_name="nt")
 
@@ -570,7 +573,83 @@ async def test_chat_runner_spawns_cmd_shim_via_comspec_on_windows(tmp_path, monk
             "request_id": "r1", "agent_id": "codex", "message": "hello",
         })
     argv = spawn.call_args.args
-    assert list(argv[:5]) == [r"C:\Windows\system32\cmd.exe", "/d", "/s", "/c", r"C:\npm\codex.cmd"]
-    assert argv[5:8] == ("exec", "--json", "--")
+    assert list(argv[:6]) == [r"C:\Windows\system32\cmd.exe", "/d", "/v:off", "/s", "/c", r"C:\npm\codex.cmd"]
+    assert argv[6:9] == ("exec", "--json", "--")
     assert "shell" not in spawn.call_args.kwargs
     assert ws.sent[-1]["event"] == "error"
+
+
+async def test_terminate_process_group_windows_uses_taskkill(monkeypatch):
+    import c_thru_pane.chat_runner as cr
+
+    class _FakeProc:
+        def __init__(self):
+            self.pid = 4321
+            self.returncode = None
+            self.stdout = None
+            self.stderr = None
+            self.terminated = False
+            self.killed = False
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.killed = True
+
+        async def wait(self):
+            self.returncode = 1
+            return 1
+
+    class _FakeKiller:
+        async def wait(self):
+            return 0
+
+    proc = _FakeProc()
+    monkeypatch.delattr(cr.os, "killpg", raising=False)
+    monkeypatch.setattr(cr.sys, "platform", "win32")
+    with patch.object(cr.asyncio, "create_subprocess_exec", return_value=_FakeKiller()) as spawn:
+        await cr._terminate_process_group(proc, grace=1.0)  # type: ignore[arg-type]
+
+    assert spawn.call_args.args == ("taskkill", "/T", "/F", "/PID", "4321")
+    assert proc.terminated is False
+    assert proc.killed is False
+
+
+async def test_shared_scope_keeps_cli_sessions_per_device_and_revocation_clears_them(tmp_path):
+    store = ConfigStore(tmp_path / "cfg")
+    store.pair_device("dev-a")
+    store.pair_device("dev-b")
+    store.set_device_chat_scope("dev-a", "shared")
+    store.set_device_chat_scope("dev-b", "shared")
+
+    script = tmp_path / "mock_agent.py"
+    script.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+dev = os.environ.get("CTHRU_DEVICE")
+print(json.dumps({{"type": "system", "subtype": "init", "session_id": f"sess_{{dev}}"}}), flush=True)
+print(json.dumps({{"type": "text", "text": json.dumps(sys.argv[1:])}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+
+    hub = BridgeHub(store)
+    runner = AgentChatRunner(store, hub=hub)
+    ws_a = _FakeWS()
+    ws_b = _FakeWS()
+
+    with patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=str(script)):
+        await runner.handle_chat_send("dev-a", ws_a, {"request_id": "r1", "agent_id": "hermes", "message": "hi from a"})
+        await runner.handle_chat_send("dev-b", ws_b, {"request_id": "r2", "agent_id": "hermes", "message": "hi from b"})
+
+    # Each device has its own session key even under shared chat scope
+    assert runner._sessions == {("dev-a", "hermes"): "sess_dev-a", ("dev-b", "hermes"): "sess_dev-b"}
+    b_argv = json.loads("".join(m["text"] for m in ws_b.sent if m.get("event") == "delta"))
+    assert "--resume" not in b_argv
+
+    # Revoking dev-a clears dev-a's cached CLI sessions while keeping dev-b's intact
+    await hub.revoke_and_disconnect("dev-a")
+    assert ("dev-a", "hermes") not in runner._sessions
+    assert runner._sessions.get(("dev-b", "hermes")) == "sess_dev-b"

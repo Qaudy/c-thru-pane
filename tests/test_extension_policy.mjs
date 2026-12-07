@@ -2,13 +2,21 @@ import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import {
+  ALLOWED_SAFETY_MODES,
   ExtensionRateLimiter,
+  MAX_STREAM_CHARS,
+  STREAM_TRUNCATED_SUFFIX,
+  appendBoundedStreamText,
+  buildApprovalNotificationOptions,
   checkUrlAllowed,
   evaluateActionPolicy,
+  isHighRiskApprovalNotification,
+  normalizeSafetyMode,
   scrubHeaders,
   scrubUrl,
   validateHubUrl,
 } from "../extension/shared/policy.js";
+import { parseMarkdownBlocks } from "../extension/shared/markdown.js";
 
 // 1. Hub URL TLS policy (including IPv6 [::1])
 assert.equal(validateHubUrl("wss://pi.tailnet.ts.net:8765/ws").ok, true);
@@ -41,6 +49,113 @@ assert.ok(!scrubUrl("https://app.example.com?access_token=secret123&p=1").includ
 assert.ok(!scrubUrl("https://app.example.com/cb#access_token=frag999&state=ok").includes("frag999"));
 assert.ok(scrubUrl("https://app.example.com/cb#access_token=frag999&state=ok").includes("state=ok"));
 assert.ok(!scrubUrl("https://spa.example.com/#/cb?id_token=jwt888&tab=1").includes("jwt888"));
+
+// 3b. v0.3.4 secret scrubbing: userinfo, session/sid/api-key params, sensitive path segments
+{
+  const strippedUserinfo = scrubUrl("https://alice:s3cr3t@example.com/app/dashboard?ok=1");
+  assert.ok(!strippedUserinfo.includes("alice"));
+  assert.ok(!strippedUserinfo.includes("s3cr3t"));
+  assert.equal(strippedUserinfo, "https://example.com/app/dashboard?ok=1");
+
+  const strippedUserOnly = scrubUrl("https://tokonly@example.com/path");
+  assert.ok(!strippedUserOnly.includes("tokonly"));
+  assert.equal(strippedUserOnly, "https://example.com/path");
+
+  const scrubbedSession = scrubUrl("https://example.com/page?sessionid=abc&page=2");
+  assert.ok(!scrubbedSession.includes("abc"));
+  assert.ok(scrubbedSession.includes("page=2"));
+
+  const scrubbedApiSid = scrubUrl("https://example.com/api?x-api-key=abc&sid=z&ok=1");
+  assert.ok(!scrubbedApiSid.includes("abc"));
+  assert.ok(!scrubbedApiSid.includes("=z"));
+  assert.ok(scrubbedApiSid.includes("ok=1"));
+
+  const scrubbedReset = scrubUrl("https://example.com/reset/TOKEN123/");
+  assert.ok(!scrubbedReset.includes("TOKEN123"));
+  assert.ok(scrubbedReset.includes("REDACTED"));
+
+  for (const raw of [
+    "https://example.com/oauth/callback/CODE456",
+    "https://example.com/magic-link/MAGIC789",
+    "https://example.com/verify/VER000/done",
+  ]) {
+    const out = scrubUrl(raw);
+    assert.ok(!/CODE456|MAGIC789|VER000/.test(out), raw);
+    assert.ok(out.includes("REDACTED"), raw);
+  }
+}
+
+// 3c. v0.3.4 unknown safetyMode fails closed (never falls through to prompt or allow)
+assert.deepEqual([...ALLOWED_SAFETY_MODES].sort(), ["home_balanced", "read_only", "work_strict"]);
+assert.equal(normalizeSafetyMode("home_balanced"), "home_balanced");
+assert.equal(normalizeSafetyMode("read_only"), "read_only");
+assert.equal(normalizeSafetyMode("work_strict"), "work_strict");
+for (const invalidMode of ["", "bogus", null, undefined, 42]) {
+  assert.equal(normalizeSafetyMode(invalidMode), "work_strict");
+  for (const tool of ["click", "type_text", "javascript_eval", "navigate", "tabs_create", "read_page"]) {
+    assert.equal(
+      evaluateActionPolicy({
+        tool,
+        agentId: "claude",
+        safetyMode: invalidMode,
+        paused: false,
+        currentUrl: "https://docs.example.com",
+        targetUrl: tool === "navigate" ? "https://docs.example.com/2" : undefined,
+      }).decision,
+      "deny",
+      `Expected deny for safetyMode=${String(invalidMode)} tool=${tool}`
+    );
+  }
+}
+
+// 3d. v0.3.4 Markdown parser non-hanging regression tests (B2)
+{
+  assert.deepEqual(parseMarkdownBlocks("```foo`"), [{ type: "p", lines: ["```foo`"] }]);
+  assert.deepEqual(parseMarkdownBlocks("```"), [{ type: "code", lang: "", text: "" }]);
+  assert.deepEqual(parseMarkdownBlocks("```js\nconst x = 1;"), [
+    { type: "code", lang: "js", text: "const x = 1;" },
+  ]);
+  assert.deepEqual(parseMarkdownBlocks("before\n```foo`\nafter"), [
+    { type: "p", lines: ["before", "```foo`", "after"] },
+  ]);
+  assert.deepEqual(parseMarkdownBlocks("# "), [{ type: "p", lines: ["# "] }]);
+}
+
+// 3e. v0.3.4 Desktop approval notification risk classification & options (H1)
+{
+  for (const record of [
+    { tool: "javascript_eval", agentName: "Claude", summary: "document.cookie", domain: "example.com" },
+    { tool: "type_text", agentName: "Claude", summary: 'type "hello"', domain: "example.com" },
+    { tool: "form_input", agentName: "Claude", summary: 'email = "a@b.com"', domain: "example.com" },
+    { tool: "click", agentName: "Claude", summary: "click Pay Now", domain: "example.com", sensitive: true },
+    { tool: "navigate", agentName: "Claude", summary: "https://evil.example/", domain: "example.com", crossOrigin: true },
+  ]) {
+    assert.equal(isHighRiskApprovalNotification(record), true);
+    const opts = buildApprovalNotificationOptions(record);
+    assert.deepEqual(opts.buttons, [{ title: "Open C-Thru" }, { title: "Deny" }]);
+    assert.ok(opts.message.includes(record.summary));
+  }
+  const lowRiskRecord = { tool: "click", agentName: "Claude", summary: "click Next", domain: "example.com", sensitive: false };
+  assert.equal(isHighRiskApprovalNotification(lowRiskRecord), false);
+  const lowRiskOpts = buildApprovalNotificationOptions(lowRiskRecord);
+  assert.deepEqual(lowRiskOpts.buttons, [{ title: "Allow" }, { title: "Deny" }]);
+  assert.ok(lowRiskOpts.message.includes("click Next"));
+}
+
+// 3f. v0.3.4 Streaming delta cap helper
+{
+  assert.equal(MAX_STREAM_CHARS, 512 * 1024);
+  const r1 = appendBoundedStreamText("abc", "def", 10);
+  assert.equal(r1.text, "abcdef");
+  assert.equal(r1.truncated, false);
+  const r2 = appendBoundedStreamText(r1.text, "ghijkl", 10);
+  assert.equal(r2.text, `abcdefghij${STREAM_TRUNCATED_SUFFIX}`);
+  assert.equal(r2.truncated, true);
+  // Subsequent deltas do not grow or duplicate the truncation suffix
+  const r3 = appendBoundedStreamText(r2.text, "more", 10);
+  assert.equal(r3.text, r2.text);
+  assert.equal(r3.truncated, true);
+}
 
 // 4. about:blank / new-tab navigation & tabs_close escape hatch
 assert.equal(
@@ -1067,6 +1182,147 @@ for (const [name, settings, shouldConnect] of [
   await until(() => !offscreenOpen);
   assert.equal((await heartbeat(offscreenSender)).ok, false);
   assert.equal(pingCount(), 1);
+
+  // v0.3.4 service worker hardening regressions:
+  // (a) storage.local.setAccessLevel called on startup
+  {
+    const accessLevels = [];
+    api.storage.local.setAccessLevel = async (opts) => { accessLevels.push(opts); };
+    await api.runtime.onStartup.emit();
+    assert.deepEqual(accessLevels, [{ accessLevel: "TRUSTED_CONTEXTS" }]);
+  }
+
+  // (b) ui:save_settings normalizes invalid safetyMode to work_strict
+  {
+    const res = await send({ type: "ui:save_settings", settings: { safetyMode: "bogus_mode" } });
+    assert.equal(res.ok, true);
+    assert.equal(res.state.settings.safetyMode, "work_strict");
+  }
+
+  // (c) Element picker rejects unrequested overlay:element_picked messages
+  {
+    const contentSender = { id: "test", url: "https://docs.example.com/page", tab: { id: 1, title: "Docs", url: "https://docs.example.com/page" } };
+    const unrequested = await send({ type: "overlay:element_picked", element: { tag: "div", ref: "r1" } }, contentSender);
+    assert.equal(unrequested.ok, false);
+
+    assert.equal((await send({ type: "ui:start_element_picker", agentId: "claude" })).ok, true);
+    const validPick = await send({ type: "overlay:element_picked", element: { tag: "button", ref: "r2" } }, contentSender);
+    assert.equal(validPick.ok, true);
+    // Second pick without re-starting picker is rejected
+    const replayPick = await send({ type: "overlay:element_picked", element: { tag: "button", ref: "r2" } }, contentSender);
+    assert.equal(replayPick.ok, false);
+  }
+
+  // (d) High-risk desktop notification (type_text) suppresses Allow button and guards button 0 click
+  {
+    const prevSendCommand = api.debugger.sendCommand;
+    api.debugger.sendCommand = async (target, method, params) => {
+      if (method === "Runtime.evaluate" && params.expression?.includes("deepElementFromPoint")) {
+        return { result: { value: { status: "known", sensitive: false, label: "Search box" } } };
+      }
+      return prevSendCommand(target, method, params);
+    };
+    let panelOpened = 0;
+    api.sidePanel = { open: async () => { panelOpened += 1; } };
+    try {
+      await send({ type: "ui:connect" });
+      const liveSocket = MockSocket.instances.at(-1);
+      await liveSocket.message({ type: "auth_ok", device_id: "test" });
+      calls.length = 0;
+      await liveSocket.message({
+        type: "rpc_request",
+        id: "high-risk-type",
+        agent_id: "claude",
+        tool: "type_text",
+        params: { tab_id: 1, text: "secret payload" },
+      });
+      const [, notifId, notifOpts] = await until(() => calls.find(([kind]) => kind === "notification:create"));
+      assert.deepEqual(notifOpts.buttons, [{ title: "Open C-Thru" }, { title: "Deny" }]);
+      assert.match(notifOpts.message, /secret payload/);
+      // Clicking button 0 ("Open C-Thru") must NOT approve; it opens the panel and keeps approval pending
+      await api.notifications.onButtonClicked.emit(notifId, 0);
+      await until(() => panelOpened === 1);
+      assert.equal(liveSocket.sent.some((m) => m.id === "high-risk-type"), false);
+      assert.equal((await send({ type: "ui:get_state" })).state.pendingApprovals.length, 1);
+      // Clicking Deny resolves it as denied
+      await send({ type: "ui:approval_response", id: notifId, approved: false });
+      const resp = await until(() => liveSocket.sent.find((m) => m.id === "high-risk-type"));
+      assert.equal(resp.ok, false);
+
+      // (e) chat_post defaults switch_agent to false, tags source: "mcp", enforces rate limit and allowChat
+      calls.length = 0;
+      await liveSocket.message({
+        type: "rpc_request",
+        id: "cp-1",
+        agent_id: "claude",
+        tool: "chat_post",
+        params: { message: "Hello from MCP" },
+      });
+      const cp1 = await until(() => liveSocket.sent.find((m) => m.id === "cp-1"));
+      assert.equal(cp1.ok, true);
+      const uiChatPost = calls.findLast(([kind, m]) => kind === "ui" && m.type === "ui:chat_post")?.[1];
+      assert.equal(uiChatPost.switchAgent, false);
+      assert.equal(uiChatPost.entry.source, "mcp");
+
+      // Rate limit: 9 more succeed (total 10), 11th fails
+      for (let k = 2; k <= 10; k++) {
+        await liveSocket.message({
+          type: "rpc_request",
+          id: `cp-${k}`,
+          agent_id: "claude",
+          tool: "chat_post",
+          params: { message: `msg ${k}`, notify: false },
+        });
+        assert.equal((await until(() => liveSocket.sent.find((m) => m.id === `cp-${k}`))).ok, true);
+      }
+      await liveSocket.message({
+        type: "rpc_request",
+        id: "cp-11",
+        agent_id: "claude",
+        tool: "chat_post",
+        params: { message: "overflow", notify: false },
+      });
+      const cp11 = await until(() => liveSocket.sent.find((m) => m.id === "cp-11"));
+      assert.equal(cp11.ok, false);
+      assert.match(cp11.error, /Rate limit/i);
+
+      // (f) M2: auth_error clears cached chat history from memory and chrome.storage.local
+      assert.ok((await send({ type: "ui:get_chat_history" })).history.claude.length > 0);
+      await liveSocket.message({ type: "auth_error", error: "Token revoked" });
+      assert.deepEqual((await send({ type: "ui:get_chat_history" })).history, {});
+      assert.equal((await api.storage.local.get(["cthru_chat_history"])).cthru_chat_history, undefined);
+
+      // (g) M2: WS close code 4003 also clears cached chat history; allow_chat=false rejects chat_post
+      await send({ type: "ui:connect" });
+      const socket2 = MockSocket.instances.at(-1);
+      await socket2.message({ type: "auth_ok", device_id: "test", allow_chat: false });
+      await socket2.message({
+        type: "rpc_request",
+        id: "cp-disabled",
+        agent_id: "hermes",
+        tool: "chat_post",
+        params: { message: "should fail" },
+      });
+      const cpDisabled = await until(() => socket2.sent.find((m) => m.id === "cp-disabled"));
+      assert.equal(cpDisabled.ok, false);
+      assert.match(cpDisabled.error, /disabled/i);
+
+      await socket2.message({
+        type: "chat_history_sync",
+        scope: "device",
+        history: { claude: [{ role: "assistant", text: "sensitive transcript" }] },
+      });
+      assert.equal((await send({ type: "ui:get_chat_history" })).history.claude.length, 1);
+      socket2.close(4003, "Revoked");
+      await until(async () => true);
+      assert.deepEqual((await send({ type: "ui:get_chat_history" })).history, {});
+      assert.equal((await api.storage.local.get(["cthru_chat_history"])).cthru_chat_history, undefined);
+      await until(() => !offscreenOpen);
+    } finally {
+      api.debugger.sendCommand = prevSendCommand;
+      delete api.sidePanel;
+    }
+  }
 
   // Disconnect while the offscreen document is still being created.
   offscreenGate = deferred();

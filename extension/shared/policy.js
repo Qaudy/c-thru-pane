@@ -6,6 +6,79 @@ import {
   SENSITIVE_HEADERS,
 } from "./constants.js";
 
+export const ALLOWED_SAFETY_MODES = new Set([
+  "work_strict",
+  "home_balanced",
+  "read_only",
+]);
+
+export function normalizeSafetyMode(mode) {
+  return typeof mode === "string" && ALLOWED_SAFETY_MODES.has(mode)
+    ? mode
+    : "work_strict";
+}
+
+export const MAX_STREAM_CHARS = 512 * 1024;
+export const STREAM_TRUNCATED_SUFFIX = "\n\n[Output truncated]";
+
+export function appendBoundedStreamText(current, delta, maxChars = MAX_STREAM_CHARS) {
+  const base = typeof current === "string" ? current : "";
+  const chunk = typeof delta === "string" ? delta : "";
+  if (!chunk) return { text: base, truncated: false };
+  if (base.endsWith(STREAM_TRUNCATED_SUFFIX)) {
+    return { text: base, truncated: true };
+  }
+  const remaining = maxChars - base.length;
+  if (remaining <= 0) {
+    return {
+      text: base.slice(0, maxChars) + STREAM_TRUNCATED_SUFFIX,
+      truncated: true,
+    };
+  }
+  if (chunk.length <= remaining) {
+    return { text: base + chunk, truncated: false };
+  }
+  return {
+    text: base + chunk.slice(0, remaining) + STREAM_TRUNCATED_SUFFIX,
+    truncated: true,
+  };
+}
+
+const HIGH_RISK_NOTIFICATION_TOOLS = new Set([
+  "javascript_eval",
+  "type_text",
+  "form_input",
+]);
+
+export function isHighRiskApprovalNotification(record) {
+  if (!record || typeof record !== "object") return true;
+  if (HIGH_RISK_NOTIFICATION_TOOLS.has(record.tool)) return true;
+  if (record.sensitive === true) return true;
+  if (record.tool === "navigate" && record.crossOrigin === true) return true;
+  return false;
+}
+
+export function buildApprovalNotificationOptions(record) {
+  const highRisk = isHighRiskApprovalNotification(record);
+  const summary =
+    (typeof record?.summary === "string" ? record.summary.trim() : "") ||
+    (typeof record?.domain === "string" ? record.domain.trim() : "") ||
+    record?.tool ||
+    "Action";
+  const agentName = record?.agentName || "Agent";
+  const toolName = record?.tool || "action";
+  return {
+    type: "basic",
+    iconUrl: "icons/icon128.png",
+    title: "C-Thru approval required",
+    message: `${agentName} requests ${toolName}\n${summary}`.slice(0, 240),
+    buttons: highRisk
+      ? [{ title: "Open C-Thru" }, { title: "Deny" }]
+      : [{ title: "Allow" }, { title: "Deny" }],
+    requireInteraction: true,
+  };
+}
+
 const SENSITIVE_HEADER_SUBSTRINGS = [
   "authorization",
   "cookie",
@@ -28,6 +101,7 @@ const SENSITIVE_QUERY_KEYS = new Set([
   "auth",
   "authorization",
   "api_key",
+  "api-key",
   "apikey",
   "key",
   "secret",
@@ -36,10 +110,24 @@ const SENSITIVE_QUERY_KEYS = new Set([
   "code",
   "session",
   "session_id",
+  "sid",
   "jwt",
   "sig",
   "signature",
 ]);
+
+const SENSITIVE_QUERY_SUBSTRINGS = [
+  "token",
+  "secret",
+  "password",
+  "apikey",
+  "api_key",
+  "api-key",
+  "auth",
+  "session",
+];
+
+const SENSITIVE_PATH_PREFIX_RE = /(\/(?:reset|oauth\/callback|magic-link|verify)\/)([^/?#]+)/gi;
 
 export function isBlankOrNewTabUrl(rawUrl) {
   const u = String(rawUrl || "").trim().toLowerCase();
@@ -141,7 +229,8 @@ function scrubKvString(raw) {
     const kl = k.toLowerCase();
     if (
       SENSITIVE_QUERY_KEYS.has(kl) ||
-      ["token", "secret", "password", "apikey", "api_key", "auth"].some((s) => kl.includes(s))
+      /(?:^|[_-])sid$/.test(kl) ||
+      SENSITIVE_QUERY_SUBSTRINGS.some((s) => kl.includes(s))
     ) {
       params.set(k, "[REDACTED]");
       changed = true;
@@ -151,13 +240,25 @@ function scrubKvString(raw) {
 }
 
 /**
- * Scrub sensitive query AND fragment params (#access_token, ?code=, etc.) before leaving browser.
+ * Scrub URL userinfo, sensitive path tokens, and sensitive query/fragment params before leaving browser.
  */
 export function scrubUrl(rawUrl) {
   if (typeof rawUrl !== "string" || !rawUrl) return "";
   try {
     const parsed = new URL(rawUrl);
     let changed = false;
+    if (parsed.username || parsed.password) {
+      parsed.username = "";
+      parsed.password = "";
+      changed = true;
+    }
+    if (parsed.pathname) {
+      const nextPath = parsed.pathname.replace(SENSITIVE_PATH_PREFIX_RE, "$1[REDACTED]");
+      if (nextPath !== parsed.pathname) {
+        parsed.pathname = nextPath;
+        changed = true;
+      }
+    }
     if (parsed.search) {
       const q = scrubKvString(parsed.search.slice(1));
       if (q.changed) {
@@ -206,6 +307,14 @@ export function evaluateActionPolicy({
 }) {
   if (paused) {
     return { decision: "deny", reason: "Device is PAUSED via Kill/Pause switch.", risk: "high" };
+  }
+
+  if (typeof safetyMode !== "string" || !ALLOWED_SAFETY_MODES.has(safetyMode)) {
+    return {
+      decision: "deny",
+      reason: `Unknown safety mode '${String(safetyMode)}'; failing closed.`,
+      risk: "high",
+    };
   }
 
   // Always allow checking/closing tabs regardless of current URL (subject to safetyMode below)

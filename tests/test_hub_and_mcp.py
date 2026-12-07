@@ -820,3 +820,167 @@ def test_tool_descriptions_guide_reactive_tab_opening_and_cheap_reads():
     for phrase in ("tabs_context", "create_if_empty=true", "viewport_only=true", "find_elements",
                    "approval timeout", "Work Strict", "UNTRUSTED BROWSER DATA"):
         assert phrase in SERVER_INSTRUCTIONS
+
+
+async def test_chat_post_online_offline_permissions_rate_limit_and_shared_scope(tmp_path):
+    from c_thru_pane.hub import CHAT_POST_RATE_LIMIT_PER_MIN, HubError
+    from c_thru_pane.protocol import MCP_TOOLS_BY_NAME
+
+    # Schema default for switch_agent must be False
+    assert MCP_TOOLS_BY_NAME["chat_post"]["inputSchema"]["properties"]["switch_agent"]["default"] is False
+
+    store = ConfigStore(tmp_path)
+    _, home_tok = store.pair_device("home", allow_chat=True, allow_mcp=True)
+    store.pair_device("offline-dev", allow_chat=True, allow_mcp=True)
+    store.pair_device("no-chat", allow_chat=False, allow_mcp=True)
+    store.pair_device("no-mcp", allow_chat=True, allow_mcp=False)
+    hub = BridgeHub(store)
+
+    # 1. Offline named device persists to Hub with source="mcp"
+    res_off = await hub.execute_mcp_tool(
+        "claude", "chat_post", {"device_id": "offline-dev", "message": "hello offline"}
+    )
+    off_payload = json.loads(res_off[0]["text"])
+    assert off_payload["ok"] is True
+    assert off_payload["saved_on_hub"] is True
+    assert off_payload["delivered_live"] is False
+    assert off_payload["source"] == "mcp"
+    saved = store.load_chat_history("offline-dev")["claude"]
+    assert saved[-1] == {"role": "assistant", "text": "hello offline", "source": "mcp"}
+
+    # 2. Unknown/revoked device rejected
+    with pytest.raises(HubError, match="unknown or revoked"):
+        await hub.execute_mcp_tool("claude", "chat_post", {"device_id": "ghost", "message": "hi"})
+
+    # 3. allow_chat=False rejected BEFORE persisting
+    with pytest.raises(HubError, match="Chat is disabled for this device"):
+        await hub.execute_mcp_tool("claude", "chat_post", {"device_id": "no-chat", "message": "blocked"})
+    assert not (store.chats_dir / "devices" / "no-chat").exists()
+
+    # 4. allow_mcp=False rejected BEFORE persisting
+    with pytest.raises(HubError, match="MCP control is disabled"):
+        await hub.execute_mcp_tool("claude", "chat_post", {"device_id": "no-mcp", "message": "blocked"})
+    assert not (store.chats_dir / "devices" / "no-mcp").exists()
+
+    # 5. Invalid agent_id slug rejected
+    with pytest.raises(HubError):
+        await hub.execute_mcp_tool("../evil", "chat_post", {"device_id": "offline-dev", "message": "hi"})
+
+    # 6. Online delivery: forwards with switch_agent=False by default and source="mcp"
+    seen_rpcs: list[dict] = []
+    async with TestClient(TestServer(build_ws_gateway_app(store, hub))) as ws_client:
+        ws = await ws_client.ws_connect("/ws")
+        await ws.send_json({"type": "auth", "device_id": "home", "token": home_tok})
+        assert (await ws.receive_json())["type"] == "auth_ok"
+
+        async def responder():
+            async for msg in ws:
+                if msg.type != aiohttp.WSMsgType.TEXT:
+                    break
+                data = json.loads(msg.data)
+                if data.get("type") == "rpc_request":
+                    seen_rpcs.append(data)
+                    await ws.send_json({"type": "rpc_result", "id": data["id"], "ok": True, "result": {"ok": True}})
+
+        task = asyncio.create_task(responder())
+        try:
+            # Shared-scope delivery
+            store.set_device_chat_scope("home", "shared")
+            res_live = await hub.execute_mcp_tool("claude", "chat_post", {"message": "hello live"})
+            live_payload = json.loads(res_live[0]["text"])
+            assert live_payload["delivered_live"] is True
+            assert live_payload["scope"] == "shared"
+            assert live_payload["source"] == "mcp"
+            assert len(seen_rpcs) == 1
+            assert seen_rpcs[0]["params"]["switch_agent"] is False
+            assert seen_rpcs[0]["params"]["source"] == "mcp"
+            assert store.load_chat_history("home", scope="shared")["claude"][-1]["text"] == "hello live"
+
+            # Paused online device rejected BEFORE persisting
+            await ws.send_json({"type": "state_update", "paused": True})
+            await asyncio.sleep(0.05)
+            with pytest.raises(HubError, match="PAUSED"):
+                await hub.execute_mcp_tool("claude", "chat_post", {"message": "should not persist"})
+            assert len(store.load_chat_history("home", scope="shared")["claude"]) == 1
+
+            # Unpause and test rate limiting (10 posts/min per device; 1 already sent)
+            await ws.send_json({"type": "state_update", "paused": False})
+            await asyncio.sleep(0.05)
+            for i in range(CHAT_POST_RATE_LIMIT_PER_MIN - 1):
+                await hub.execute_mcp_tool("claude", "chat_post", {"message": f"msg {i}"})
+            with pytest.raises(HubError, match="Rate limit exceeded"):
+                await hub.execute_mcp_tool("claude", "chat_post", {"message": "flood"})
+            assert len(store.load_chat_history("home", scope="shared")["claude"]) == CHAT_POST_RATE_LIMIT_PER_MIN
+        finally:
+            task.cancel()
+            await ws.close()
+
+
+async def test_gateway_gates_chat_frames_and_live_permission_updates(tmp_path):
+    from c_thru_pane.hub import HubError
+
+    store = ConfigStore(tmp_path)
+    _, dev_tok = store.pair_device("work", allow_chat=True, allow_mcp=True)
+    _, no_chat_tok = store.pair_device("locked", allow_chat=False, allow_mcp=True)
+    store.set_device_chat_scope("work", "shared")
+    store.append_chat_entries("work", "claude", [{"role": "assistant", "text": "shared msg"}], scope="shared")
+
+    hub = BridgeHub(store)
+    handler = AsyncMock()
+    app = build_ws_gateway_app(store, hub, chat_handler=handler)
+
+    async with TestClient(TestServer(app)) as client:
+        # 1. allow_chat=False device receives empty history and cannot set_chat_scope / chat_reset / chat_cancel
+        ws_locked = await client.ws_connect("/ws")
+        await ws_locked.send_json({"type": "auth", "device_id": "locked", "token": no_chat_tok})
+        auth_ok = await ws_locked.receive_json()
+        assert auth_ok["chat_history"] == {}
+
+        await ws_locked.send_json({"type": "set_chat_scope", "scope": "shared"})
+        assert (await ws_locked.receive_json(timeout=2))["type"] == "chat_scope_error"
+
+        await ws_locked.send_json({"type": "chat_reset", "agent_id": "claude"})
+        err_reset = await ws_locked.receive_json(timeout=2)
+        assert err_reset["event"] == "error" and "disabled" in err_reset["error"]
+        handler.handle_chat_reset.assert_not_called()
+
+        await ws_locked.send_json({"type": "chat_cancel", "session_id": "s1"})
+        err_cancel = await ws_locked.receive_json(timeout=2)
+        assert err_cancel["event"] == "error" and "disabled" in err_cancel["error"]
+        handler.handle_chat_cancel.assert_not_called()
+        await ws_locked.close()
+
+        # 2. Live disk change to allow_chat=False & allow_mcp=False takes effect immediately without reconnect
+        ws_work = await client.ws_connect("/ws")
+        await ws_work.send_json({"type": "auth", "device_id": "work", "token": dev_tok})
+        assert (await ws_work.receive_json())["type"] == "auth_ok"
+
+        cli_store = ConfigStore(tmp_path)
+        cli_store.config.devices["work"].allow_chat = False
+        cli_store.config.devices["work"].allow_mcp = False
+        cli_store.save()
+
+        await ws_work.send_json({"type": "chat_send", "request_id": "r1", "agent_id": "claude", "message": "hi"})
+        ev = await ws_work.receive_json(timeout=2)
+        assert ev["event"] == "error" and "disabled" in ev["error"]
+        handler.handle_chat_send.assert_not_called()
+
+        with pytest.raises(HubError, match="MCP control is disabled"):
+            await hub.call_device("work", agent_id="claude", tool="tabs_context", params={})
+        await ws_work.close()
+
+
+def test_scoped_token_ttl_expiration(tmp_path):
+    from c_thru_pane.hub import SCOPED_TOKEN_TTL_SEC
+    from c_thru_pane.security import hash_token
+
+    store = ConfigStore(tmp_path)
+    hub = BridgeHub(store)
+    raw = hub.issue_scoped_token("claude", "work")
+    assert hub.resolve_scoped_token(raw) is not None
+
+    # Backdate created_at past TTL
+    digest = hash_token(raw)
+    hub._scoped_tokens[digest].created_at -= SCOPED_TOKEN_TTL_SEC + 10.0
+    assert hub.resolve_scoped_token(raw) is None
+    assert digest not in hub._scoped_tokens

@@ -34,6 +34,8 @@ NO_BROWSER_CONNECTED_MESSAGE = (
     "and click Connect (pair the browser first if it has never been paired). Once connected, call "
     "browsers_list to confirm it is online and retry. Do not loop retrying until the user confirms."
 )
+SCOPED_TOKEN_TTL_SEC = 1800.0
+CHAT_POST_RATE_LIMIT_PER_MIN = 10
 
 
 class HubError(RuntimeError):
@@ -110,8 +112,21 @@ class BridgeHub:
         self._device_locks: dict[str, asyncio.Lock] = {}
         self._pending_rpcs: dict[str, tuple[web.WebSocketResponse, asyncio.Future[dict[str, Any]]]] = {}
         self._scoped_tokens: dict[str, ScopedMcpToken] = {}  # hash -> ScopedMcpToken
+        self._device_reset_hooks: list[Callable[[str], None]] = []
         self.action_limiter = ActionRateLimiter(max_actions_per_minute=40)
+        self.chat_post_limiter = ActionRateLimiter(max_actions_per_minute=CHAT_POST_RATE_LIMIT_PER_MIN)
         self.audit_log: deque[dict[str, Any]] = deque(maxlen=250)
+
+    def register_device_reset_hook(self, hook: Callable[[str], None]) -> None:
+        """Register a callback invoked when a device is revoked or invalidated (e.g. clear CLI sessions)."""
+        self._device_reset_hooks.append(hook)
+
+    def _run_device_reset_hooks(self, device_id: str) -> None:
+        for hook in self._device_reset_hooks:
+            try:
+                hook(device_id)
+            except Exception:
+                pass
 
     def refresh_agents(self) -> dict[str, AgentSpec]:
         """Re-run auto-discovery for built-in CLIs, Hermes profiles, and agents.json."""
@@ -145,7 +160,7 @@ class BridgeHub:
         self.audit_log.append({"ts": time.time(), "event": event, **fields})
 
     async def enforce_live_device_validity(self, device_id: str) -> bool:
-        """Re-check disk state so offline revokes or re-pairs disconnect stale live sockets."""
+        """Re-check disk state so offline revokes/re-pairs disconnect and permission changes apply live."""
         self.store.reload_if_changed()
         conn = self.devices.get(device_id)
         if not conn:
@@ -157,9 +172,24 @@ class BridgeHub:
             or disk_rec.token_hash != conn.record.token_hash
         ):
             await self.disconnect_device(
-                device_id, code=4003, reason=b"Device revoked or re-paired", expected=conn
+                device_id,
+                code=4003,
+                reason=b"Device revoked or re-paired",
+                expected=conn,
+                clear_sessions=True,
             )
             return False
+        if (
+            disk_rec.allow_chat != conn.record.allow_chat
+            or disk_rec.allow_mcp != conn.record.allow_mcp
+        ):
+            self._audit(
+                "device_permissions_updated",
+                device_id=device_id,
+                allow_chat=disk_rec.allow_chat,
+                allow_mcp=disk_rec.allow_mcp,
+            )
+        conn.record = disk_rec
         return True
 
     async def sweep_live_devices(self) -> None:
@@ -172,6 +202,7 @@ class BridgeHub:
         code: int = 4003,
         reason: bytes = b"Disconnected",
         expected: ConnectedDevice | None = None,
+        clear_sessions: bool = False,
     ) -> None:
         to_close: list[web.WebSocketResponse] = []
         async with self._lock_for(device_id):
@@ -188,6 +219,8 @@ class BridgeHub:
             for digest, tok in list(self._scoped_tokens.items()):
                 if tok.locked_device_id == device_id:
                     self._scoped_tokens.pop(digest, None)
+            if clear_sessions:
+                self._run_device_reset_hooks(device_id)
         for sock in to_close:
             if not sock.closed:
                 try:
@@ -209,10 +242,19 @@ class BridgeHub:
         )
         return raw
 
-    def resolve_scoped_token(self, token: str | None) -> ScopedMcpToken | None:
+    def resolve_scoped_token(
+        self, token: str | None, *, ttl_seconds: float = SCOPED_TOKEN_TTL_SEC
+    ) -> ScopedMcpToken | None:
         if not token or not token.startswith("cts_"):
             return None
-        return self._scoped_tokens.get(hash_token(token))
+        digest = hash_token(token)
+        scoped = self._scoped_tokens.get(digest)
+        if scoped is None:
+            return None
+        if time.time() - scoped.created_at > ttl_seconds:
+            self._scoped_tokens.pop(digest, None)
+            return None
+        return scoped
 
     def revoke_scoped_token(self, token: str | None) -> None:
         if not token:
@@ -304,6 +346,7 @@ class BridgeHub:
             for digest, tok in list(self._scoped_tokens.items()):
                 if tok.locked_device_id == device_id:
                     self._scoped_tokens.pop(digest, None)
+            self._run_device_reset_hooks(device_id)
             if revoked:
                 self._audit("device_revoked", device_id=device_id)
 
@@ -382,6 +425,35 @@ class BridgeHub:
                 continue
             out.append(conn.summary())
         return out
+
+    def _resolve_device(self, device_id: str | None) -> ConnectedDevice | None:
+        """Resolve a target device for operations that can also target an offline paired device.
+
+        - If ``device_id`` is explicitly provided: return the connected device if online,
+          ``None`` if it is a known non-revoked paired device that is currently offline,
+          or raise ``HubError`` if unknown/revoked.
+        - If ``device_id`` is ``None``: return the sole online device if exactly one is
+          connected, or raise ``HubError`` if none or multiple are online.
+        """
+        online = [c for c in self.devices.values() if not c.ws.closed]
+        if device_id:
+            conn = self.devices.get(device_id)
+            if conn and not conn.ws.closed:
+                return conn
+            self.store.reload_if_changed()
+            rec = self.store.config.devices.get(device_id)
+            if rec and not rec.revoked:
+                return None
+            raise HubError(f"Browser device '{device_id}' is unknown or revoked.")
+        if not online:
+            raise HubError(NO_BROWSER_CONNECTED_MESSAGE)
+        if len(online) == 1:
+            return online[0]
+        names = ", ".join(c.device_id for c in online)
+        raise HubError(
+            f"Multiple browsers are connected ({names}). Pass device_id explicitly "
+            f"(see browsers_list for labels)."
+        )
 
     def _select_device(self, device_id: str | None) -> ConnectedDevice:
         online = [c for c in self.devices.values() if not c.ws.closed]
@@ -496,7 +568,10 @@ class BridgeHub:
         locked_device_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Execute an MCP tool and format safe MCP content blocks."""
-        clean_agent = normalize_agent_id(agent_id)
+        try:
+            clean_agent = normalize_agent_id(agent_id)
+        except ValueError as exc:
+            raise HubError(str(exc)) from exc
         args = dict(arguments or {})
 
         if tool_name == "browsers_list":
@@ -521,24 +596,36 @@ class BridgeHub:
             if not text:
                 raise HubError("Missing non-empty 'message' parameter.")
             # Resolve target device (or save to Hub even if the paired browser is currently offline)
-            target_dev = device_id
-            online_conn = None
-            try:
-                online_conn = self._resolve_device(target_dev)
+            online_conn = self._resolve_device(device_id)
+            if online_conn is not None:
                 target_dev = online_conn.device_id
-            except HubError:
-                if target_dev:
-                    self.store.reload_if_changed()
-                    rec = self.store.config.devices.get(target_dev)
-                    if not rec or rec.revoked or not rec.allow_mcp:
-                        raise
-                else:
-                    raise
+                if not await self.enforce_live_device_validity(target_dev):
+                    raise HubError(f"Browser device '{target_dev}' was revoked or re-paired.")
+                rec = online_conn.record
+            else:
+                assert device_id is not None
+                target_dev = device_id
+                rec = self.store.config.devices.get(target_dev)
+            if not rec or rec.revoked:
+                raise HubError(f"Browser device '{target_dev}' is unknown or revoked.")
+            if not rec.allow_mcp:
+                raise HubError(f"MCP control is disabled for device '{target_dev}'")
+            if not rec.allow_chat:
+                raise HubError("Chat is disabled for this device")
+            if online_conn is not None and online_conn.paused:
+                raise HubError(
+                    f"Device '{target_dev}' is currently PAUSED via the browser's Kill/Pause switch."
+                )
+            if not self.chat_post_limiter.allow(target_dev):
+                raise HubError(
+                    f"Rate limit exceeded for chat_post on '{target_dev}'. Slow down to avoid flooding chat."
+                )
+            switch_agent = bool(args.get("switch_agent", False))
             scope = self.store.get_device_chat_scope(target_dev)
             self.store.append_chat_entries(
                 target_dev,
                 clean_agent,
-                [{"role": "assistant", "text": text}],
+                [{"role": "assistant", "text": text, "source": "mcp"}],
                 scope=scope,
             )
             if online_conn is None:
@@ -551,6 +638,7 @@ class BridgeHub:
                                 "agent": clean_agent,
                                 "device_id": target_dev,
                                 "scope": scope,
+                                "source": "mcp",
                                 "saved_on_hub": True,
                                 "delivered_live": False,
                                 "note": "Browser is currently offline; message saved on Hub and will appear when it reconnects.",
@@ -563,10 +651,10 @@ class BridgeHub:
                 target_dev,
                 agent_id=clean_agent,
                 tool=tool_name,
-                params={**args, "message": text},
+                params={**args, "message": text, "switch_agent": switch_agent, "source": "mcp"},
                 timeout=35.0,
             )
-            result = {**result, "saved_on_hub": True, "scope": scope, "delivered_live": True}
+            result = {**result, "saved_on_hub": True, "scope": scope, "delivered_live": True, "source": "mcp"}
             return [{"type": "text", "text": json.dumps(result, indent=2)}]
 
         needs_approval_budget = (

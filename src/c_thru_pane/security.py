@@ -72,7 +72,9 @@ SENSITIVE_QUERY_KEYS = frozenset(
         "auth",
         "authorization",
         "api_key",
+        "api-key",
         "apikey",
+        "x-api-key",
         "key",
         "secret",
         "password",
@@ -80,11 +82,21 @@ SENSITIVE_QUERY_KEYS = frozenset(
         "code",
         "session",
         "session_id",
+        "sessionid",
+        "sid",
         "jwt",
         "sig",
         "signature",
     }
 )
+
+_SID_KEY_RE = re.compile(r"(?:^|[_-])sid(?:$|[_-])")
+_SENSITIVE_PATH_PREFIX_RE = re.compile(
+    r"(/(?:reset(?:-password)?|password-reset|oauth/callback|auth/callback|magic[-_]link|verify(?:-email)?|confirm|activate|invite)/)([^/?#]+)",
+    re.IGNORECASE,
+)
+_END_UNTRUSTED_RE = re.compile(r"\[END UNTRUSTED BROWSER DATA", re.IGNORECASE)
+_BEGIN_UNTRUSTED_RE = re.compile(r"\[BEGIN UNTRUSTED BROWSER DATA", re.IGNORECASE)
 
 
 def generate_token(prefix: str = "ct") -> str:
@@ -192,8 +204,13 @@ def _scrub_kv_string(raw: str) -> tuple[str, bool]:
     changed = False
     for k, v in pairs:
         kl = k.lower()
-        if kl in SENSITIVE_QUERY_KEYS or any(
-            s in kl for s in ("token", "secret", "password", "apikey", "api_key", "auth")
+        if (
+            kl in SENSITIVE_QUERY_KEYS
+            or _SID_KEY_RE.search(kl) is not None
+            or any(
+                s in kl
+                for s in ("token", "secret", "password", "apikey", "api_key", "api-key", "auth", "session")
+            )
         ):
             redacted.append((k, "[REDACTED]"))
             changed = True
@@ -203,11 +220,21 @@ def _scrub_kv_string(raw: str) -> tuple[str, bool]:
 
 
 def scrub_url_secrets(url: str | None) -> str:
-    """Redact sensitive query AND fragment parameters (OAuth #access_token, ?code=, etc.) from URLs."""
+    """Redact userinfo, sensitive path tokens, query, and fragment parameters from URLs."""
     if not url or not isinstance(url, str):
         return ""
     try:
         parsed = urlparse(url)
+        new_netloc = parsed.netloc
+        netloc_changed = False
+        if "@" in parsed.netloc:
+            host_port = parsed.netloc.rsplit("@", 1)[-1]
+            new_netloc = f"[REDACTED]@{host_port}"
+            netloc_changed = True
+
+        new_path, path_subs = _SENSITIVE_PATH_PREFIX_RE.subn(r"\1[REDACTED]", parsed.path)
+        path_changed = path_subs > 0
+
         new_query, q_changed = _scrub_kv_string(parsed.query) if parsed.query else ("", False)
         new_frag = parsed.fragment
         f_changed = False
@@ -220,9 +247,11 @@ def scrub_url_secrets(url: str | None) -> str:
                     new_frag = f"{f_path}?{scrubbed_fqs}"
             else:
                 new_frag, f_changed = _scrub_kv_string(parsed.fragment)
-        if not q_changed and not f_changed:
+        if not (netloc_changed or path_changed or q_changed or f_changed):
             return url[:1024]
-        return urlunparse(parsed._replace(query=new_query, fragment=new_frag))[:1024]
+        return urlunparse(
+            parsed._replace(netloc=new_netloc, path=new_path, query=new_query, fragment=new_frag)
+        )[:1024]
     except Exception:
         return url[:1024]
 
@@ -247,11 +276,9 @@ def frame_untrusted_browser_data(source: str, content: str, *, url: str | None =
     truncated = content
     if len(truncated) > MAX_TEXT_OUTPUT_CHARS:
         truncated = truncated[:MAX_TEXT_OUTPUT_CHARS] + "\n...[TRUNCATED]"
-    # Neutralize any attacker-planted delimiter spoofs inside content
-    safe_content = truncated.replace("[END UNTRUSTED BROWSER DATA", "[_END_UNTRUSTED_BROWSER_DATA")
-    safe_content = safe_content.replace(
-        "[BEGIN UNTRUSTED BROWSER DATA", "[_BEGIN_UNTRUSTED_BROWSER_DATA"
-    )
+    # Neutralize any attacker-planted delimiter spoofs inside content (case-insensitive)
+    safe_content = _END_UNTRUSTED_RE.sub("[_END_UNTRUSTED_BROWSER_DATA", truncated)
+    safe_content = _BEGIN_UNTRUSTED_RE.sub("[_BEGIN_UNTRUSTED_BROWSER_DATA", safe_content)
     meta = f"source={source} nonce={nonce}"
     if url:
         safe_url = scrub_url_secrets(url).replace("\n", " ").replace("\r", " ")[:512]

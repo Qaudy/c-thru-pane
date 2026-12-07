@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -54,6 +55,9 @@ def _sanitize_chat_entry(raw: dict) -> dict | None:
         label = str(picked.get("label") or "")[:120]
         if tag or label:
             out["picked"] = {"tag": tag, "label": label}
+    source = raw.get("source")
+    if isinstance(source, str) and source.strip():
+        out["source"] = source.strip()[:32]
     return out
 
 
@@ -67,7 +71,11 @@ def default_config_dir() -> Path:
 
 
 def _ensure_private_dir(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Private directory cannot be a symlink: {path}")
     path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError(f"Private directory cannot be a symlink: {path}")
     try:
         os.chmod(path, 0o700)
     except OSError:
@@ -82,6 +90,8 @@ def _ensure_workspace_dir(path: Path) -> None:
 
 def _write_private_text(path: Path, text: str) -> None:
     _ensure_private_dir(path.parent)
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {path}")
     tmp = path.with_suffix(path.suffix + ".tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(tmp, flags, 0o600)
@@ -338,8 +348,29 @@ class ConfigStore:
                 return False
             rec.revoked = True
             rec.token_hash = ""
+            rec.chat_history_scope = "device"
             self._save_unlocked()
+            self._purge_device_chat_history_unlocked(device_id)
             return True
+
+    def _purge_device_chat_history_unlocked(self, device_id: str) -> None:
+        """Remove per-device chat history directory on revoke so re-paired devices start clean."""
+        try:
+            clean_dev = validate_device_id(device_id)
+        except ValueError:
+            return
+        if self.chats_dir.is_symlink():
+            return
+        devices_dir = self.chats_dir / "devices"
+        if devices_dir.is_symlink():
+            return
+        dev_dir = devices_dir / clean_dev
+        if dev_dir.is_symlink() or not dev_dir.is_dir():
+            return
+        try:
+            shutil.rmtree(dev_dir)
+        except OSError:
+            pass
 
     def ensure_workspace(self, device_id: str, agent_id: str | None = None) -> Path:
         """Create a private device directory with a separate workspace per agent."""
@@ -397,9 +428,24 @@ class ConfigStore:
             rec = self.config.devices.get(device_id)
             if not rec or rec.revoked:
                 raise ValueError(f"Unknown or revoked device '{device_id}'")
+            if not rec.allow_chat:
+                raise ValueError(f"Chat is disabled for device '{device_id}'")
             rec.chat_history_scope = clean_scope
             self._save_unlocked()
         return clean_scope
+
+    def _ensure_chat_scope_dir(self, device_id: str, scope: str) -> Path:
+        _ensure_private_dir(self.chats_dir)
+        if scope == "shared":
+            shared_dir = self.chats_dir / "shared"
+            _ensure_private_dir(shared_dir)
+            return shared_dir
+        clean_dev = validate_device_id(device_id)
+        devices_dir = self.chats_dir / "devices"
+        _ensure_private_dir(devices_dir)
+        dev_dir = devices_dir / clean_dev
+        _ensure_private_dir(dev_dir)
+        return dev_dir
 
     def _chat_scope_dir(self, device_id: str, scope: str) -> Path:
         if scope == "shared":
@@ -412,10 +458,18 @@ class ConfigStore:
         return self._chat_scope_dir(device_id, scope) / f"{clean_agent}.json"
 
     def load_chat_history(self, device_id: str, *, scope: str | None = None) -> dict[str, list[dict]]:
+        self.reload_if_changed()
+        rec = self.config.devices.get(device_id)
+        if rec is not None and not rec.allow_chat:
+            return {}
         eff_scope = normalize_chat_scope(scope) if scope is not None else self.get_device_chat_scope(device_id)
         scope_dir = self._chat_scope_dir(device_id, eff_scope)
         out: dict[str, list[dict]] = {}
         with self._locked(exclusive=False):
+            if self.chats_dir.is_symlink():
+                return out
+            if eff_scope == "device" and (self.chats_dir / "devices").is_symlink():
+                return out
             if not scope_dir.is_dir() or scope_dir.is_symlink():
                 return out
             for path in sorted(scope_dir.glob("*.json")):
@@ -450,8 +504,10 @@ class ConfigStore:
         clean_new = [e for item in entries if (e := _sanitize_chat_entry(item)) is not None]
         if not clean_new:
             return []
-        path = self._chat_thread_path(device_id, agent_id, eff_scope)
+        clean_agent = normalize_agent_id(agent_id)
         with self._locked(exclusive=True):
+            scope_dir = self._ensure_chat_scope_dir(device_id, eff_scope)
+            path = scope_dir / f"{clean_agent}.json"
             existing: list[dict] = []
             if path.is_file() and not path.is_symlink():
                 try:
@@ -470,7 +526,7 @@ class ConfigStore:
                 path,
                 {
                     "scope": eff_scope,
-                    "agent_id": normalize_agent_id(agent_id),
+                    "agent_id": clean_agent,
                     "updated_at": time.time(),
                     "entries": merged,
                 },
