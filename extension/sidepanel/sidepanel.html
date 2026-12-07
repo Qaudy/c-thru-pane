@@ -403,11 +403,12 @@
     <!-- Floating Agent Switcher Popover (position: fixed to escape overflow) -->
     <div id="agentPopover" class="agent-popover hidden" role="listbox" aria-label="Select Agent">
       <div class="popover-header">
-        <span>Agents</span>
-        <span class="popover-header-right">
-          <kbd id="agentShortcutHint" class="kbd-hint">Ctrl K</kbd>
+        <span class="popover-header-left">
+          <span>Agents</span>
+          <span class="popover-sep" aria-hidden="true">·</span>
           <span id="agentPopoverCount" class="popover-count">4</span>
         </span>
+        <kbd id="agentShortcutHint" class="kbd-hint">Ctrl K</kbd>
       </div>
       <div id="agentPopoverList" class="popover-list"></div>
     </div>

@@ -1896,10 +1896,14 @@ textarea:focus-visible {
   color: var(--subtle);
 }
 
-.popover-header-right {
+.popover-header-left {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 5px;
+}
+
+.popover-sep {
+  opacity: 0.5;
 }
 
 .kbd-hint {
