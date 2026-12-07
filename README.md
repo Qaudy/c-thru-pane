@@ -9,7 +9,7 @@
 Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom profiles), and any **MCP agent** work alongside you across your home and work browsers—running either **locally on the same machine** or **remotely** over SSH, Tailscale, or any TLS proxy.
 
 [![Version](https://img.shields.io/badge/version-0.3.9-111110?style=flat-square&labelColor=1A1A18)](https://github.com/Qaudy/c-thru-pane)
-[![License: MIT](https://img.shields.io/badge/license-MIT-34D399?style=flat-square&labelColor=1A1A18)](LICENSE)
+[![License: Source Available](https://img.shields.io/badge/license-Source%20Available-F59E0B?style=flat-square&labelColor=1A1A18)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3B82F6?style=flat-square&labelColor=1A1A18)](pyproject.toml)
 [![Manifest V3](https://img.shields.io/badge/extension-Manifest%20V3-F59E0B?style=flat-square&labelColor=1A1A18)](extension/manifest.json)
 [![Security](https://img.shields.io/badge/security-zero--trust-EF4444?style=flat-square&labelColor=1A1A18)](SECURITY.md)
@@ -284,7 +284,7 @@ Every mode enforces hard blocks on browser internals (`chrome://`, `vivaldi://`,
 
 ## Development & Contributing
 
-Contributions, bug reports, and PRs are welcome! See [DESIGN.md](DESIGN.md) for the side panel design system and [SECURITY.md](SECURITY.md) for security invariants (including strict zero `.innerHTML` across all extension JavaScript).
+Contributions, bug reports, and Pull Requests to this repository are welcome! By submitting a PR, you agree to the contributor grant in [LICENSE](LICENSE). See [DESIGN.md](DESIGN.md) for the side panel design system and [SECURITY.md](SECURITY.md) for security invariants (including strict zero `.innerHTML` across all extension JavaScript).
 
 ```bash
 uv sync --extra dev
@@ -296,4 +296,4 @@ node tests/test_extension_policy.mjs
 
 ## License
 
-[MIT](LICENSE) © 2026 Qaudy
+**Source-Available — All Rights Reserved** © 2026 Qaudy. Free for **personal, non-commercial use** and Pull Requests back to this repository. Commercial use, redistribution, and competing forks/republishing are prohibited without a commercial license. See [LICENSE](LICENSE) for full terms.
