@@ -114,7 +114,7 @@ Side-panel chat turns default to a **180s** idle timeout and **900s** wall-clock
 uv run cthru serve --chat-idle-timeout 180 --chat-wall-timeout 900
 ```
 
-Chat workspaces live under `workspaces/<device_id>/<agent_id>` in the hub's state directory (`~/.config/c-thru-pane`).
+Chat workspaces live under `workspaces/<device_id>/<agent_id>` and Hub-persisted chat transcripts live under `chats/` (`chats/devices/<device_id>/<agent_id>.json` for **This browser only** or `chats/shared/<agent_id>.json` for **Shared across browsers**, created lazily on the first message and capped at 80 messages/agent) inside `~/.config/c-thru-pane` (`0700` dir, `0600` files). Browser-side `chrome.storage.local` stores your Hub URL, device token, safety mode, colors, and an offline cache of the synced chat history.
 
 </details>
 
