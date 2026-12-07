@@ -14,7 +14,7 @@ Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom pr
 [![Manifest V3](https://img.shields.io/badge/extension-Manifest%20V3-F59E0B?style=flat-square&labelColor=1A1A18)](extension/manifest.json)
 [![Security](https://img.shields.io/badge/security-zero--trust-EF4444?style=flat-square&labelColor=1A1A18)](SECURITY.md)
 
-[Requirements](#requirements--dependencies) · [Quick Start](#quick-start) · [Safety Modes](#safety-modes) · [MCP Tools](#mcp-toolset) · [CLI Reference](#cli-reference) · [Security](SECURITY.md)
+[Requirements](#requirements--dependencies) · [Quick Start](#quick-start) · [Hermes Setup](#hermes-transport-cli-stdin-vs-persistent-gateway-api) · [Safety Modes](#safety-modes) · [MCP Tools](#mcp-toolset) · [CLI Reference](#cli-reference) · [Security](SECURITY.md)
 
 </div>
 
@@ -28,7 +28,7 @@ Most browser automation tools hijack your window, steal focus, or run with all-o
 | :--- | :--- |
 | **See-through & non-blocking** | Every click, keystroke, scroll, DOM read, and screenshot runs over per-tab background CDP (`chrome.debugger`)—never stealing focus or switching your active tab. |
 | **Live per-agent cursor & overlay** | A closed Shadow DOM overlay (`pointer-events: none`) renders a Fitts's-law gliding cursor in each agent's custom color, a soft edge border, a top-center working notch with a **Stop** button, and an anti-snooping action tag—while your own clicks pass straight through. |
-| **Reactive background tabs & desktop approvals** | Auto-connects on browser launch with a 25s keepalive heartbeat. Terminal/MCP agents can open fresh background tabs without you ever opening the side panel, and approvals pop native **Allow / Deny** desktop notifications when the panel is closed. |
+| **Reactive background tabs & desktop approvals** | Auto-connects on browser launch with a 25s keepalive heartbeat. Terminal/MCP agents can open fresh background tabs without you ever opening the side panel, and approvals pop native desktop notifications when the panel is closed (high-risk/sensitive actions always open the side panel for full inspection). |
 | **Multi-agent side panel + Hub-synced chat** | Chat directly with auto-discovered agents (`agy`, `codex`, `claude`, `hermes`, and `~/.hermes/profiles/*`), pick webpage elements to attach to messages, or let terminal agents message you directly in the browser chat via `chat_post`. Chat history persists privately on the Hub (per-browser or shared across browsers). |
 | **Zero-trust by default** | Strict per-agent tab opt-in, execution-time policy & origin re-verification, fail-closed pixel redaction for passwords/payment fields and cross-origin iframes, one-click Kill Switch, and a 30 actions/min circuit breaker. |
 | **Lightweight & cross-platform** | One async Python (`uv`) daemon (~35–60 MB RAM, ~0% idle CPU) running on **Linux, macOS, and Windows**—paired with a zero-build MV3 extension. |
@@ -142,7 +142,7 @@ uv run cthru pair work-vivaldi --label "Work Vivaldi"
    - **Pairing Token:** paste the one-time token from step 2
    - **Safety Mode:** pick **Work Strict**, **Home Balanced**, or **Read-Only** *(auto-saves immediately)*
    - **Chat History:** choose **This browser only** *(default)* or **Shared across browsers**
-5. Click **Save & Connect**, then click **Attach current tab** (or `+` in the composer) to opt a tab into the active agent's color-coded group.
+5. Click **Save & Connect**, then click **`+`** in the bottom-left of the composer to open the **Tab Picker**—click any open tab to attach/detach it, or click **+ New tab** to open and attach a fresh tab (multiple attached tabs collapse into a single compact stack pill).
 
 ---
 
@@ -177,7 +177,7 @@ Side-panel chat with **Hermes** and all `~/.hermes/profiles/*` agents supports t
 
 | Mode | How it works | Speed | Best for |
 | :--- | :--- | :--- | :--- |
-| **`cli`** *(default)* | Spawns `hermes [-p <profile>] chat --format stream-json --source tool --oneshot --query-file -` and pipes your prompt over **`stdin`** (never on `argv`). | ~2–5s cold start per turn | Zero-config setups with no gateway running |
+| **`cli`** *(default)* | Spawns `hermes [-p <profile>] chat --format stream-json --source cthru --oneshot --query-file -` and pipes your prompt over **`stdin`** (never on `argv`). | ~2–5s cold start per turn | Zero-config setups with no gateway running |
 | **`auto`** *(recommended if using Hermes Gateway)* | Streams directly from your running Hermes Gateway API; if the API isn't running or refuses connections before output starts, automatically falls back to `cli`. | Instant first token (~50ms) | Best of both worlds — fast when gateway is up, resilient when it's not |
 | **`api`** | Always streams from the Hermes Gateway HTTP API (fails fast if unreachable instead of spawning CLI). | Instant first token (~50ms) | Always-on Hermes Gateway setups |
 
@@ -229,7 +229,7 @@ Per-agent entries override global `cthru serve` flags — useful if you want to 
 ```
 
 > [!NOTE]
-> **Security & Auth:** Hermes API URLs are restricted to loopback (`127.0.0.1`, `localhost`, `::1`) by default and reject embedded credentials (`user:pass@host`). For **loopback** URLs, C-Thru automatically reads `API_SERVER_KEY` from `~/.hermes/profiles/<profile>/.env` (falling back to `~/.hermes/.env`) if no explicit key env var is set, so `cthru serve --hermes-transport auto` works out of the box with Hermes Gateway. Passing `--allow-remote-hermes-api` (or `"allow_remote_api": true` per agent) allows remote hosts **only over `https://`** and never auto-reads local `.env` files. Plaintext secrets are never accepted in `agents.json`.
+> **Security & Auth:** Hermes API URLs are restricted to loopback (`127.0.0.1`, `localhost`, `::1`) by default and reject embedded credentials (`user:pass@host`). For **loopback** URLs, C-Thru automatically reads `API_SERVER_KEY` from `~/.hermes/profiles/<profile>/.env` (falling back to `~/.hermes/.env`) if no explicit key env var is set, so `cthru serve --hermes-transport auto` works out of the box with Hermes Gateway (if a profile doesn't have a profile-scoped `API_SERVER_KEY` yet, `auto` mode cleanly falls back to CLI). Passing `--allow-remote-hermes-api` (or `"allow_remote_api": true` per agent) allows remote hosts **only over `https://`** and never auto-reads local `.env` files. Plaintext secrets are never accepted in `agents.json`.
 
 ---
 
