@@ -113,6 +113,7 @@ class BridgeHub:
         self._pending_rpcs: dict[str, tuple[web.WebSocketResponse, asyncio.Future[dict[str, Any]]]] = {}
         self._scoped_tokens: dict[str, ScopedMcpToken] = {}  # hash -> ScopedMcpToken
         self._device_reset_hooks: list[Callable[[str], None]] = []
+        self._tool_event_hooks: list[Callable[[str, str, str], None]] = []
         self.action_limiter = ActionRateLimiter(max_actions_per_minute=40)
         self.chat_post_limiter = ActionRateLimiter(max_actions_per_minute=CHAT_POST_RATE_LIMIT_PER_MIN)
         self.audit_log: deque[dict[str, Any]] = deque(maxlen=250)
@@ -125,6 +126,17 @@ class BridgeHub:
         for hook in self._device_reset_hooks:
             try:
                 hook(device_id)
+            except Exception:
+                pass
+
+    def register_tool_event_hook(self, hook: Callable[[str, str, str], None]) -> None:
+        """Register a callback invoked when an MCP tool call is dispatched to a browser device."""
+        self._tool_event_hooks.append(hook)
+
+    def _run_tool_event_hooks(self, device_id: str, agent_id: str, tool: str) -> None:
+        for hook in self._tool_event_hooks:
+            try:
+                hook(device_id, agent_id, tool)
             except Exception:
                 pass
 
@@ -535,6 +547,7 @@ class BridgeHub:
             "params": params,
         }
         try:
+            self._run_tool_event_hooks(conn.device_id, agent_id, tool)
             await conn.ws.send_str(json.dumps(payload, allow_nan=False))
             result = await asyncio.wait_for(fut, timeout=timeout)
             self._audit("tool_ok", device_id=conn.device_id, agent_id=agent_id, tool=tool)

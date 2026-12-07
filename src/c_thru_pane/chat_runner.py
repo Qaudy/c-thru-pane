@@ -523,12 +523,17 @@ async def _drain_stderr(stream: asyncio.StreamReader | None) -> str:
 class _ChatTurn:
     request_id: str
     task: asyncio.Task[None]
+    ws: web.WebSocketResponse | None = None
+    via_api: bool = False
     cancel_requested: bool = False
     finishing: bool = False
     spawn_task: asyncio.Task[asyncio.subprocess.Process] | None = None
     stderr_task: asyncio.Task[str] | None = None
     scoped_token: str | None = None
     mcp_cfg: Path | None = None
+    api_tools: list[str] | None = None
+    api_chunks: list[str] | None = None
+    api_notes: list[str] | None = None
 
 
 class AgentChatRunner:
@@ -567,6 +572,23 @@ class AgentChatRunner:
         self._running: dict[tuple[str, str], _ChatTurn] = {}
         if hub is not None:
             hub.register_device_reset_hook(self.clear_device_sessions)
+            hub.register_tool_event_hook(self.notify_mcp_tool)
+
+    def notify_mcp_tool(self, device_id: str, agent_id: str, tool_name: str) -> None:
+        """Forward live C-Thru MCP tool calls into active API-transport chat turns."""
+        turn = self._running.get((device_id, agent_id))
+        if turn is None or not turn.via_api or turn.finishing or turn.ws is None or turn.ws.closed:
+            return
+        if turn.api_chunks is not None and turn.api_notes is not None:
+            pre_text = "".join(turn.api_chunks).strip()
+            if pre_text:
+                turn.api_notes.append(pre_text)
+                turn.api_chunks.clear()
+        if turn.api_tools is not None:
+            turn.api_tools.append(tool_name)
+        asyncio.create_task(
+            self._send_event(turn.ws, turn.request_id, "tool", agent_id=agent_id, tool=tool_name)
+        )
 
     def _resolve_hermes_transport(self, spec: AgentSpec) -> str:
         if spec.adapter != "hermes":
@@ -626,8 +648,15 @@ class AgentChatRunner:
 
         loop = asyncio.get_running_loop()
         assistant_chunks: list[str] = []
+        assistant_notes: list[str] = []
         assistant_tools: list[str] = []
         streamed_any = False
+        active_turn = self._running.get((device_id, agent_id))
+        if active_turn is not None:
+            active_turn.via_api = True
+            active_turn.api_chunks = assistant_chunks
+            active_turn.api_notes = assistant_notes
+            active_turn.api_tools = assistant_tools
 
         def _persist_error(err_msg: str) -> str:
             combined = "".join(assistant_chunks)
@@ -736,7 +765,13 @@ class AgentChatRunner:
                 raise
             return _persist_error("Chat turn timed out waiting for agent output or exit.")
 
-        final_body = "".join(assistant_chunks)
+        finally:
+            if active_turn is not None:
+                active_turn.via_api = False
+
+        final_body = "".join(assistant_chunks).strip()
+        if not final_body and assistant_notes:
+            final_body = assistant_notes[-1]
         if final_body or assistant_tools:
             self.store.append_chat_entries(
                 device_id,
@@ -803,7 +838,7 @@ class AgentChatRunner:
 
         task = asyncio.current_task()
         assert task is not None
-        turn = self._running[key] = _ChatTurn(request_id, task)
+        turn = self._running[key] = _ChatTurn(request_id, task, ws=ws)
         error = None
         cancelled = False
         try:
@@ -1050,6 +1085,7 @@ class AgentChatRunner:
                 scope=scope,
             )
             return err_msg
+
         final_body = "".join(assistant_chunks)
         if final_body or assistant_tools:
             self.store.append_chat_entries(
