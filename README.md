@@ -205,12 +205,15 @@ CTHRU_HERMES_API_KEY="sk-..." uv run cthru serve \
 
 Supported environment variables: `CTHRU_HERMES_TRANSPORT` (`cli` | `auto` | `api`), `CTHRU_HERMES_API_URL` (default `http://127.0.0.1:8642`), `CTHRU_HERMES_API_KEY_ENV`, and `CTHRU_HERMES_API_KEY`.
 
-#### Option 2: Per-agent / custom-port overrides in `~/.config/c-thru-pane/agents.json`
+#### Option 2: Per-agent / custom-port / display-name overrides in `~/.config/c-thru-pane/agents.json`
 
-Per-agent entries override global `cthru serve` flags — useful if only specific profiles use the API, or if you run a standalone profile on its own port (e.g. `8643`):
+Per-agent entries override global `cthru serve` flags — useful if you want to **rename your default Hermes profile** (which lives in `~/.hermes/` rather than `~/.hermes/profiles/` and shows up as `Hermes` by default), configure only specific profiles to use the API, or point a standalone profile at its own port (e.g. `8643`):
 
 ```json
 {
+  "hermes": {
+    "name": "Argo"
+  },
   "ivy": {
     "transport": "api",
     "api_url": "http://127.0.0.1:8642/p/ivy/v1",
