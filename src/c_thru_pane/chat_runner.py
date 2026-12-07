@@ -648,10 +648,11 @@ class AgentChatRunner:
                         idle.reschedule(loop.time() + self.idle_timeout)
                         if resp.status >= 400:
                             err_body = (await resp.text())[:500].strip()
-                            if resp.status == 404 and allow_fallback and not streamed_any:
+                            if resp.status in (401, 404) and allow_fallback and not streamed_any:
                                 logger.warning(
-                                    "Hermes API endpoint %s returned 404; falling back to CLI for %s",
+                                    "Hermes API endpoint %s returned HTTP %s; falling back to CLI for %s",
                                     endpoint_url,
+                                    resp.status,
                                     agent_id,
                                 )
                                 return _FALLBACK_TO_CLI
