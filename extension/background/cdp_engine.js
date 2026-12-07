@@ -51,14 +51,15 @@ function __cthruIsSensitive(el) {
 }
 `;
 
-// Stable WeakRef + WeakMap per-page ref registry (keeps eN stable across calls,
-// works across open Shadow DOM, and falls back to [data-cthru-ref] for overlay pick_*).
-const REF_REGISTRY_FN = `
+// Stable WeakRef + WeakMap per-page ref registry stored strictly in the
+// CDP isolated world (globalThis.__cthruReg). Never reads or writes
+// page-controllable DOM attributes like data-cthru-ref.
+export const REF_REGISTRY_FN = `
 function __cthruGetReg() {
-  if (!window.__cthruReg || !(window.__cthruReg.map instanceof Map) || !(window.__cthruReg.rev instanceof WeakMap)) {
-    window.__cthruReg = { map: new Map(), rev: new WeakMap(), next: Number(window.__cthruRefCounter || 0) };
+  if (!globalThis.__cthruReg || !(globalThis.__cthruReg.map instanceof Map) || !(globalThis.__cthruReg.rev instanceof WeakMap)) {
+    globalThis.__cthruReg = { map: new Map(), rev: new WeakMap(), next: 0 };
   }
-  return window.__cthruReg;
+  return globalThis.__cthruReg;
 }
 function __cthruPruneReg() {
   const reg = __cthruGetReg();
@@ -76,24 +77,13 @@ function __cthruAssignRef(el) {
   if (ref) {
     const existing = reg.map.get(ref)?.deref();
     if (existing === el) {
-      if (el.getAttribute('data-cthru-ref') !== ref) {
-        try { el.setAttribute('data-cthru-ref', ref); } catch {}
-      }
       return ref;
     }
-  }
-  const attrRef = el.getAttribute && el.getAttribute('data-cthru-ref');
-  if (attrRef && !reg.map.has(attrRef)) {
-    reg.map.set(attrRef, new WeakRef(el));
-    reg.rev.set(el, attrRef);
-    return attrRef;
   }
   reg.next += 1;
   ref = 'e' + reg.next;
   reg.map.set(ref, new WeakRef(el));
   reg.rev.set(el, ref);
-  window.__cthruRefCounter = reg.next;
-  try { el.setAttribute('data-cthru-ref', ref); } catch {}
   return ref;
 }
 function __cthruLookupRef(ref) {
@@ -105,20 +95,14 @@ function __cthruLookupRef(ref) {
     if (el && el.isConnected) return el;
     reg.map.delete(ref);
   }
-  let found = null;
-  try {
-    found = document.querySelector('[data-cthru-ref="' + CSS.escape(ref) + '"]');
-  } catch {
-    found = document.querySelector('[data-cthru-ref="' + ref + '"]');
-  }
-  if (found && found.isConnected) {
-    reg.map.set(ref, new WeakRef(found));
-    reg.rev.set(found, ref);
-    return found;
-  }
   return null;
 }
 `;
+
+function isStaleContextError(err) {
+  const msg = String(err?.message || err || "");
+  return /cannot find context with specified id|execution context was destroyed/i.test(msg);
+}
 
 // Chrome API calls already issued cannot be withdrawn. Keep their cleanup in
 // the tab queue, while letting the RPC report cancellation immediately.
@@ -156,6 +140,8 @@ export class CdpEngine {
     this.networkLogs = new Map();
     /** @type {Map<number, Map<string, object>>} tabId -> (ref -> metadata) */
     this.refCache = new Map();
+    /** @type {Map<number, { frameId: string, contextId: number }>} */
+    this.isolatedWorlds = new Map();
     /** @type {Map<number, Promise<any>>} per-tab async queue */
     this.tabQueues = new Map();
 
@@ -168,6 +154,7 @@ export class CdpEngine {
     chrome.debugger.onDetach.addListener((source) => {
       if (source.tabId !== undefined) {
         const tabId = source.tabId;
+        this.isolatedWorlds.delete(tabId);
         if (this.attachedTabs.delete(tabId)) {
           this.detachTab(tabId).catch(() => {});
         }
@@ -176,6 +163,7 @@ export class CdpEngine {
 
     chrome.tabs.onRemoved.addListener((tabId) => {
       this.attachedTabs.delete(tabId);
+      this.isolatedWorlds.delete(tabId);
       this.attachingPromises.get(tabId)?.controller.abort(new Error("Tab closed."));
       this.originalAutoDiscardable.delete(tabId);
       this.collectEventsAfter.delete(tabId);
@@ -305,6 +293,24 @@ export class CdpEngine {
   }
 
   _handleCdpEvent(tabId, method, params) {
+    if (method === "Page.frameNavigated") {
+      const cached = this.isolatedWorlds.get(tabId);
+      if (!params.frame?.parentId || (cached && params.frame?.id === cached.frameId)) {
+        this.isolatedWorlds.delete(tabId);
+      }
+      return;
+    }
+    if (method === "Runtime.executionContextsCleared") {
+      this.isolatedWorlds.delete(tabId);
+      return;
+    }
+    if (method === "Runtime.executionContextDestroyed") {
+      if (this.isolatedWorlds.get(tabId)?.contextId === params.executionContextId) {
+        this.isolatedWorlds.delete(tabId);
+      }
+      return;
+    }
+
     // Runtime.enable can replay earlier console entries. Filter those by the
     // event timestamp so prior ownership cannot leak across debugger sessions.
     const since = this.collectEventsAfter.get(tabId);
@@ -455,6 +461,7 @@ export class CdpEngine {
   }
 
   detachTab(tabId) {
+    this.isolatedWorlds.delete(tabId);
     const existing = this.detachingPromises.get(tabId);
     if (existing) return existing;
     const attaching = this.attachingPromises.get(tabId);
@@ -471,7 +478,13 @@ export class CdpEngine {
   }
 
   async detachAll() {
-    const ids = new Set([...this.attachedTabs, ...this.attachingPromises.keys(), ...this.detachingPromises.keys()]);
+    const ids = new Set([
+      ...this.attachedTabs,
+      ...this.attachingPromises.keys(),
+      ...this.detachingPromises.keys(),
+      ...this.isolatedWorlds.keys(),
+    ]);
+    this.isolatedWorlds.clear();
     await Promise.all(Array.from(ids, (id) => this.detachTab(id)));
   }
 
@@ -514,7 +527,7 @@ export class CdpEngine {
 
   async _getActiveElementRect(tabId) {
     try {
-      return await this._eval(
+      return await this._evalIsolated(
         tabId,
         `(() => {
           let el = document.activeElement;
@@ -532,21 +545,90 @@ export class CdpEngine {
     }
   }
 
-  async _eval(tabId, expression, awaitPromise = false) {
+  async ensureIsolatedWorld(tabId) {
     await this.ensureAttached(tabId);
-    const res = await this.send(tabId, "Runtime.evaluate", {
-      expression,
-      returnByValue: true,
-      awaitPromise,
-    });
-    if (res.exceptionDetails) {
-      const msg =
-        res.exceptionDetails.exception?.description ||
-        res.exceptionDetails.text ||
-        "Evaluation error";
-      throw new Error(msg);
+    const cached = this.isolatedWorlds.get(tabId);
+    if (cached && Number.isInteger(cached.contextId)) {
+      return cached.contextId;
     }
-    return res.result?.value;
+    const tree = await this.send(tabId, "Page.getFrameTree", {});
+    const frameId = tree?.frameTree?.frame?.id;
+    if (!frameId) {
+      throw new Error("Could not determine main frame ID for isolated world.");
+    }
+    const res = await this.send(tabId, "Page.createIsolatedWorld", {
+      frameId,
+      worldName: "cthru_isolated",
+    });
+    const contextId = res?.executionContextId;
+    if (!Number.isInteger(contextId)) {
+      throw new Error("Could not create isolated execution context.");
+    }
+    if (!this.attachedTabs.has(tabId)) {
+      throw new Error("Debugger detached.");
+    }
+    this.isolatedWorlds.set(tabId, { frameId, contextId });
+    return contextId;
+  }
+
+  async _eval(tabId, expression, opts = {}) {
+    const options = typeof opts === "boolean" ? { awaitPromise: opts } : (opts || {});
+    const awaitPromise = Boolean(options.awaitPromise);
+    const world = options.world === "main" ? "main" : "isolated";
+
+    await this.ensureAttached(tabId);
+
+    if (world === "main") {
+      const res = await this.send(tabId, "Runtime.evaluate", {
+        expression,
+        returnByValue: true,
+        awaitPromise,
+      });
+      if (res.exceptionDetails) {
+        const msg =
+          res.exceptionDetails.exception?.description ||
+          res.exceptionDetails.text ||
+          "Evaluation error";
+        throw new Error(msg);
+      }
+      return res.result?.value;
+    }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const contextId = await this.ensureIsolatedWorld(tabId);
+      try {
+        const res = await this.send(tabId, "Runtime.evaluate", {
+          expression,
+          contextId,
+          returnByValue: true,
+          awaitPromise,
+        });
+        if (res.exceptionDetails) {
+          const msg =
+            res.exceptionDetails.exception?.description ||
+            res.exceptionDetails.text ||
+            "Evaluation error";
+          throw new Error(msg);
+        }
+        return res.result?.value;
+      } catch (err) {
+        if (attempt === 0 && isStaleContextError(err)) {
+          this.isolatedWorlds.delete(tabId);
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
+  async _evalIsolated(tabId, expression, opts = {}) {
+    const options = typeof opts === "boolean" ? { awaitPromise: opts } : (opts || {});
+    return this._eval(tabId, expression, { ...options, world: "isolated" });
+  }
+
+  async _evalMain(tabId, expression, opts = {}) {
+    const options = typeof opts === "boolean" ? { awaitPromise: opts } : (opts || {});
+    return this._eval(tabId, expression, { ...options, world: "main" });
   }
 
   /**
@@ -558,7 +640,7 @@ export class CdpEngine {
       const safeRef = ref ? String(ref).replace(/[^a-zA-Z0-9_-]/g, "") : "";
       const nx = Number.isFinite(Number(x)) ? Number(x) : null;
       const ny = Number.isFinite(Number(y)) ? Number(y) : null;
-      const res = await this._eval(
+      const res = await this._evalIsolated(
         tabId,
         `(() => {
           ${IS_SENSITIVE_FN}
@@ -620,7 +702,7 @@ export class CdpEngine {
   async resolveRef(tabId, ref) {
     const safeRef = String(ref || "").replace(/[^a-zA-Z0-9_-]/g, "");
     if (!safeRef) throw new Error("Invalid ref ID");
-    const info = await this._eval(
+    const info = await this._evalIsolated(
       tabId,
       `(() => {
         ${IS_SENSITIVE_FN}
@@ -653,7 +735,7 @@ export class CdpEngine {
     if (ref && !safeRootRef) {
       throw new Error("Invalid ref ID");
     }
-    const data = await this._eval(
+    const data = await this._evalIsolated(
       tabId,
       `(() => {
         ${IS_SENSITIVE_FN}
@@ -886,7 +968,7 @@ export class CdpEngine {
   async getPageText(tabId) {
     // Walk live connected DOM + open Shadow DOM so display:none / visibility:hidden text is NOT leaked
     // and sensitive input values are never included.
-    const res = await this._eval(
+    const res = await this._evalIsolated(
       tabId,
       `(() => {
         ${IS_SENSITIVE_FN}
@@ -941,7 +1023,7 @@ export class CdpEngine {
 
   async findElements(tabId, query) {
     const qJson = JSON.stringify(String(query || ""));
-    const res = await this._eval(
+    const res = await this._evalIsolated(
       tabId,
       `(() => {
         ${IS_SENSITIVE_FN}
@@ -1193,7 +1275,7 @@ export class CdpEngine {
       let info = await this.resolveRef(tabId, ref);
       if (!info.inViewport) {
         const safeRef = String(ref).replace(/[^a-zA-Z0-9_-]/g, "");
-        await this._eval(
+        await this._evalIsolated(
           tabId,
           `(() => { ${REF_REGISTRY_FN} __cthruLookupRef(${JSON.stringify(safeRef)})?.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); })()`
         );
@@ -1239,7 +1321,7 @@ export class CdpEngine {
       }
       if (!info.inViewport) {
         const safeRef = String(ref).replace(/[^a-zA-Z0-9_-]/g, "");
-        await this._eval(
+        await this._evalIsolated(
           tabId,
           `(() => { ${REF_REGISTRY_FN} __cthruLookupRef(${JSON.stringify(safeRef)})?.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); })()`
         );
@@ -1308,7 +1390,7 @@ export class CdpEngine {
       let info = await this.resolveRef(tabId, ref);
       if (!info.inViewport) {
         const safeRef = String(ref).replace(/[^a-zA-Z0-9_-]/g, "");
-        await this._eval(
+        await this._evalIsolated(
           tabId,
           `(() => { ${REF_REGISTRY_FN} __cthruLookupRef(${JSON.stringify(safeRef)})?.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); })()`
         );
@@ -1356,7 +1438,7 @@ export class CdpEngine {
         }
         if (!info.inViewport) {
           const safeRef = String(epRef).replace(/[^a-zA-Z0-9_-]/g, "");
-          await this._eval(
+          await this._evalIsolated(
             tabId,
             `(() => { ${REF_REGISTRY_FN} __cthruLookupRef(${JSON.stringify(safeRef)})?.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); })()`
           );
@@ -1463,7 +1545,7 @@ export class CdpEngine {
     if (ref) await this.click(tabId, agentMeta, { ref, allowSensitive, strict });
     if (clear_first) {
       if (!allowSensitive) await this.assertSafeTarget(tabId, { checkActive: true }, strict);
-      await this._eval(
+      await this._evalIsolated(
         tabId,
         `(() => {
           const el = document.activeElement;
@@ -1559,7 +1641,7 @@ export class CdpEngine {
     if (ref) {
       const safeRef = String(ref).replace(/[^a-zA-Z0-9_-]/g, "");
       if (!safeRef) throw new Error("Invalid ref ID");
-      const found = await this._eval(
+      const found = await this._evalIsolated(
         tabId,
         `(() => { ${REF_REGISTRY_FN} const el = __cthruLookupRef(${JSON.stringify(safeRef)}); if (!el) return false; el.scrollIntoView({ behavior: 'instant', block: 'center' }); return true; })()`
       );
@@ -1584,7 +1666,7 @@ export class CdpEngine {
     const dx = direction === "left" ? -amt : direction === "right" ? amt : 0;
     const dy = direction === "up" ? -amt : direction === "down" ? amt : 0;
 
-    const vp = await this._eval(tabId, `({ w: window.innerWidth || 1280, h: window.innerHeight || 800 })`).catch(() => ({ w: 1280, h: 800 }));
+    const vp = await this._evalIsolated(tabId, `({ w: window.innerWidth || 1280, h: window.innerHeight || 800 })`).catch(() => ({ w: 1280, h: 800 }));
     const sx = Math.round(vp.w * (direction === "left" ? 0.35 : direction === "right" ? 0.65 : 0.5));
     const sy = Math.round(vp.h * (direction === "up" ? 0.35 : direction === "down" ? 0.65 : 0.5));
     await this.notifyOverlay(tabId, {
@@ -1595,7 +1677,7 @@ export class CdpEngine {
       y: sy,
       waitForArrive: true,
     });
-    const pos = await this._eval(
+    const pos = await this._evalIsolated(
       tabId,
       `(() => { window.scrollBy({ left: ${dx}, top: ${dy}, behavior: 'instant' }); return { x: Math.round(window.scrollX), y: Math.round(window.scrollY) }; })()`
     );
@@ -1620,7 +1702,7 @@ export class CdpEngine {
     });
     const safeRef = String(ref).replace(/[^a-zA-Z0-9_-]/g, "");
     const valJson = JSON.stringify(value);
-    const result = await this._eval(
+    const result = await this._evalIsolated(
       tabId,
       `(() => {
         ${REF_REGISTRY_FN}
@@ -1702,6 +1784,7 @@ export class CdpEngine {
       await load.promise;
     } finally {
       load.finish();
+      this.isolatedWorlds.delete(tabId);
     }
     this.operations.get(tabId)?.check();
     this.refCache.delete(tabId);
@@ -1761,7 +1844,7 @@ export class CdpEngine {
   }
 
   async javascriptEval(tabId, expression) {
-    const value = await this._eval(tabId, String(expression || ""), true);
+    const value = await this._evalMain(tabId, String(expression || ""), { awaitPromise: true });
     const MAX_EVAL_CHARS = 180_000;
     try {
       const serialized = JSON.stringify(value);

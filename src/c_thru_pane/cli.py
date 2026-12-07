@@ -21,7 +21,7 @@ from .chat_runner import DEFAULT_CHAT_IDLE_TIMEOUT, DEFAULT_CHAT_WALL_TIMEOUT, A
 from .config import ConfigStore
 from .hub import BridgeHub
 from .mcp_server import build_mcp_app
-from .security import validate_device_id
+from .security import normalize_agent_id, validate_device_id
 from .stdio_bridge import run_stdio_bridge
 from .wire import render_config_snippets, wire_agents
 from .ws_gateway import build_ws_gateway_app
@@ -34,6 +34,7 @@ async def _run_servers(
     *,
     chat_idle_timeout: float,
     chat_wall_timeout: float,
+    strict_agent_tokens: bool = False,
 ) -> None:
     created_mcp = store.ensure_mcp_token()
     created_admin = store.ensure_admin_token()
@@ -43,7 +44,7 @@ async def _run_servers(
     )
 
     ws_app = build_ws_gateway_app(store, hub, chat_handler=chat_runner)
-    mcp_app = build_mcp_app(store, hub, port=mcp_port)
+    mcp_app = build_mcp_app(store, hub, port=mcp_port, strict_agent_tokens=strict_agent_tokens)
 
     ws_runner = web.AppRunner(ws_app)
     mcp_runner = web.AppRunner(mcp_app)
@@ -175,7 +176,49 @@ def _cmd_status(store: ConfigStore, mcp_port: int | None = None) -> int:
     return 0
 
 
-def _cmd_mcp_token(store: ConfigStore, rotate: bool) -> int:
+def _cmd_mcp_token(
+    store: ConfigStore,
+    *,
+    agent: str | None = None,
+    rotate: bool = False,
+    revoke: bool = False,
+    list_tokens: bool = False,
+) -> int:
+    if list_tokens:
+        agents = store.list_agent_mcp_tokens()
+        if not agents:
+            print("No per-agent bound MCP tokens configured yet. Run: cthru mcp-token <agent>")
+            return 0
+        for aid in agents:
+            print(aid)
+        return 0
+
+    if agent is not None:
+        try:
+            clean_agent = normalize_agent_id(agent)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if revoke:
+            removed = store.revoke_agent_mcp_token(clean_agent)
+            if not removed:
+                print(f"No bound MCP token found for agent '{clean_agent}'.", file=sys.stderr)
+                return 1
+            print(f"Revoked bound MCP token for agent '{clean_agent}'.")
+            return 0
+        if rotate:
+            tok = store.rotate_agent_mcp_token(clean_agent)
+            print(f"Rotated bound MCP token for '{clean_agent}' (saved to {store.agent_token_path(clean_agent)}):")
+            print(tok)
+            return 0
+        tok, _ = store.ensure_agent_mcp_token(clean_agent)
+        print(tok)
+        return 0
+
+    if revoke:
+        print("--revoke requires an agent ID (e.g. `cthru mcp-token claude --revoke`).", file=sys.stderr)
+        return 1
+
     if rotate:
         tok = store.ensure_mcp_token(rotate=True)
         print(f"Rotated MCP token (saved to {store.mcp_token_path}):")
@@ -271,6 +314,11 @@ def main(argv: list[str] | None = None) -> int:
         "--chat-wall-timeout", type=float, default=DEFAULT_CHAT_WALL_TIMEOUT,
         help="Maximum seconds per chat turn (default: %(default)s)",
     )
+    p_serve.add_argument(
+        "--strict-agent-tokens",
+        action="store_true",
+        help="Reject legacy global mcp.token and require per-agent or scoped tokens",
+    )
 
     p_pair = sub.add_parser("pair", help="Create or rotate a pairing token for a browser device")
     p_pair.add_argument("device_id", help="Short device name, e.g. home-vivaldi or work-chrome")
@@ -287,8 +335,20 @@ def main(argv: list[str] | None = None) -> int:
     p_status = sub.add_parser("status", help="Show live connected browsers from the running hub")
     p_status.add_argument("--mcp-port", type=int, default=None)
 
-    p_tok = sub.add_parser("mcp-token", help="Show or rotate the local MCP bearer token")
-    p_tok.add_argument("--rotate", action="store_true")
+    p_tok = sub.add_parser(
+        "mcp-token",
+        help="Show, rotate, or revoke the local MCP bearer token (global or per-agent bound)",
+    )
+    p_tok.add_argument(
+        "agent",
+        nargs="?",
+        default=None,
+        help="Agent ID for a per-agent bound token (omit for legacy global token)",
+    )
+    tok_action = p_tok.add_mutually_exclusive_group()
+    tok_action.add_argument("--rotate", action="store_true", help="Mint a fresh token")
+    tok_action.add_argument("--revoke", action="store_true", help="Revoke an agent's bound token")
+    tok_action.add_argument("--list", action="store_true", dest="list_tokens", help="List agents with bound tokens")
 
     p_stdio = sub.add_parser("stdio", help="Run thin stdio MCP shim connected to local hub")
     p_stdio.add_argument("--agent", default="antigravity")
@@ -333,10 +393,13 @@ def main(argv: list[str] | None = None) -> int:
             p_serve.error("Chat timeouts must be finite and positive")
         ws_port = args.ws_port or store.config.ws_port
         mcp_port = args.mcp_port or store.config.mcp_port
-        asyncio.run(_run_servers(
-            store, ws_port, mcp_port,
-            chat_idle_timeout=args.chat_idle_timeout, chat_wall_timeout=args.chat_wall_timeout,
-        ))
+        serve_kwargs: dict[str, object] = {
+            "chat_idle_timeout": args.chat_idle_timeout,
+            "chat_wall_timeout": args.chat_wall_timeout,
+        }
+        if args.strict_agent_tokens:
+            serve_kwargs["strict_agent_tokens"] = True
+        asyncio.run(_run_servers(store, ws_port, mcp_port, **serve_kwargs))
         return 0
     if args.command == "pair":
         return _cmd_pair(store, args)
@@ -347,7 +410,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         return _cmd_status(store, mcp_port=args.mcp_port)
     if args.command == "mcp-token":
-        return _cmd_mcp_token(store, args.rotate)
+        return _cmd_mcp_token(
+            store,
+            agent=args.agent,
+            rotate=args.rotate,
+            revoke=args.revoke,
+            list_tokens=args.list_tokens,
+        )
     if args.command == "stdio":
         asyncio.run(run_stdio_bridge(agent=args.agent, device_id=args.device, mcp_port=args.mcp_port))
         return 0

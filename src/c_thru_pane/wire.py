@@ -574,10 +574,13 @@ def wire_agents(
     cmd = cthru_bin or resolve_cthru_command()
     mcp_port = store.config.mcp_port
 
-    if not dry_run:
-        store.ensure_mcp_token(rotate=False)
-    mcp_token = store.read_local_mcp_token()
     sensitive = transport == "http"
+
+    def _token_for_agent(aid: str) -> str | None:
+        if dry_run:
+            return store.read_agent_mcp_token(aid)
+        tok, _ = store.ensure_agent_mcp_token(aid)
+        return tok
 
     registry = discover_agents(
         store,
@@ -588,6 +591,7 @@ def wire_agents(
     results: list[WireResult] = []
 
     def _wire_claude() -> WireResult:
+        tok = _token_for_agent("claude")
         return _wire_one_file(
             agent_id="claude",
             target="Claude Code",
@@ -598,13 +602,14 @@ def wire_agents(
                 transport=transport,
                 cthru_bin=cmd,
                 mcp_port=mcp_port,
-                mcp_token=mcp_token,
+                mcp_token=tok,
             ),
             dry_run=dry_run,
             sensitive=sensitive,
         )
 
     def _wire_codex() -> WireResult:
+        tok = _token_for_agent("codex")
         return _wire_one_file(
             agent_id="codex",
             target="Codex",
@@ -615,13 +620,14 @@ def wire_agents(
                 transport=transport,
                 cthru_bin=cmd,
                 mcp_port=mcp_port,
-                mcp_token=mcp_token,
+                mcp_token=tok,
             ),
             dry_run=dry_run,
             sensitive=sensitive,
         )
 
     def _wire_hermes_default() -> WireResult:
+        tok = _token_for_agent("hermes")
         return _wire_one_file(
             agent_id="hermes",
             target="Hermes",
@@ -632,7 +638,7 @@ def wire_agents(
                 transport=transport,
                 cthru_bin=cmd,
                 mcp_port=mcp_port,
-                mcp_token=mcp_token,
+                mcp_token=tok,
             ),
             dry_run=dry_run,
             sensitive=sensitive,
@@ -640,6 +646,7 @@ def wire_agents(
 
     def _wire_hermes_profile(agent_id: str, profile_name: str) -> WireResult:
         safe_profile = validate_profile_name(profile_name)
+        tok = _token_for_agent(agent_id)
         return _wire_one_file(
             agent_id=agent_id,
             target=f"Hermes profile '{safe_profile}'",
@@ -650,7 +657,7 @@ def wire_agents(
                 transport=transport,
                 cthru_bin=cmd,
                 mcp_port=mcp_port,
-                mcp_token=mcp_token,
+                mcp_token=tok,
             ),
             dry_run=dry_run,
             sensitive=sensitive,
@@ -713,10 +720,8 @@ def render_config_snippets(
     cthru_bin: str | None = None,
 ) -> str:
     """Render ready-to-paste Tailscale & MCP config snippets (all agents or a specific agent/profile)."""
-    store.ensure_mcp_token(rotate=False)
     port = store.config.mcp_port
     ws_port = store.config.ws_port
-    token = store.read_local_mcp_token() or "<RUN cthru mcp-token>"
     cmd = cthru_bin or resolve_cthru_command()
     registry = discover_agents(
         store,
@@ -727,6 +732,7 @@ def render_config_snippets(
     if agent_id is not None:
         clean = normalize_agent_id(agent_id)
         spec = resolve_agent_spec(clean, registry)
+        token, _ = store.ensure_agent_mcp_token(clean)
         if clean == "claude":
             stdio_json = update_claude_json(
                 None, agent_id="claude", transport="stdio", cthru_bin=cmd, mcp_port=port, mcp_token=token
@@ -786,15 +792,15 @@ def render_config_snippets(
         f"cthru wire --dry-run  # preview changes without writing files",
         f"=== Claude Code (~/.claude.json or project .mcp.json) ===\n"
         + update_claude_json(
-            None, agent_id="claude", transport="stdio", cthru_bin=cmd, mcp_port=port, mcp_token=token
+            None, agent_id="claude", transport="stdio", cthru_bin=cmd, mcp_port=port, mcp_token=None
         ).strip(),
         f"=== Codex (~/.codex/config.toml) ===\n"
         + update_codex_toml(
-            None, agent_id="codex", transport="stdio", cthru_bin=cmd, mcp_port=port, mcp_token=token
+            None, agent_id="codex", transport="stdio", cthru_bin=cmd, mcp_port=port, mcp_token=None
         ).strip(),
         f"=== Hermes (~/.hermes/config.yaml) ===\n"
         + update_hermes_yaml(
-            None, agent_id="hermes", transport="stdio", cthru_bin=cmd, mcp_port=port, mcp_token=token
+            None, agent_id="hermes", transport="stdio", cthru_bin=cmd, mcp_port=port, mcp_token=None
         ).strip(),
     ]
 
@@ -808,14 +814,15 @@ def render_config_snippets(
                     transport="stdio",
                     cthru_bin=cmd,
                     mcp_port=port,
-                    mcp_token=token,
+                    mcp_token=None,
                 ).strip()
             )
 
+    antigravity_token, _ = store.ensure_agent_mcp_token("antigravity")
     sections.append(
         f"=== Antigravity (stdio or Streamable HTTP MCP config) ===\n"
         f"Stdio command: {cmd} stdio --agent antigravity\n"
         f"HTTP URL:      http://127.0.0.1:{port}/mcp?agent=antigravity\n"
-        f"Header:        Authorization: Bearer {token}"
+        f"Header:        Authorization: Bearer {antigravity_token}"
     )
     return "\n\n".join(sections) + "\n"

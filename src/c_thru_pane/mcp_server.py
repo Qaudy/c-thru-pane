@@ -11,7 +11,7 @@ from typing import Any
 from aiohttp import web
 
 from .config import ConfigStore
-from .hub import BridgeHub, HubError, ScopedMcpToken
+from .hub import BridgeHub, HubError
 from .protocol import MCP_TOOLS, SERVER_INSTRUCTIONS, validate_tool_arguments
 from .security import (
     MAX_WS_PAYLOAD_BYTES,
@@ -35,6 +35,13 @@ class McpSession:
     agent_locked: bool = False
 
 
+@dataclass(frozen=True)
+class _McpAuthContext:
+    bound_agent_id: str | None = None
+    locked_device_id: str | None = None
+    token_kind: str = "legacy"  # "scoped" | "agent" | "legacy"
+
+
 def _jsonrpc_result(req_id: Any, result: Any) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
@@ -50,7 +57,13 @@ def _extract_bearer(request: web.Request) -> str | None:
     return None
 
 
-def build_mcp_app(store: ConfigStore, hub: BridgeHub, *, port: int = 8766) -> web.Application:
+def build_mcp_app(
+    store: ConfigStore,
+    hub: BridgeHub,
+    *,
+    port: int = 8766,
+    strict_agent_tokens: bool = False,
+) -> web.Application:
     app = web.Application(client_max_size=MAX_WS_PAYLOAD_BYTES)
     sessions: OrderedDict[str, McpSession] = OrderedDict()
     auth_limiter = AuthRateLimiter(max_failures=10, window_seconds=60.0, lockout_seconds=120.0)
@@ -67,7 +80,46 @@ def build_mcp_app(store: ConfigStore, hub: BridgeHub, *, port: int = 8766) -> we
             return web.json_response({"error": reason}, status=403)
         return None
 
-    def _guard_mcp_auth(request: web.Request) -> tuple[web.Response | None, ScopedMcpToken | None]:
+    def _check_bound_agent_claims(
+        request: web.Request,
+        bound_agent_id: str,
+        token_kind: str,
+    ) -> web.Response | None:
+        for source, raw_claim in (
+            ("query", request.query.get("agent")),
+            ("header", request.headers.get("X-Agent-Name")),
+        ):
+            if raw_claim is None or not raw_claim.strip():
+                continue
+            try:
+                claimed = normalize_agent_id(raw_claim)
+            except ValueError:
+                hub._audit(
+                    "mcp_agent_mismatch",
+                    token_kind=token_kind,
+                    bound_agent=bound_agent_id,
+                    claimed_agent=raw_claim[:64],
+                    source=source,
+                )
+                return web.json_response(
+                    {"error": f"Token is bound to agent '{bound_agent_id}', cannot claim '{raw_claim}'"},
+                    status=403,
+                )
+            if claimed != bound_agent_id:
+                hub._audit(
+                    "mcp_agent_mismatch",
+                    token_kind=token_kind,
+                    bound_agent=bound_agent_id,
+                    claimed_agent=claimed,
+                    source=source,
+                )
+                return web.json_response(
+                    {"error": f"Token is bound to agent '{bound_agent_id}', cannot claim '{claimed}'"},
+                    status=403,
+                )
+        return None
+
+    def _guard_mcp_auth(request: web.Request) -> tuple[web.Response | None, _McpAuthContext | None]:
         denied = _guard_host_headers(request)
         if denied is not None:
             return denied, None
@@ -75,12 +127,38 @@ def build_mcp_app(store: ConfigStore, hub: BridgeHub, *, port: int = 8766) -> we
         # Verify valid tokens BEFORE checking local IP lockout so one stale agent
         # on 127.0.0.1 can never lock out healthy agents using valid tokens.
         token = _extract_bearer(request)
+
+        # 1. Ephemeral chat-turn scoped token (`cts_...`): locks both device_id and agent_id.
         scoped = hub.resolve_scoped_token(token)
         if scoped is not None:
-            return None, scoped
+            mismatch = _check_bound_agent_claims(request, scoped.agent_id, "scoped")
+            if mismatch is not None:
+                return mismatch, None
+            return None, _McpAuthContext(
+                bound_agent_id=scoped.agent_id,
+                locked_device_id=scoped.locked_device_id,
+                token_kind="scoped",
+            )
 
-        if store.verify_mcp_token(token):
-            return None, None
+        # 2. Per-agent bound MCP token (`ctmcp_...`): locks agent_id.
+        bound_agent = store.resolve_agent_mcp_token(token)
+        if bound_agent is not None:
+            mismatch = _check_bound_agent_claims(request, bound_agent, "agent")
+            if mismatch is not None:
+                return mismatch, None
+            return None, _McpAuthContext(
+                bound_agent_id=bound_agent,
+                locked_device_id=None,
+                token_kind="agent",
+            )
+
+        # 3. Legacy global mcp.token (unless strict_agent_tokens=True).
+        if not strict_agent_tokens and store.verify_mcp_token(token):
+            return None, _McpAuthContext(
+                bound_agent_id=None,
+                locked_device_id=None,
+                token_kind="legacy",
+            )
 
         peer = f"mcp:{request.remote or 'local'}"
         blocked, retry_after = auth_limiter.is_blocked(peer)
@@ -115,11 +193,11 @@ def build_mcp_app(store: ConfigStore, hub: BridgeHub, *, port: int = 8766) -> we
     def _resolve_agent(
         request: web.Request,
         session: McpSession | None,
-        scoped: ScopedMcpToken | None,
+        auth_ctx: _McpAuthContext,
         client_name: str | None = None,
     ) -> str:
-        if scoped is not None:
-            return scoped.agent_id
+        if auth_ctx.bound_agent_id is not None:
+            return auth_ctx.bound_agent_id
         if session and session.agent_locked:
             return session.agent_id
         raw = (
@@ -135,9 +213,9 @@ def build_mcp_app(store: ConfigStore, hub: BridgeHub, *, port: int = 8766) -> we
             return "antigravity"
 
     async def handle_mcp_post(request: web.Request) -> web.Response:
-        denied, scoped = _guard_mcp_auth(request)
-        if denied is not None:
-            return denied
+        denied, auth_ctx = _guard_mcp_auth(request)
+        if denied is not None or auth_ctx is None:
+            return denied or web.json_response({"error": "Unauthorized MCP request"}, status=401)
 
         try:
             body = await request.json()
@@ -170,11 +248,31 @@ def build_mcp_app(store: ConfigStore, hub: BridgeHub, *, port: int = 8766) -> we
                     status=404,
                 )
             if session is not None:
+                if (
+                    auth_ctx.bound_agent_id is not None
+                    and session.agent_id != auth_ctx.bound_agent_id
+                ):
+                    hub._audit(
+                        "mcp_agent_mismatch",
+                        token_kind=auth_ctx.token_kind,
+                        bound_agent=auth_ctx.bound_agent_id,
+                        claimed_agent=session.agent_id,
+                        source="session",
+                    )
+                    return web.json_response(
+                        {
+                            "error": (
+                                f"Token is bound to agent '{auth_ctx.bound_agent_id}', "
+                                f"cannot reuse session owned by '{session.agent_id}'"
+                            )
+                        },
+                        status=403,
+                    )
                 sessions.move_to_end(sid_header)
 
         locked_device = (
-            scoped.locked_device_id
-            if scoped is not None
+            auth_ctx.locked_device_id
+            if auth_ctx.locked_device_id is not None
             else (session.locked_device_id if session else None)
         )
         default_device = (
@@ -191,7 +289,7 @@ def build_mcp_app(store: ConfigStore, hub: BridgeHub, *, port: int = 8766) -> we
         if method == "initialize":
             raw_client = params.get("clientInfo")
             client_info = raw_client if isinstance(raw_client, dict) else {}
-            agent_id = _resolve_agent(request, None, scoped, client_info.get("name"))
+            agent_id = _resolve_agent(request, None, auth_ctx, client_info.get("name"))
             new_sid = uuid.uuid4().hex
             while len(sessions) >= MAX_MCP_SESSIONS:
                 sessions.popitem(last=False)
@@ -200,7 +298,7 @@ def build_mcp_app(store: ConfigStore, hub: BridgeHub, *, port: int = 8766) -> we
                 agent_id=agent_id,
                 default_device_id=default_device,
                 locked_device_id=locked_device,
-                agent_locked=scoped is not None,
+                agent_locked=auth_ctx.bound_agent_id is not None,
             )
             requested_ver = params.get("protocolVersion")
             if not isinstance(requested_ver, str) or not requested_ver:
@@ -237,7 +335,7 @@ def build_mcp_app(store: ConfigStore, hub: BridgeHub, *, port: int = 8766) -> we
             if not ok_args:
                 return web.json_response(_jsonrpc_error(req_id, -32602, arg_err))
 
-            agent_id = _resolve_agent(request, session, scoped)
+            agent_id = _resolve_agent(request, session, auth_ctx)
             try:
                 content = await hub.execute_mcp_tool(
                     agent_id,
@@ -277,11 +375,28 @@ def build_mcp_app(store: ConfigStore, hub: BridgeHub, *, port: int = 8766) -> we
         return web.json_response(_jsonrpc_error(req_id, -32601, f"Method not found: {method}"))
 
     async def handle_mcp_delete(request: web.Request) -> web.Response:
-        denied, _ = _guard_mcp_auth(request)
-        if denied is not None:
-            return denied
+        denied, auth_ctx = _guard_mcp_auth(request)
+        if denied is not None or auth_ctx is None:
+            return denied or web.json_response({"error": "Unauthorized MCP request"}, status=401)
         sid = request.headers.get("Mcp-Session-Id")
         if sid:
+            existing = sessions.get(sid)
+            if (
+                existing is not None
+                and auth_ctx.bound_agent_id is not None
+                and existing.agent_id != auth_ctx.bound_agent_id
+            ):
+                hub._audit(
+                    "mcp_agent_mismatch",
+                    token_kind=auth_ctx.token_kind,
+                    bound_agent=auth_ctx.bound_agent_id,
+                    claimed_agent=existing.agent_id,
+                    source="session_delete",
+                )
+                return web.json_response(
+                    {"error": f"Token is bound to agent '{auth_ctx.bound_agent_id}', cannot delete another agent's session"},
+                    status=403,
+                )
             sessions.pop(sid, None)
         return web.Response(status=204)
 

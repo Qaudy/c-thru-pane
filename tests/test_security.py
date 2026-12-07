@@ -270,7 +270,7 @@ def test_tool_argument_schema_validation_blocks_scroll_injection():
 
 
 def test_v013_tool_schemas_and_sets():
-    assert __version__ == "0.3.2"
+    assert __version__ == "0.3.5"
 
     # MUTATING_TOOLS & UNTRUSTED_OUTPUT_TOOLS membership
     assert "hover" in MUTATING_TOOLS
@@ -500,3 +500,106 @@ def test_chats_dir_rejects_symlinks(tmp_path):
     with pytest.raises(ValueError, match="symlink"):
         store.append_chat_entries("work", "claude", [{"role": "user", "text": "hi"}])
     assert store.load_chat_history("work") == {}
+
+
+def test_per_agent_bound_mcp_tokens_storage_rotation_revocation_and_symlinks(tmp_path: Path):
+    store = ConfigStore(tmp_path / "cfg")
+
+    # 1. Ensure mints a new ctmcp_ token on first call, idempotent on second call (including aliases)
+    tok_claude, created1 = store.ensure_agent_mcp_token("claude-code")
+    assert created1 is True
+    assert tok_claude.startswith("ctmcp_")
+    tok_claude_again, created2 = store.ensure_agent_mcp_token("claude")
+    assert created2 is False
+    assert tok_claude_again == tok_claude
+
+    tok_hermes, created_h = store.ensure_agent_mcp_token("hermes")
+    assert created_h is True
+    assert tok_hermes != tok_claude
+
+    # 2. Only SHA-256 hashes appear in state.json; plaintext files are 0600 inside 0700 dir
+    state_text = store.state_path.read_text(encoding="utf-8")
+    assert tok_claude not in state_text
+    assert tok_hermes not in state_text
+    state = json.loads(state_text)
+    assert state["agent_tokens"]["claude"] == hash_token(tok_claude)
+    assert state["agent_tokens"]["hermes"] == hash_token(tok_hermes)
+
+    claude_file = store.agent_token_path("claude")
+    assert claude_file == store.config_dir / "agent_tokens" / "claude.token"
+    assert claude_file.read_text(encoding="utf-8").strip() == tok_claude
+    assert stat.S_IMODE(store.agent_tokens_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(claude_file.stat().st_mode) == 0o600
+
+    # 3. Resolve & list work across fresh ConfigStore instances
+    reader = ConfigStore(tmp_path / "cfg")
+    assert reader.list_agent_mcp_tokens() == ["claude", "hermes"]
+    assert reader.resolve_agent_mcp_token(tok_claude) == "claude"
+    assert reader.resolve_agent_mcp_token(tok_hermes) == "hermes"
+    assert reader.resolve_agent_mcp_token("ctmcp_wrong") is None
+    assert reader.resolve_agent_mcp_token(None) is None
+
+    # 4. Rotate immediately invalidates old token and updates 0600 file
+    rotated = store.rotate_agent_mcp_token("claude")
+    assert rotated.startswith("ctmcp_") and rotated != tok_claude
+    assert reader.resolve_agent_mcp_token(tok_claude) is None
+    assert reader.resolve_agent_mcp_token(rotated) == "claude"
+    assert claude_file.read_text(encoding="utf-8").strip() == rotated
+    assert stat.S_IMODE(claude_file.stat().st_mode) == 0o600
+
+    # 5. Revoke removes hash from state.json and deletes file
+    assert store.revoke_agent_mcp_token("claude") is True
+    assert store.revoke_agent_mcp_token("claude") is False
+    assert not claude_file.exists()
+    assert reader.resolve_agent_mcp_token(rotated) is None
+    assert reader.list_agent_mcp_tokens() == ["hermes"]
+
+    # 6. Invalid agent IDs rejected
+    with pytest.raises(ValueError):
+        store.ensure_agent_mcp_token("../escape")
+
+    # 7. Symlink agent_tokens dir is rejected
+    sym_store = ConfigStore(tmp_path / "sym_cfg")
+    outside = tmp_path / "outside_tokens"
+    outside.mkdir()
+    sym_store.config_dir.mkdir(parents=True, exist_ok=True)
+    sym_store.agent_tokens_dir.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        sym_store.ensure_agent_mcp_token("claude")
+    with pytest.raises(ValueError, match="symlink"):
+        sym_store.rotate_agent_mcp_token("claude")
+
+
+def test_cli_mcp_token_per_agent_lifecycle(tmp_path: Path, monkeypatch, capsys):
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("CTHRU_HOME", str(cfg_dir))
+
+    # Mint & inspect per-agent token
+    assert main(["mcp-token", "claude"]) == 0
+    tok1 = capsys.readouterr().out.strip()
+    assert tok1.startswith("ctmcp_")
+
+    # List shows claude
+    assert main(["mcp-token", "--list"]) == 0
+    assert capsys.readouterr().out.strip() == "claude"
+
+    # Rotate mints a new token
+    assert main(["mcp-token", "claude", "--rotate"]) == 0
+    rot_out = capsys.readouterr().out.strip().splitlines()
+    tok2 = rot_out[-1].strip()
+    assert tok2.startswith("ctmcp_") and tok2 != tok1
+
+    # Revoke removes it
+    assert main(["mcp-token", "claude", "--revoke"]) == 0
+    assert "Revoked" in capsys.readouterr().out
+    assert main(["mcp-token", "claude", "--revoke"]) == 1
+    capsys.readouterr()
+
+    # --revoke without agent fails cleanly
+    assert main(["mcp-token", "--revoke"]) == 1
+    assert "--revoke requires an agent ID" in capsys.readouterr().err
+
+    # Legacy global `cthru mcp-token` still works
+    assert main(["mcp-token"]) == 0
+    global_tok = capsys.readouterr().out.strip()
+    assert global_tok.startswith("ctmcp_")

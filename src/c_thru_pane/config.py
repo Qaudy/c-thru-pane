@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import shutil
@@ -141,6 +142,7 @@ class BridgeConfig:
     require_mcp_auth: bool = True
     extra_blocked_domains: list[str] = field(default_factory=list)
     devices: dict[str, DeviceRecord] = field(default_factory=dict)
+    agent_tokens: dict[str, str] = field(default_factory=dict)
 
 
 class ConfigStore:
@@ -152,6 +154,7 @@ class ConfigStore:
         self.lock_path = self.config_dir / "state.lock"
         self.mcp_token_path = self.config_dir / "mcp.token"
         self.admin_token_path = self.config_dir / "admin.token"
+        self.agent_tokens_dir = self.config_dir / "agent_tokens"
         self.workspaces_dir = self.config_dir / "workspaces"
         self.chats_dir = self.config_dir / "chats"
         self.runtime_dir = self.config_dir / "runtime"
@@ -200,6 +203,12 @@ class ConfigStore:
         for dev_id, d in raw.get("devices", {}).items():
             rec = DeviceRecord(**d)
             devices[dev_id] = rec
+        raw_agent_tokens = raw.get("agent_tokens", {})
+        agent_tokens: dict[str, str] = {}
+        if isinstance(raw_agent_tokens, dict):
+            for k, v in raw_agent_tokens.items():
+                if isinstance(k, str) and isinstance(v, str) and k and v:
+                    agent_tokens[k] = v
         return BridgeConfig(
             ws_host=raw.get("ws_host", "127.0.0.1"),
             ws_port=int(raw.get("ws_port", 8765)),
@@ -210,6 +219,7 @@ class ConfigStore:
             require_mcp_auth=bool(raw.get("require_mcp_auth", True)),
             extra_blocked_domains=list(raw.get("extra_blocked_domains", [])),
             devices=devices,
+            agent_tokens=agent_tokens,
         )
 
     def reload_if_changed(self) -> None:
@@ -230,6 +240,7 @@ class ConfigStore:
             "require_mcp_auth": self.config.require_mcp_auth,
             "extra_blocked_domains": self.config.extra_blocked_domains,
             "devices": {k: asdict(v) for k, v in self.config.devices.items()},
+            "agent_tokens": dict(self.config.agent_tokens),
         }
         _write_private_json(self.state_path, payload)
         self._state_sig = self._file_sig()
@@ -284,6 +295,97 @@ class ConfigStore:
         if not self.config.admin_token_hash:
             return False
         return verify_token(token, self.config.admin_token_hash)
+
+    # --- Per-Agent Bound MCP Tokens ---
+
+    def agent_token_path(self, agent_id: str) -> Path:
+        clean_agent = normalize_agent_id(agent_id)
+        return self.agent_tokens_dir / f"{clean_agent}.token"
+
+    def ensure_agent_mcp_token(self, agent_id: str) -> tuple[str, bool]:
+        """Ensure a per-agent bound MCP token (`ctmcp_...`) exists. Returns (token, created)."""
+        clean_agent = normalize_agent_id(agent_id)
+        with self._locked(exclusive=True):
+            self.config = self._load_unlocked()
+            _ensure_private_dir(self.agent_tokens_dir)
+            token_path = self.agent_tokens_dir / f"{clean_agent}.token"
+            if token_path.is_symlink():
+                raise ValueError(f"Refusing to use symlink token file: {token_path}")
+            stored_hash = self.config.agent_tokens.get(clean_agent)
+            if stored_hash and token_path.is_file():
+                existing = token_path.read_text(encoding="utf-8").strip()
+                if existing and verify_token(existing, stored_hash):
+                    return existing, False
+            token = generate_token("ctmcp")
+            self.config.agent_tokens[clean_agent] = hash_token(token)
+            self._save_unlocked()
+            _write_private_text(token_path, token + "\n")
+            return token, True
+
+    def rotate_agent_mcp_token(self, agent_id: str) -> str:
+        """Mint a fresh per-agent bound MCP token, replacing the hash in state.json and 0600 file."""
+        clean_agent = normalize_agent_id(agent_id)
+        with self._locked(exclusive=True):
+            self.config = self._load_unlocked()
+            _ensure_private_dir(self.agent_tokens_dir)
+            token_path = self.agent_tokens_dir / f"{clean_agent}.token"
+            if token_path.is_symlink():
+                raise ValueError(f"Refusing to overwrite symlink: {token_path}")
+            token = generate_token("ctmcp")
+            self.config.agent_tokens[clean_agent] = hash_token(token)
+            self._save_unlocked()
+            _write_private_text(token_path, token + "\n")
+            return token
+
+    def revoke_agent_mcp_token(self, agent_id: str) -> bool:
+        """Remove an agent's bound MCP token hash from state.json and delete its token file."""
+        clean_agent = normalize_agent_id(agent_id)
+        with self._locked(exclusive=True):
+            self.config = self._load_unlocked()
+            removed_hash = self.config.agent_tokens.pop(clean_agent, None) is not None
+            if removed_hash:
+                self._save_unlocked()
+            removed_file = False
+            if not self.agent_tokens_dir.is_symlink():
+                token_path = self.agent_tokens_dir / f"{clean_agent}.token"
+                if token_path.exists() and not token_path.is_symlink():
+                    token_path.unlink(missing_ok=True)
+                    removed_file = True
+            return removed_hash or removed_file
+
+    def read_agent_mcp_token(self, agent_id: str) -> str | None:
+        """Read an existing valid per-agent bound token without mutating disk."""
+        clean_agent = normalize_agent_id(agent_id)
+        self.reload_if_changed()
+        stored_hash = self.config.agent_tokens.get(clean_agent)
+        if not stored_hash or self.agent_tokens_dir.is_symlink():
+            return None
+        token_path = self.agent_tokens_dir / f"{clean_agent}.token"
+        if token_path.is_symlink() or not token_path.is_file():
+            return None
+        tok = token_path.read_text(encoding="utf-8").strip()
+        if tok and verify_token(tok, stored_hash):
+            return tok
+        return None
+
+    def resolve_agent_mcp_token(self, token: str | None) -> str | None:
+        """Constant-time hash lookup against state.json['agent_tokens']; returns bound agent_id or None."""
+        if not token or not isinstance(token, str):
+            return None
+        self.reload_if_changed()
+        if not self.config.agent_tokens:
+            return None
+        digest = hash_token(token)
+        matched_agent: str | None = None
+        for agent_id, stored_hash in self.config.agent_tokens.items():
+            if stored_hash and hmac.compare_digest(digest, stored_hash):
+                matched_agent = agent_id
+        return matched_agent
+
+    def list_agent_mcp_tokens(self) -> list[str]:
+        """Return sorted list of agent IDs that have bound MCP tokens."""
+        self.reload_if_changed()
+        return sorted(self.config.agent_tokens.keys())
 
     def pair_device(
         self,

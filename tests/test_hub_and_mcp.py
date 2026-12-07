@@ -292,6 +292,7 @@ async def test_full_ws_mcp_security_and_tool_flow(tmp_path: Path):
                         "method": "tools/call",
                         "params": {"name": "read_page", "arguments": {"tab_id": 1, "device_id": "home-mac"}},
                     },
+                    agent="claude",
                 )
                 pivot_json = await pivot_resp.json()
                 assert pivot_json["result"]["isError"] is True
@@ -984,3 +985,203 @@ def test_scoped_token_ttl_expiration(tmp_path):
     hub._scoped_tokens[digest].created_at -= SCOPED_TOKEN_TTL_SEC + 10.0
     assert hub.resolve_scoped_token(raw) is None
     assert digest not in hub._scoped_tokens
+
+
+async def test_mcp_per_agent_bound_tokens_and_strict_mode(tmp_path: Path):
+    store = ConfigStore(tmp_path / "cfg")
+    global_tok = store.ensure_mcp_token()
+    assert global_tok is not None
+    claude_tok, _ = store.ensure_agent_mcp_token("claude")
+    hermes_tok, _ = store.ensure_agent_mcp_token("hermes")
+    _, dev_tok = store.pair_device("home")
+
+    hub = BridgeHub(store)
+    mcp_port = 8766
+    ws_app = build_ws_gateway_app(store, hub)
+    mcp_app = build_mcp_app(store, hub, port=mcp_port)
+    strict_app = build_mcp_app(store, hub, port=mcp_port, strict_agent_tokens=True)
+
+    seen_rpcs: list[dict] = []
+
+    async with (
+        TestClient(TestServer(ws_app)) as ws_client,
+        TestClient(TestServer(mcp_app)) as mcp_client,
+        TestClient(TestServer(strict_app)) as strict_client,
+    ):
+        ws = await ws_client.ws_connect("/ws")
+        await ws.send_json({"type": "auth", "device_id": "home", "token": dev_tok})
+        assert (await ws.receive_json())["type"] == "auth_ok"
+
+        async def responder():
+            async for msg in ws:
+                if msg.type != aiohttp.WSMsgType.TEXT:
+                    break
+                data = json.loads(msg.data)
+                if data.get("type") == "rpc_request":
+                    seen_rpcs.append(data)
+                    await ws.send_json({"type": "rpc_result", "id": data["id"], "ok": True, "result": {"tabs": []}})
+
+        task = asyncio.create_task(responder())
+        try:
+            base_headers = {"Host": f"127.0.0.1:{mcp_port}", "Authorization": f"Bearer {claude_tok}"}
+
+            # 1. Bound token succeeds with omitted ?agent= and ignores spoofed clientInfo.name during initialize
+            init_resp = await mcp_client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "hermes"}},
+                },
+                headers=base_headers,
+            )
+            assert init_resp.status == 200
+            claude_sid = init_resp.headers["Mcp-Session-Id"]
+
+            # Tool call with omitted ?agent= attributes to bound agent ("claude"), NOT spoofed clientInfo ("hermes")
+            call_resp = await mcp_client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "tabs_context", "arguments": {}},
+                },
+                headers={**base_headers, "Mcp-Session-Id": claude_sid},
+            )
+            assert call_resp.status == 200
+            assert (await call_resp.json())["result"]["isError"] is False
+            assert seen_rpcs[-1]["agent_id"] == "claude"
+
+            # Matching ?agent=claude (and alias claude-code) succeeds
+            ok_alias = await _mcp_call(
+                mcp_client,
+                mcp_port,
+                claude_tok,
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                agent="claude-code",
+            )
+            assert ok_alias.status == 200
+
+            # 2. Conflicting ?agent= or X-Agent-Name returns 403 and records audit entry
+            for method in ("initialize", "tools/list", "tools/call"):
+                bad_q = await _mcp_call(
+                    mcp_client,
+                    mcp_port,
+                    claude_tok,
+                    {"jsonrpc": "2.0", "id": 10, "method": method, "params": {}},
+                    agent="hermes",
+                )
+                assert bad_q.status == 403
+                assert hub.audit_log[-1]["event"] == "mcp_agent_mismatch"
+                assert hub.audit_log[-1]["bound_agent"] == "claude"
+                assert hub.audit_log[-1]["claimed_agent"] == "hermes"
+
+            bad_hdr = await mcp_client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 11, "method": "tools/list"},
+                headers={**base_headers, "X-Agent-Name": "hermes"},
+            )
+            assert bad_hdr.status == 403
+            assert hub.audit_log[-1]["event"] == "mcp_agent_mismatch"
+            assert hub.audit_log[-1]["source"] == "header"
+
+            # Another agent's bound token cannot hijack claude's Mcp-Session-Id
+            hijack = await mcp_client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 12, "method": "tools/list"},
+                headers={
+                    "Host": f"127.0.0.1:{mcp_port}",
+                    "Authorization": f"Bearer {hermes_tok}",
+                    "Mcp-Session-Id": claude_sid,
+                },
+            )
+            assert hijack.status == 403
+
+            # 3. Scoped cts_ token rejects conflicting ?agent= and X-Agent-Name with 403
+            scoped = hub.issue_scoped_token("claude", "home")
+            bad_scoped_q = await _mcp_call(
+                mcp_client,
+                mcp_port,
+                scoped,
+                {"jsonrpc": "2.0", "id": 20, "method": "tools/list"},
+                agent="hermes",
+            )
+            assert bad_scoped_q.status == 403
+            assert hub.audit_log[-1]["event"] == "mcp_agent_mismatch"
+            assert hub.audit_log[-1]["token_kind"] == "scoped"
+
+            bad_scoped_h = await mcp_client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 21, "method": "tools/list"},
+                headers={
+                    "Host": f"127.0.0.1:{mcp_port}",
+                    "Authorization": f"Bearer {scoped}",
+                    "X-Agent-Name": "codex",
+                },
+            )
+            assert bad_scoped_h.status == 403
+            hub.revoke_scoped_token(scoped)
+
+            # 4. Rotated and revoked bound tokens are immediately rejected with 401
+            new_claude_tok = store.rotate_agent_mcp_token("claude")
+            stale_resp = await _mcp_call(
+                mcp_client,
+                mcp_port,
+                claude_tok,
+                {"jsonrpc": "2.0", "id": 30, "method": "ping"},
+                agent="claude",
+            )
+            assert stale_resp.status == 401
+
+            fresh_resp = await _mcp_call(
+                mcp_client,
+                mcp_port,
+                new_claude_tok,
+                {"jsonrpc": "2.0", "id": 31, "method": "ping"},
+                agent="claude",
+            )
+            assert fresh_resp.status == 200
+
+            assert store.revoke_agent_mcp_token("claude") is True
+            revoked_resp = await _mcp_call(
+                mcp_client,
+                mcp_port,
+                new_claude_tok,
+                {"jsonrpc": "2.0", "id": 32, "method": "ping"},
+                agent="claude",
+            )
+            assert revoked_resp.status == 401
+
+            # 5. Legacy global mcp.token works by default, but is rejected when strict_agent_tokens=True
+            legacy_ok = await _mcp_call(
+                mcp_client,
+                mcp_port,
+                global_tok,
+                {"jsonrpc": "2.0", "id": 40, "method": "ping"},
+                agent="hermes",
+            )
+            assert legacy_ok.status == 200
+
+            legacy_strict = await _mcp_call(
+                strict_client,
+                mcp_port,
+                global_tok,
+                {"jsonrpc": "2.0", "id": 41, "method": "ping"},
+                agent="hermes",
+            )
+            assert legacy_strict.status == 401
+
+            # Per-agent token still works under strict_agent_tokens=True
+            strict_agent_ok = await _mcp_call(
+                strict_client,
+                mcp_port,
+                hermes_tok,
+                {"jsonrpc": "2.0", "id": 42, "method": "ping"},
+                agent="hermes",
+            )
+            assert strict_agent_ok.status == 200
+        finally:
+            task.cancel()
+            await ws.close()

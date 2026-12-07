@@ -306,7 +306,9 @@ telemetry: false
     assert http_res[0].status == "wired"
     codex_http = tomllib.loads(codex_cfg.read_text(encoding="utf-8"))
     assert codex_http["mcp_servers"]["c-thru-pane"]["url"].endswith("/mcp?agent=codex")
-    assert "Bearer " in codex_http["mcp_servers"]["c-thru-pane"]["http_headers"]["Authorization"]
+    auth_header = codex_http["mcp_servers"]["c-thru-pane"]["http_headers"]["Authorization"]
+    assert auth_header.startswith("Bearer ctmcp_")
+    assert store.resolve_agent_mcp_token(auth_header.removeprefix("Bearer ")) == "codex"
 
     # Back to stdio
     stdio_res = wire_agents(
@@ -418,3 +420,9 @@ def test_wire_agent_filter_and_config_snippets_cli(tmp_path: Path, monkeypatch, 
     assert cli.main(["config-snippets", "--agent", "my-bot"]) == 0
     snip_out = capsys.readouterr().out
     assert "stdio --agent my-bot" in snip_out
+    # Per-agent bound token was minted for my-bot (not the global mcp.token)
+    fresh_store = ConfigStore(cfg_dir)
+    my_bot_tok = fresh_store.read_agent_mcp_token("my-bot")
+    assert my_bot_tok is not None and my_bot_tok in snip_out
+    assert fresh_store.resolve_agent_mcp_token(my_bot_tok) == "my-bot"
+    assert fresh_store.read_local_mcp_token() is None

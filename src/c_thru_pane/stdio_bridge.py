@@ -24,9 +24,15 @@ async def run_stdio_bridge(
 ) -> None:
     store = ConfigStore()
     port = mcp_port or store.config.mcp_port
-    # Prefer ephemeral device-locked token when launched by side-panel chat runner
-    token = os.environ.get("CTHRU_SCOPED_TOKEN") or store.read_local_mcp_token() or ""
     clean_agent = normalize_agent_id(os.environ.get("CTHRU_AGENT") or agent)
+    # Prefer ephemeral device-locked token when launched by side-panel chat runner,
+    # then per-agent bound token if configured, falling back to legacy global mcp.token.
+    token = (
+        os.environ.get("CTHRU_SCOPED_TOKEN")
+        or store.read_agent_mcp_token(clean_agent)
+        or store.read_local_mcp_token()
+        or ""
+    )
     eff_device = device_id or os.environ.get("CTHRU_DEVICE") or None
 
     params = {"agent": clean_agent}

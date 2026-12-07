@@ -436,7 +436,7 @@ assert.equal(
 );
 
 // Browser API doubles exercise the background modules through their real entry points.
-const { CdpEngine } = await import("../extension/background/cdp_engine.js");
+const { CdpEngine, REF_REGISTRY_FN } = await import("../extension/background/cdp_engine.js");
 const { TabGroupManager } = await import("../extension/background/tab_groups.js");
 
 function event() {
@@ -480,6 +480,7 @@ async function until(test) {
 
 function mockBrowser({ mode = "work_strict", autoDiscardable = true, session = {}, settings = {} } = {}) {
   const calls = [];
+  let nextIsolatedContextId = 100;
   const tabs = new Map([
     [1, { id: 1, windowId: 1, groupId: 11, url: "https://docs.example.com/page", autoDiscardable, active: true }],
     [2, { id: 2, windowId: 1, groupId: 22, url: "https://other.example.org/page", autoDiscardable: false }],
@@ -567,6 +568,12 @@ function mockBrowser({ mode = "work_strict", autoDiscardable = true, session = {
       async detach({ tabId }) { calls.push(["detach", tabId]); },
       async sendCommand({ tabId }, method, params) {
         calls.push(["cdp", tabId, method, params]);
+        if (method === "Page.getFrameTree") {
+          return { frameTree: { frame: { id: `frame-${tabId}` } } };
+        }
+        if (method === "Page.createIsolatedWorld") {
+          return { executionContextId: ++nextIsolatedContextId };
+        }
         return { result: { value: null } };
       },
     },
@@ -638,6 +645,194 @@ function mockBrowser({ mode = "work_strict", autoDiscardable = true, session = {
   }
   engine._eval = async () => { throw new Error("Could not inspect"); };
   assert.deepEqual(await engine.probeSensitiveTarget(1, { checkActive: true }), { status: "unknown" });
+}
+
+// H2: CDP Isolated World isolation, lifecycle invalidation, stale-context retry, and ref registry isolation
+{
+  const { api, calls } = mockBrowser();
+  const engine = new CdpEngine();
+  const defaultSend = api.debugger.sendCommand;
+
+  let failStaleOnce = false;
+  let failDestroyedOnce = false;
+  api.debugger.sendCommand = async (target, method, params) => {
+    const res = await defaultSend(target, method, params);
+    if (method === "Runtime.evaluate") {
+      if (failStaleOnce) {
+        failStaleOnce = false;
+        throw new Error("Cannot find context with specified id");
+      }
+      if (failDestroyedOnce) {
+        failDestroyedOnce = false;
+        throw new Error("Execution context was destroyed.");
+      }
+      if (params.expression.includes("deepElementFromPoint")) {
+        return { result: { value: { status: "known", sensitive: false, label: "Submit" } } };
+      }
+      if (params.expression.includes("inViewport:")) {
+        return {
+          result: {
+            value: {
+              ref: "e1",
+              tag: "input",
+              sensitive: false,
+              inViewport: true,
+              viewport: { width: 1280, height: 800 },
+              rect: { x: 10, y: 10, width: 100, height: 24, cx: 60, cy: 22 },
+              label: "Email",
+            },
+          },
+        };
+      }
+      if (params.expression.includes("Element is not an editable form control")) {
+        return { result: { value: { tag: "input", updated: true } } };
+      }
+      if (params.expression.includes("__cthruPruneReg()")) {
+        return {
+          result: {
+            value: {
+              url: "https://docs.example.com/page",
+              title: "Docs",
+              viewport: { width: 1280, height: 800, scrollY: 0 },
+              ref_count: 1,
+              truncated: false,
+              refs: { e1: { tag: "input", role: "textbox", sensitive: false, rect: { x: 10, y: 10, width: 100, height: 24 } } },
+              text: "[e1] textbox",
+            },
+          },
+        };
+      }
+      return { result: { value: params.contextId ? `isolated:${params.contextId}` : "main-world" } };
+    }
+    return res;
+  };
+
+  // (1) _evalIsolated calls Page.createIsolatedWorld and passes contextId to Runtime.evaluate
+  calls.length = 0;
+  const iso1 = await engine._evalIsolated(1, "1 + 1");
+  const createCalls = calls.filter(([kind, , m]) => kind === "cdp" && m === "Page.createIsolatedWorld");
+  assert.equal(createCalls.length, 1);
+  assert.equal(createCalls[0][3].worldName, "cthru_isolated");
+  assert.equal(createCalls[0][3].frameId, "frame-1");
+  const firstEval = calls.find(([kind, , m]) => kind === "cdp" && m === "Runtime.evaluate");
+  assert.equal(typeof firstEval[3].contextId, "number");
+  const firstCtxId = firstEval[3].contextId;
+  assert.equal(iso1, `isolated:${firstCtxId}`);
+
+  // Subsequent _evalIsolated reuses cached isolated world context without recreating
+  calls.length = 0;
+  const iso2 = await engine._evalIsolated(1, "2 + 2");
+  assert.equal(calls.filter(([kind, , m]) => kind === "cdp" && m === "Page.createIsolatedWorld").length, 0);
+  assert.equal(iso2, `isolated:${firstCtxId}`);
+
+  // (2) probeSensitiveTarget, readPage, resolveRef, and formInput all execute with isolated contextId
+  calls.length = 0;
+  const probeRes = await engine.probeSensitiveTarget(1, { x: 50, y: 50 });
+  assert.equal(probeRes.status, "known");
+  const readRes = await engine.readPage(1);
+  assert.equal(readRes.ref_count, 1);
+  const resolved = await engine.resolveRef(1, "e1");
+  assert.equal(resolved.ref, "e1");
+  const formRes = await engine.formInput(1, { id: "claude", name: "Claude" }, { ref: "e1", value: "alice@example.com" });
+  assert.equal(formRes.ok, true);
+  const domEvals = calls.filter(([kind, , m]) => kind === "cdp" && m === "Runtime.evaluate");
+  assert.ok(domEvals.length >= 5, "Expected probe, readPage, resolveRef (x2), and formInput evaluations");
+  for (const [, , , evalParams] of domEvals) {
+    assert.equal(evalParams.contextId, firstCtxId, "All internal DOM helpers must execute in isolated world");
+  }
+
+  // (3) javascriptEval executes in MAIN world (no contextId)
+  calls.length = 0;
+  const jsRes = await engine.javascriptEval(1, "window.location.href");
+  assert.equal(jsRes.value, "main-world");
+  const mainEvals = calls.filter(([kind, , m]) => kind === "cdp" && m === "Runtime.evaluate");
+  assert.equal(mainEvals.length, 1);
+  assert.equal("contextId" in mainEvals[0][3], false, "javascriptEval must not pass contextId");
+  assert.equal(mainEvals[0][3].awaitPromise, true);
+
+  // (4) Stale context error invalidates cache, recreates isolated world, and retries cleanly
+  calls.length = 0;
+  failStaleOnce = true;
+  const recovered1 = await engine._evalIsolated(1, "3 + 3");
+  const recreateCalls1 = calls.filter(([kind, , m]) => kind === "cdp" && m === "Page.createIsolatedWorld");
+  assert.equal(recreateCalls1.length, 1);
+  const retryEvals1 = calls.filter(([kind, , m]) => kind === "cdp" && m === "Runtime.evaluate");
+  assert.equal(retryEvals1.length, 2);
+  assert.equal(retryEvals1[0][3].contextId, firstCtxId);
+  const secondCtxId = retryEvals1[1][3].contextId;
+  assert.notEqual(secondCtxId, firstCtxId);
+  assert.equal(recovered1, `isolated:${secondCtxId}`);
+
+  // Also retries on "Execution context was destroyed"
+  calls.length = 0;
+  failDestroyedOnce = true;
+  const recovered2 = await engine._evalIsolated(1, "4 + 4");
+  const thirdCtxId = engine.isolatedWorlds.get(1)?.contextId;
+  assert.notEqual(thirdCtxId, secondCtxId);
+  assert.equal(recovered2, `isolated:${thirdCtxId}`);
+
+  // (5) detachTab(tabId) and CDP navigation/context events clear the cached isolated world context
+  assert.equal(engine.isolatedWorlds.has(1), true);
+  await engine.detachTab(1);
+  assert.equal(engine.isolatedWorlds.has(1), false);
+
+  await engine._evalIsolated(1, "5 + 5");
+  assert.equal(engine.isolatedWorlds.has(1), true);
+  await api.debugger.onEvent.emit({ tabId: 1 }, "Page.frameNavigated", { frame: { id: "frame-1" } });
+  assert.equal(engine.isolatedWorlds.has(1), false);
+
+  await engine._evalIsolated(1, "6 + 6");
+  const ctxBeforeDestroy = engine.isolatedWorlds.get(1)?.contextId;
+  await api.debugger.onEvent.emit({ tabId: 1 }, "Runtime.executionContextDestroyed", { executionContextId: ctxBeforeDestroy });
+  assert.equal(engine.isolatedWorlds.has(1), false);
+
+  await engine._evalIsolated(1, "7 + 7");
+  await api.debugger.onEvent.emit({ tabId: 1 }, "Runtime.executionContextsCleared", {});
+  assert.equal(engine.isolatedWorlds.has(1), false);
+
+  await engine.detachAll();
+
+  // (6) Ref registration does NOT read, trust, or write page-supplied data-cthru-ref attributes
+  let attrReads = 0;
+  let attrWrites = 0;
+  let queryCalls = 0;
+  const spoofedEl = {
+    isConnected: true,
+    getAttribute(name) {
+      attrReads += 1;
+      return name === "data-cthru-ref" ? "e999" : null;
+    },
+    setAttribute() {
+      attrWrites += 1;
+    },
+  };
+  const regResult = runInNewContext(
+    `${REF_REGISTRY_FN}
+     const lookupBefore = __cthruLookupRef('e999');
+     const assigned1 = __cthruAssignRef(spoofedEl);
+     const assigned2 = __cthruAssignRef(spoofedEl);
+     const lookupAssigned = __cthruLookupRef(assigned1);
+     const lookupSpoofed = __cthruLookupRef('e999');
+     ({ lookupBefore, assigned1, assigned2, same: lookupAssigned === spoofedEl, lookupSpoofed });`,
+    {
+      document: {
+        querySelector() {
+          queryCalls += 1;
+          return spoofedEl;
+        },
+      },
+      CSS: { escape: (s) => s },
+      spoofedEl,
+    }
+  );
+  assert.equal(regResult.lookupBefore, null, "Must not adopt or query page-seeded data-cthru-ref");
+  assert.equal(regResult.assigned1, "e1", "Must assign fresh isolated-world ref instead of page-seeded e999");
+  assert.equal(regResult.assigned2, "e1", "Must keep assigned ref stable for same element");
+  assert.equal(regResult.same, true);
+  assert.equal(regResult.lookupSpoofed, null);
+  assert.equal(attrReads, 0, "Ref registry must not read data-cthru-ref from DOM");
+  assert.equal(attrWrites, 0, "Ref registry must not mutate data-cthru-ref on DOM");
+  assert.equal(queryCalls, 0, "Ref lookup must not querySelector('[data-cthru-ref=...]')");
 }
 
 // Both screenshot paths use the verified raster. Exercise iframe coordinates,
