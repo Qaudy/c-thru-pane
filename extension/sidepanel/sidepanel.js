@@ -1497,6 +1497,19 @@ chrome.runtime.onMessage.addListener((msg) => {
     renderContextBar();
     switchView("chat");
     $("chatInput").focus();
+  } else if (msg.type === "ui:chat_post" && msg.agentId && msg.entry) {
+    const history = getAgentHistory(msg.agentId);
+    history.push({
+      role: msg.entry.role || "assistant",
+      text: msg.entry.text || "",
+      tools: Array.isArray(msg.entry.tools) ? [...msg.entry.tools] : [],
+      _animate: true,
+    });
+    if (msg.switchAgent && msg.agentId !== selectedAgent) {
+      selectAgent(msg.agentId);
+    } else if (msg.agentId === selectedAgent) {
+      renderChat();
+    }
   } else if (msg.type === "ui:chat_event" && msg.event) {
     const ev = msg.event;
     let stream = null;

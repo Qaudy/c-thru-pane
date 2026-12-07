@@ -1023,6 +1023,68 @@ async function handleRpcRequest(msg, originSocket) {
       throw new Error(`Circuit breaker tripped for ${agentMeta.name}; browser paused automatically.`);
     }
 
+    // 0. Handle chat_post (post an agent message into the side-panel chat without touching any webpage)
+    if (tool === "chat_post") {
+      const text = String(params.message || "").trim().slice(0, 16_000);
+      if (!text) {
+        throw new Error("Missing non-empty 'message' parameter.");
+      }
+      const switchAgent = params.switch_agent !== false;
+      const shouldNotify = params.notify !== false;
+      const entry = { role: "assistant", text, tools: [] };
+      const bgHist = getBgChatHistory(agentId);
+      bgHist.push(entry);
+      if (bgHist.length > MAX_CHAT_HISTORY_PER_AGENT) {
+        bgHist.splice(0, bgHist.length - MAX_CHAT_HISTORY_PER_AGENT);
+      }
+      scheduleChatHistoryPersist(true);
+      if (switchAgent) {
+        chrome.storage.local.set({ cthru_selected_agent: agentId }).catch(() => {});
+      }
+      let uiOpen = false;
+      try {
+        const contexts = await chrome.runtime.getContexts?.({
+          contextTypes: ["TAB", "POPUP", "SIDE_PANEL"],
+        });
+        uiOpen = Boolean(contexts?.length);
+      } catch {
+        uiOpen = false;
+      }
+      broadcastUi({
+        type: "ui:chat_post",
+        agentId,
+        entry,
+        switchAgent,
+      });
+      let notified = false;
+      if (!uiOpen && shouldNotify && chrome.notifications) {
+        const notifId = `chat_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+        try {
+          notified = await new Promise((resolve) => {
+            chrome.notifications.create(
+              notifId,
+              {
+                type: "basic",
+                iconUrl: "icons/icon128.png",
+                title: `${agentMeta.name} · C-Thru Pane`,
+                message: text.slice(0, 240),
+              },
+              () => resolve(!chrome.runtime.lastError)
+            );
+          });
+        } catch {
+          notified = false;
+        }
+      }
+      addAudit({
+        agent: agentId,
+        tool,
+        status: "ok",
+        detail: text.slice(0, 120),
+      });
+      return { ok: true, agent: agentId, ui_open: uiOpen, notified };
+    }
+
     // 1. Handle tabs_context (read-only list of agent's opted-in tabs)
     if (tool === "tabs_context") {
       let tabs = await tabGroups.getAgentTabs(agentId, state.settings.blockedDomains, agentMeta);
