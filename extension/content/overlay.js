@@ -38,8 +38,8 @@
   const RING_MS = 650;
   const LABEL_HOLD_MS = 1000;
   // Label offsets relative to the arrow tip (the cursor's 0,0)
-  const LABEL_DX = 14;
-  const LABEL_DY = 20;
+  const LABEL_DX = 18;
+  const LABEL_DY = 26;
   const LABEL_MAX_W = 240;
 
   let host = null;
@@ -282,16 +282,16 @@
       .ct-cursor.active { opacity: 1; }
       .ct-cursor-arrow {
         position: absolute;
-        /* The path tip (4, 2.5) in a 24-unit viewBox at 19px lands exactly on (0,0) */
-        left: -3.17px;
-        top: -1.98px;
-        width: 19px;
-        height: 19px;
+        /* The path tip (4, 2.5) in a 24-unit viewBox at 26px lands exactly on (0,0) */
+        left: -4.33px;
+        top: -2.71px;
+        width: 26px;
+        height: 26px;
         overflow: visible;
-        transform-origin: 3.17px 1.98px;
+        transform-origin: 4.33px 2.71px;
         scale: 1;
         transition: scale 200ms cubic-bezier(0.22, 1, 0.36, 1), filter 200ms ease;
-        filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.5));
+        filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.52));
       }
       .ct-cursor-arrow path {
         fill: var(--ct-color);
@@ -313,13 +313,13 @@
         fill-opacity: 0.55;
       }
 
-      /* Click ring: 34px circle centred on the tip, grown 22% -> 100% by WAAPI */
+      /* Click ring: 40px circle centred on the tip, grown 22% -> 100% by WAAPI */
       .ct-ring {
         position: absolute;
-        left: -17px;
-        top: -17px;
-        width: 34px;
-        height: 34px;
+        left: -20px;
+        top: -20px;
+        width: 40px;
+        height: 40px;
         border-radius: 50%;
         border: 2px solid var(--ct-color);
         box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.55);
