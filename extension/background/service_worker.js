@@ -108,6 +108,7 @@ function scheduleChatHistoryPersist(immediate = false) {
         obj[aid] = entries.slice(-MAX_CHAT_HISTORY_PER_AGENT).map((e) => ({
           role: e.role,
           text: e.text || "",
+          ...(e.picked ? { picked: e.picked } : {}),
           ...(Array.isArray(e.tools) && e.tools.length > 0 ? { tools: e.tools.slice(-60) } : {}),
         }));
       }
@@ -400,6 +401,14 @@ async function loadSettings() {
           entries.slice(-MAX_CHAT_HISTORY_PER_AGENT).map((e) => ({
             role: typeof e?.role === "string" ? e.role : "assistant",
             text: typeof e?.text === "string" ? e.text : "",
+            ...(e?.picked && typeof e.picked === "object"
+              ? {
+                  picked: {
+                    tag: String(e.picked.tag || "").slice(0, 32),
+                    label: String(e.picked.label || "").slice(0, 120),
+                  },
+                }
+              : {}),
             ...(Array.isArray(e?.tools) ? { tools: e.tools.filter((t) => typeof t === "string") } : {}),
           }))
         );
@@ -1572,10 +1581,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             const owner = await tabGroups.getTabOwner(await chrome.tabs.get(active.id));
             if (owner) await cdp.setTabOwner(active.id, owner, active.url || "");
           });
-          await chrome.tabs.sendMessage(active.id, {
-            type: "overlay:start_picker",
-            agent: pickerAgentMeta,
-          });
+          try {
+            await chrome.tabs.sendMessage(active.id, {
+              type: "overlay:start_picker",
+              agent: pickerAgentMeta,
+            });
+          } catch {
+            if (!chrome.scripting?.executeScript) throw new Error("Scripting unavailable");
+            await chrome.scripting.executeScript({
+              target: { tabId: active.id },
+              files: ["content/overlay.js"],
+            });
+            await chrome.tabs.sendMessage(active.id, {
+              type: "overlay:start_picker",
+              agent: pickerAgentMeta,
+            });
+          }
           sendResponse({ ok: true });
         } catch {
           sendResponse({
@@ -1626,8 +1647,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         activeChatAgents.add(chatAgentId);
         activeChatRequests.set(chatAgentId, msg.requestId);
         const bgHist = getBgChatHistory(chatAgentId);
+        const pickedSummary = msg.pickedElement?.element
+          ? {
+              tag: String(msg.pickedElement.element.tag || "").slice(0, 32),
+              label: String(
+                msg.pickedElement.element.text || msg.pickedElement.element.ref || ""
+              ).slice(0, 120),
+            }
+          : null;
         bgHist.push(
-          { role: "user", text: String(msg.message || "") },
+          {
+            role: "user",
+            text: String(msg.message || ""),
+            ...(pickedSummary ? { picked: pickedSummary } : {}),
+          },
           { role: "assistant", text: "", tools: [], requestId: msg.requestId }
         );
         if (bgHist.length > MAX_CHAT_HISTORY_PER_AGENT) {

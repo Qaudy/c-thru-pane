@@ -436,6 +436,32 @@ textarea:focus-visible {
   color: var(--text);
 }
 
+.msg-picked-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 8px 10px;
+  margin-bottom: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border-strong));
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--text);
+}
+
+.msg-picked-chip .icon {
+  color: var(--accent);
+}
+
+.msg-picked-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Assistant message: editorial, borderless, sits directly on canvas */
 .msg.assistant {
   align-self: stretch;
@@ -755,8 +781,12 @@ textarea:focus-visible {
 }
 
 .tab-chip.picked {
-  border-color: var(--border-strong);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
   color: var(--text);
+}
+
+.tab-chip.picked .icon {
+  color: var(--accent);
 }
 
 .tab-chip-title {

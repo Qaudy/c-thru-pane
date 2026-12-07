@@ -20,7 +20,7 @@ const SHORT_MODE_LABELS = {
 function formatToolStep(rawTool) {
   if (!rawTool) return "Browser action";
   const cleaned = String(rawTool)
-    .replace(/^mcp__c-thru-pane__/, "")
+    .replace(/^mcp[_-]+c[_-]+thru[_-]+pane[_-]+/i, "")
     .replace(/^mcp__[^_]+__/, "");
   const map = {
     ToolSearch: "Loaded browser tools",
@@ -785,6 +785,17 @@ function appendChatDom(entry, isStreaming = false) {
     msgEl.appendChild(header);
   }
 
+  if (entry.role === "user" && entry.picked) {
+    const pickedEl = document.createElement("div");
+    pickedEl.className = "msg-picked-chip";
+    pickedEl.append(createSvgIcon("crosshair", 12));
+    const lbl = document.createElement("span");
+    lbl.className = "msg-picked-label";
+    lbl.textContent = `<${entry.picked.tag || "el"}> ${entry.picked.label || ""}`.trim();
+    pickedEl.appendChild(lbl);
+    msgEl.appendChild(pickedEl);
+  }
+
   const bodyEl = document.createElement("div");
   bodyEl.className = "msg-body";
   bodyEl.textContent = entry.text || "";
@@ -1367,7 +1378,18 @@ $("chatForm").addEventListener("submit", async (e) => {
 
   const agentForTurn = selectedAgent;
   const requestId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-  const userEntry = { role: "user", text, _animate: true };
+  const pickedSummary = pickedElement?.element
+    ? {
+        tag: String(pickedElement.element.tag || ""),
+        label: String(pickedElement.element.text || pickedElement.element.ref || ""),
+      }
+    : null;
+  const userEntry = {
+    role: "user",
+    text,
+    ...(pickedSummary ? { picked: pickedSummary } : {}),
+    _animate: true,
+  };
   const assistantEntry = { role: "assistant", text: "", tools: [], _animate: true };
   history.push(userEntry, assistantEntry);
   input.value = "";
@@ -1557,6 +1579,7 @@ Promise.all([
           entries.map((e) => ({
             role: e.role,
             text: e.text || "",
+            ...(e.picked ? { picked: e.picked } : {}),
             tools: Array.isArray(e.tools) ? [...e.tools] : [],
             requestId: e.requestId || "",
           }))
