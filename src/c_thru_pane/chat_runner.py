@@ -34,6 +34,7 @@ from .agents import ADAPTER_BINARIES, CHAT_ADAPTERS, VALID_TRANSPORTS, AgentSpec
 from .config import ConfigStore
 from .hub import BridgeHub
 from .security import (
+    LOOPBACK_HOSTS,
     frame_untrusted_browser_data,
     normalize_agent_id,
     scrub_url_secrets,
@@ -59,6 +60,56 @@ BINARY_NAMES: dict[str, str] = dict(ADAPTER_BINARIES)
 def uses_stdin_prompt(adapter: str) -> bool:
     """True when the CLI adapter reads the prompt from stdin rather than argv."""
     return adapter.strip().lower() == "hermes"
+
+
+def _read_dotenv_key(env_path: Path, key: str) -> str | None:
+    """Safely read a single KEY=VALUE entry from a local .env file (refusing symlinks)."""
+    try:
+        if env_path.is_symlink() or not env_path.is_file():
+            return None
+        prefix = f"{key}="
+        for raw in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if not line.startswith(prefix):
+                continue
+            val = line[len(prefix):].strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            if val:
+                return val
+    except OSError:
+        return None
+    return None
+
+
+def _resolve_hermes_local_api_key(
+    endpoint_url: str,
+    profile: str | None = None,
+    *,
+    hermes_home: Path | None = None,
+) -> str | None:
+    """Auto-discover API_SERVER_KEY from ~/.hermes/ ONLY when targeting a loopback URL."""
+    host = (urlparse(endpoint_url).hostname or "").strip().lower()
+    if host not in LOOPBACK_HOSTS:
+        return None
+    base = hermes_home if hermes_home is not None else Path.home() / ".hermes"
+    if profile:
+        try:
+            safe_profile = validate_profile_name(profile)
+        except ValueError:
+            safe_profile = None
+        if safe_profile:
+            key = _read_dotenv_key(base / "profiles" / safe_profile / ".env", "API_SERVER_KEY")
+            if key:
+                return key
+    key = _read_dotenv_key(base / ".env", "API_SERVER_KEY")
+    if key:
+        return key
+    return os.environ.get("API_SERVER_KEY") or None
 
 
 def resolve_hermes_chat_completions_url(base_url: str, profile: str | None = None) -> str:
@@ -552,6 +603,8 @@ class AgentChatRunner:
         api_key: str | None = os.environ.get(effective_key_env) if effective_key_env else None
         if not api_key:
             api_key = os.environ.get("CTHRU_HERMES_API_KEY")
+        if not api_key:
+            api_key = _resolve_hermes_local_api_key(endpoint_url, spec.profile)
 
         headers: dict[str, str] = {
             "Content-Type": "application/json",
@@ -593,6 +646,13 @@ class AgentChatRunner:
                         idle.reschedule(loop.time() + self.idle_timeout)
                         if resp.status >= 400:
                             err_body = (await resp.text())[:500].strip()
+                            if resp.status == 404 and allow_fallback and not streamed_any:
+                                logger.warning(
+                                    "Hermes API endpoint %s returned 404; falling back to CLI for %s",
+                                    endpoint_url,
+                                    agent_id,
+                                )
+                                return _FALLBACK_TO_CLI
                             err_msg = (
                                 f"Hermes API returned HTTP {resp.status}: {err_body}"
                                 if err_body
