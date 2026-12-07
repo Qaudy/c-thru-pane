@@ -28,9 +28,10 @@ Most browser automation tools hijack your window, steal focus, or run with all-o
 | :--- | :--- |
 | **See-through & non-blocking** | Every click, keystroke, scroll, DOM read, and screenshot runs over per-tab background CDP (`chrome.debugger`)—never stealing focus or switching your active tab. |
 | **Live per-agent cursor & overlay** | A closed Shadow DOM overlay (`pointer-events: none`) renders a Fitts's-law gliding cursor in each agent's custom color, a soft edge border, a top-center working notch with a **Stop** button, and an anti-snooping action tag—while your own clicks pass straight through. |
-| **Multi-agent side panel + MCP** | Chat directly with auto-discovered agents (`agy`, `codex`, `claude`, `hermes`, and `~/.hermes/profiles/*`) in the side panel, or drive your browsers from any terminal/MCP client over `stdio` or Streamable HTTP. |
+| **Reactive background tabs & desktop approvals** | Auto-connects on browser launch with a 25s keepalive heartbeat. Terminal/MCP agents can open fresh background tabs without you ever opening the side panel, and approvals pop native **Allow / Deny** desktop notifications when the panel is closed. |
+| **Multi-agent side panel + Hub-synced chat** | Chat directly with auto-discovered agents (`agy`, `codex`, `claude`, `hermes`, and `~/.hermes/profiles/*`), pick webpage elements to attach to messages, or let terminal agents message you directly in the browser chat via `chat_post`. Chat history persists privately on the Hub (per-browser or shared across browsers). |
 | **Zero-trust by default** | Strict per-agent tab opt-in, execution-time policy & origin re-verification, fail-closed pixel redaction for passwords/payment fields and cross-origin iframes, one-click Kill Switch, and a 30 actions/min circuit breaker. |
-| **Lightweight & self-hosted** | One async Python (`uv`) daemon (~35–60 MB RAM, ~0% idle CPU, bounded in-memory buffers) that runs anywhere—locally or remotely over Tailscale—paired with a zero-build MV3 extension. |
+| **Lightweight & cross-platform** | One async Python (`uv`) daemon (~35–60 MB RAM, ~0% idle CPU) running on **Linux, macOS, and Windows**—paired with a zero-build MV3 extension. |
 
 ---
 
@@ -132,15 +133,16 @@ uv run cthru pair work-vivaldi --label "Work Vivaldi"
 
 ### 3. Load the MV3 extension (zero build step)
 
-1. Copy the [`extension/`](extension/) folder to your Mac, Windows, or Linux machine.
-2. Open `chrome://extensions` (or `vivaldi://extensions`), enable **Developer mode**, click **Load unpacked**, and select `extension/`.
+1. Download **`c-thru-pane-extension.zip`** from [GitHub Releases](https://github.com/Qaudy/c-thru-pane/releases) and unzip it (or use the [`extension/`](extension/) folder from your clone).
+2. Open `chrome://extensions` (or `vivaldi://extensions`), enable **Developer mode**, click **Load unpacked**, and select the unzipped folder.
 3. Click the **C-Thru Pane** toolbar icon (uses native Side Panel in Chrome/Brave/Edge, with an automatic docked popup fallback in Vivaldi).
 4. Open **Settings** (gear icon):
-   - **Hub WebSocket URL:** `ws://127.0.0.1:8765/ws` (local or SSH tunnel) or `wss://<your-host>/ws` (Tailscale / TLS proxy)
+   - **Hub WebSocket URL:** click **Use localhost** (`ws://127.0.0.1:8765/ws`) or enter your remote `wss://<your-host>/ws` URL
    - **Device Name:** `home-chrome` (matches `cthru pair`)
    - **Pairing Token:** paste the one-time token from step 2
-   - **Safety Mode:** choose **Work Strict**, **Home Balanced**, or **Read-Only**
-5. Click **Connect**, then click **Attach current tab** (or `+` in the composer) to opt a tab into the active agent's color-coded group.
+   - **Safety Mode:** pick **Work Strict**, **Home Balanced**, or **Read-Only** *(auto-saves immediately)*
+   - **Chat History:** choose **This browser only** *(default)* or **Shared across browsers**
+5. Click **Save & Connect**, then click **Attach current tab** (or `+` in the composer) to opt a tab into the active agent's color-coded group.
 
 ---
 
@@ -187,11 +189,12 @@ Every mode enforces hard blocks on browser internals (`chrome://`, `vivaldi://`,
 ## MCP Toolset
 
 <details>
-<summary>View all 21 browser automation tools exposed over MCP</summary>
+<summary>View all 22 browser automation tools exposed over MCP</summary>
 
 | Category | Tools |
 | :--- | :--- |
-| **Tabs** | `tabs_context`, `tabs_create`, `tabs_close` |
+| **Discovery & Chat** | `browsers_list`, `chat_post` *(post a message from a terminal/MCP agent into the browser side-panel chat + desktop notification)* |
+| **Tabs** | `tabs_context` *(supports `create_if_empty=true`)*, `tabs_create`, `tabs_close` |
 | **Reading & Vision** | `read_page` *(open Shadow DOM + `ref` drill-down + `viewport_only`)*, `get_page_text`, `find_elements`, `screenshot`, `zoom_screenshot` |
 | **Interaction** | `click`, `hover`, `drag`, `type_text`, `press_key`, `scroll`, `form_input`, `navigate`, `wait` |
 | **Diagnostics & Scripting** | `read_console_messages`, `read_network_requests`, `javascript_eval` *(opt-in)* |
