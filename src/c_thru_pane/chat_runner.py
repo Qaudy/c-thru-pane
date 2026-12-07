@@ -213,13 +213,11 @@ def build_prompt_with_context(
     """Attach safe browser context (device, opted-in tabs, optional picked element) to the user's message."""
     lines = [
         f"[C-Thru Context: device_id={device_id}]",
-        "You are chatting in a narrow browser side panel. Keep replies concise, direct, and easy to scan "
-        "(use short bullets, **bold** key terms, and inline `code` for paths/commands instead of long prose walls). "
-        "Only call c-thru-pane browser MCP tools when the user's request actually needs browser inspection or "
-        "interaction — do NOT call tabs_context or open tabs for casual chat or greetings. When you do need "
-        "browser tools, start with tabs_context (pass create_if_empty=true only if you need to open a tab and "
-        "none are attached), prefer read_page/find_elements over screenshots, and if an approval prompt times "
-        "out, tell the user instead of retrying.",
+        "You are chatting in the C-Thru browser side panel. Only call c-thru-pane browser MCP tools when the "
+        "user's request actually needs browser inspection or interaction — do NOT call tabs_context or open "
+        "tabs for casual chat or greetings. When you do need browser tools, start with tabs_context "
+        "(pass create_if_empty=true only if you need to open a tab and none are attached), prefer "
+        "read_page/find_elements over screenshots, and if an approval prompt times out, tell the user instead of retrying.",
     ]
     valid_tabs = [t for t in (attached_tabs or []) if isinstance(t, dict)] if isinstance(attached_tabs, list) else []
     if valid_tabs:
