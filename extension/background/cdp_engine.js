@@ -606,8 +606,8 @@ export class CdpEngine {
     }
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      const contextId = await this.ensureIsolatedWorld(tabId);
       try {
+        const contextId = await this.ensureIsolatedWorld(tabId);
         const res = await this.send(tabId, "Runtime.evaluate", {
           expression,
           contextId,
@@ -1149,7 +1149,25 @@ export class CdpEngine {
           if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return;
 
           const roleAttr = (node.getAttribute('role') || '').toLowerCase();
-          const isInteractive = INTERACTIVE_TAGS.has(tag) || INTERACTIVE_ROLES.has(roleAttr) || node.hasAttribute('onclick');
+          const implicitRole = (() => {
+            if (tag === 'BUTTON' || tag === 'SUMMARY') return 'button';
+            if (tag === 'A' && node.hasAttribute('href')) return 'link';
+            if (tag === 'TEXTAREA') return 'textbox';
+            if (tag === 'SELECT') return 'combobox';
+            if (tag === 'OPTION') return 'option';
+            if (tag === 'INPUT') {
+              const it = (node.getAttribute('type') || 'text').toLowerCase();
+              if (it === 'checkbox') return 'checkbox';
+              if (it === 'radio') return 'radio';
+              if (it === 'submit' || it === 'button' || it === 'reset') return 'button';
+              if (it === 'search') return 'searchbox';
+              if (it === 'range') return 'slider';
+              return 'textbox';
+            }
+            return '';
+          })();
+          const effectiveRole = roleAttr || implicitRole;
+          const isInteractive = INTERACTIVE_TAGS.has(tag) || INTERACTIVE_ROLES.has(effectiveRole) || node.hasAttribute('onclick');
           const isCssHit = cssSet.has(node);
           const isCandidate = isCssHit
             || CANDIDATE_TAGS.has(tag)
@@ -1161,10 +1179,10 @@ export class CdpEngine {
             if (r.width > 0 || r.height > 0) {
               const label = (node.getAttribute('aria-label') || node.getAttribute('placeholder') || node.innerText || '').trim();
               const labelLow = label.toLowerCase();
-              const role = roleAttr || tag.toLowerCase();
+              const role = effectiveRole || tag.toLowerCase();
               const hit = isCssHit
                 || (q && labelLow.includes(q))
-                || (q && Boolean(roleAttr) && roleAttr === q);
+                || (q && Boolean(effectiveRole) && effectiveRole === q);
               if (hit) {
                 hitNodes.add(node);
                 rawHits.push({
