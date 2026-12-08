@@ -1538,6 +1538,7 @@ async function handleRpcRequest(msg, originSocket) {
             cdp.clearTabBuffers(tabId);
             await rpc.verifyTab();
             rpc.check();
+            rpc.closingTab = true;
             await chrome.tabs.remove(tabId);
             await pushStateToHub();
             await broadcastUiState();
@@ -1618,7 +1619,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   await settingsReady;
   if (changeInfo.groupId !== undefined) {
     const owner = await tabGroups.onTabGroupChanged(tab);
-    cancelRpcs("Tab ownership changed.", (rpc) => rpc.tabId === tabId && rpc.agentId !== owner);
+    cancelRpcs("Tab ownership changed.", (rpc) => rpc.tabId === tabId && rpc.agentId !== owner && !rpc.closingTab);
     const overlay = activeOverlays.get(tabId);
     if (overlay && overlay.agentMeta?.id !== owner) clearOverlayState(tabId);
     cdp.invalidateTabOwner(tabId, owner).catch(() => {});

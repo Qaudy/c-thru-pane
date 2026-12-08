@@ -123,7 +123,12 @@ const SENSITIVE_QUERY_SUBSTRINGS = [
   "apikey",
   "api_key",
   "api-key",
-  "auth",
+  "oauth",
+  "auth_key",
+  "auth-key",
+  "auth_code",
+  "auth-code",
+  "authorization",
   "session",
 ];
 

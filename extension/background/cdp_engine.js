@@ -743,7 +743,7 @@ export class CdpEngine {
         ${REF_REGISTRY_FN}
         __cthruPruneReg();
         const INTERACTIVE = new Set(['A','BUTTON','INPUT','SELECT','TEXTAREA','SUMMARY','OPTION']);
-        const ROLES = new Set(['button','link','textbox','checkbox','radio','combobox','menuitem','tab','switch','searchbox','slider']);
+        const ROLES = new Set(['button','link','textbox','checkbox','radio','combobox','menuitem','menuitemcheckbox','menuitemradio','tab','switch','searchbox','slider','treeitem','option']);
         const MAX_NODES = 400;
         const MAX_CHARS = 50000;
         const TIME_BUDGET_MS = 1500;
@@ -1098,8 +1098,12 @@ export class CdpEngine {
         ${REF_REGISTRY_FN}
         const raw = ${qJson}.trim();
         const q = raw.toLowerCase();
-        const matches = [];
         const cssSet = new Set();
+        const INTERACTIVE_TAGS = new Set(['A','BUTTON','INPUT','TEXTAREA','SELECT','SUMMARY','OPTION']);
+        const INTERACTIVE_ROLES = new Set([
+          'button','link','textbox','checkbox','radio','combobox','menuitem',
+          'menuitemcheckbox','menuitemradio','tab','switch','searchbox','slider','treeitem','option'
+        ]);
         const CANDIDATE_TAGS = new Set(['A','BUTTON','INPUT','TEXTAREA','SELECT','H1','H2','H3','H4','LABEL','LI','DIV','SPAN','SUMMARY']);
 
         function collectCss(root) {
@@ -1110,8 +1114,11 @@ export class CdpEngine {
         }
         collectCss(document);
 
+        const rawHits = [];
+        const hitNodes = new Set();
+
         function walk(node) {
-          if (matches.length >= 25) return;
+          if (rawHits.length >= 250) return;
           if (!node || node.nodeType !== Node.ELEMENT_NODE) return;
           if (node.id === '__cthru_overlay_host__') return;
           const tag = node.tagName;
@@ -1120,31 +1127,36 @@ export class CdpEngine {
           const style = window.getComputedStyle(node);
           if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return;
 
-          const isCandidate = cssSet.has(node)
+          const roleAttr = (node.getAttribute('role') || '').toLowerCase();
+          const isInteractive = INTERACTIVE_TAGS.has(tag) || INTERACTIVE_ROLES.has(roleAttr) || node.hasAttribute('onclick');
+          const isCssHit = cssSet.has(node);
+          const isCandidate = isCssHit
             || CANDIDATE_TAGS.has(tag)
-            || node.hasAttribute('role')
+            || Boolean(roleAttr)
             || node.hasAttribute('aria-label');
 
           if (isCandidate) {
             const r = node.getBoundingClientRect();
             if (r.width > 0 || r.height > 0) {
               const label = (node.getAttribute('aria-label') || node.getAttribute('placeholder') || node.innerText || '').trim();
-              const role = (node.getAttribute('role') || tag).toLowerCase();
-              const hit = cssSet.has(node)
-                || (q && label.toLowerCase().includes(q))
+              const labelLow = label.toLowerCase();
+              const role = roleAttr || tag.toLowerCase();
+              const hit = isCssHit
+                || (q && labelLow.includes(q))
                 || (q && role === q);
               if (hit) {
-                const ref = __cthruAssignRef(node);
-                const sensitive = __cthruIsSensitive(node);
-                matches.push({
-                  ref,
+                hitNodes.add(node);
+                rawHits.push({
+                  node,
+                  isCssHit,
+                  isInteractive,
+                  exact: Boolean(q && (labelLow === q || role === q)),
                   tag: tag.toLowerCase(),
                   role,
-                  sensitive,
-                  label: sensitive ? '[SENSITIVE FIELD]' : label.replace(/\\s+/g, ' ').slice(0, 120),
+                  label,
+                  area: Math.max(1, r.width * r.height),
                   rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
                 });
-                if (matches.length >= 25) return;
               }
             }
           }
@@ -1153,45 +1165,56 @@ export class CdpEngine {
             collectCss(node.shadowRoot);
             for (const sChild of node.shadowRoot.children) {
               walk(sChild);
-              if (matches.length >= 25) return;
+              if (rawHits.length >= 250) return;
             }
           }
           for (const child of node.children) {
             walk(child);
-            if (matches.length >= 25) return;
+            if (rawHits.length >= 250) return;
           }
         }
 
         if (document.body) walk(document.body);
+
+        // Drop non-interactive wrapper ancestors whose match comes from a matching descendant,
+        // and drop non-interactive child spans nested inside an already-matched interactive control.
+        const filtered = rawHits.filter((item) => {
+          if (item.isCssHit) return true;
+          if (!item.isInteractive) {
+            for (const other of rawHits) {
+              if (other === item) continue;
+              if (item.node.contains(other.node)) return false;
+              if (other.isInteractive && other.node.contains(item.node)) return false;
+            }
+          }
+          return true;
+        });
+
+        // Rank: interactive + exact first, then interactive, then exact, then smallest bounding box.
+        filtered.sort((a, b) => {
+          const score = (x) => (x.isInteractive ? 4 : 0) + (x.exact ? 2 : 0) + (x.isCssHit ? 1 : 0);
+          const ds = score(b) - score(a);
+          if (ds !== 0) return ds;
+          if (a.area !== b.area) return a.area - b.area;
+          return a.label.length - b.label.length;
+        });
+
+        const matches = filtered.slice(0, 25).map((item) => {
+          const ref = __cthruAssignRef(item.node);
+          const sensitive = __cthruIsSensitive(item.node);
+          return {
+            ref,
+            tag: item.tag,
+            role: item.role,
+            sensitive,
+            label: sensitive ? '[SENSITIVE FIELD]' : item.label.replace(/\\s+/g, ' ').slice(0, 120),
+            rect: item.rect,
+          };
+        });
+
         return { url: location.href, matches };
       })()`
     );
-    if (data?.is_pdf && data.url) {
-      try {
-        const pdf = await extractPdfTextFromUrl(data.url);
-        return {
-          url: scrubUrl(data.url),
-          title: data.title,
-          viewport: data.viewport,
-          ref_count: 0,
-          truncated: pdf.truncated,
-          is_pdf: true,
-          page_count: pdf.page_count,
-          text: pdf.text,
-        };
-      } catch (err) {
-        return {
-          url: scrubUrl(data.url),
-          title: data.title,
-          viewport: data.viewport,
-          ref_count: 0,
-          truncated: false,
-          is_pdf: true,
-          text: `[PDF text extraction failed: ${err?.message || String(err)}]`,
-        };
-      }
-    }
-
     let cache = this.refCache.get(tabId);
     if (!cache) {
       cache = new Map();
@@ -1199,26 +1222,6 @@ export class CdpEngine {
     }
     for (const m of res.matches || []) {
       cache.set(m.ref, m);
-    }
-    if (res?.is_pdf && res.url) {
-      try {
-        const pdf = await extractPdfTextFromUrl(res.url);
-        return {
-          url: scrubUrl(res.url),
-          title: res.title,
-          is_pdf: true,
-          page_count: pdf.page_count,
-          truncated: pdf.truncated,
-          text: pdf.text,
-        };
-      } catch (err) {
-        return {
-          url: scrubUrl(res.url),
-          title: res.title,
-          is_pdf: true,
-          text: `[PDF text extraction failed: ${err?.message || String(err)}]`,
-        };
-      }
     }
     return { ...res, url: scrubUrl(res.url) };
   }

@@ -254,7 +254,21 @@ def _scrub_kv_string(raw: str) -> tuple[str, bool]:
             or _SID_KEY_RE.search(kl) is not None
             or any(
                 s in kl
-                for s in ("token", "secret", "password", "apikey", "api_key", "api-key", "auth", "session")
+                for s in (
+                    "token",
+                    "secret",
+                    "password",
+                    "apikey",
+                    "api_key",
+                    "api-key",
+                    "oauth",
+                    "auth_key",
+                    "auth-key",
+                    "auth_code",
+                    "auth-code",
+                    "authorization",
+                    "session",
+                )
             )
         ):
             redacted.append((k, "[REDACTED]"))
