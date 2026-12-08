@@ -162,7 +162,7 @@
         pointer-events: none !important;
       }
       .ct-root.shot-hidden .ct-border,
-      .ct-root.shot-hidden .ct-sparkle {
+      .ct-root.shot-hidden .ct-mark {
         animation-play-state: paused !important;
       }
       .ct-sr-only {
@@ -197,7 +197,7 @@
         50% { box-shadow: inset 0 0 42px 6px var(--ct-glow); }
       }
 
-      /* Top-center docked working notch ("Claude is working here") */
+      /* Top-center docked working notch ("Agent is working here") */
       .ct-notch {
         position: fixed;
         top: 0;
@@ -224,15 +224,18 @@
         opacity: 1;
         visibility: visible;
       }
-      .ct-sparkle {
-        width: 14px;
-        height: 14px;
+      .ct-mark {
+        width: 15px;
+        height: 15px;
         flex-shrink: 0;
-        animation: ctSpin 6s linear infinite;
+        overflow: visible;
       }
-      @keyframes ctSpin {
-        from { transform: rotate(0deg); }
-        to { transform: rotate(360deg); }
+      .ct-mark-pane {
+        animation: ctPanePulse 1.8s ease-in-out infinite;
+      }
+      @keyframes ctPanePulse {
+        0%, 100% { fill-opacity: 0.14; stroke-opacity: 0.6; }
+        50% { fill-opacity: 0.34; stroke-opacity: 1; }
       }
       .ct-stop-btn {
         pointer-events: none;
@@ -398,7 +401,7 @@
       }
 
       @media (prefers-reduced-motion: reduce) {
-        .ct-border.active, .ct-sparkle { animation: none !important; }
+        .ct-border.active, .ct-mark-pane { animation: none !important; }
         .ct-cursor, .ct-highlight, .ct-notch { transition-duration: 60ms !important; }
         .ct-cursor-arrow, .ct-cursor-arrow path { transition: none !important; }
       }
@@ -417,31 +420,33 @@
     highlightEl.className = "ct-highlight";
     rootEl.appendChild(highlightEl);
 
-    // Top-center notch ("Claude is working here" + Stop button)
+    // Top-center notch ("Agent is working here" + Stop button)
     const svgNS = "http://www.w3.org/2000/svg";
     notchEl = document.createElement("div");
     notchEl.className = "ct-notch";
 
-    const sparkleSvg = document.createElementNS(svgNS, "svg");
-    sparkleSvg.setAttribute("class", "ct-sparkle");
-    sparkleSvg.setAttribute("viewBox", "0 0 24 24");
-    sparkleSvg.setAttribute("fill", "none");
-    sparkleSvg.setAttribute("stroke", "#FFFFFF");
-    sparkleSvg.setAttribute("stroke-width", "2.1");
-    sparkleSvg.setAttribute("stroke-linecap", "round");
-    for (const [x1, y1, x2, y2] of [
-      [12, 3, 12, 21],
-      [3, 12, 21, 12],
-      [5.6, 5.6, 18.4, 18.4],
-      [18.4, 5.6, 5.6, 18.4],
-    ]) {
-      const ln = document.createElementNS(svgNS, "line");
-      ln.setAttribute("x1", String(x1));
-      ln.setAttribute("y1", String(y1));
-      ln.setAttribute("x2", String(x2));
-      ln.setAttribute("y2", String(y2));
-      sparkleSvg.appendChild(ln);
-    }
+    // C-Thru Pane mark (C frame + see-through pane + cursor), white on the agent-colored pill.
+    const markSvg = document.createElementNS(svgNS, "svg");
+    markSvg.setAttribute("class", "ct-mark");
+    markSvg.setAttribute("viewBox", "2.5 2.5 11 11");
+    markSvg.setAttribute("fill", "none");
+    markSvg.setAttribute("aria-hidden", "true");
+    const mkEl = (tag, attrs) => {
+      const el = document.createElementNS(svgNS, tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      return el;
+    };
+    markSvg.append(
+      mkEl("path", {
+        d: "M 9.2 4.4 H 5.4 C 4.3 4.4 3.5 5.2 3.5 6.3 V 9.7 C 3.5 10.8 4.3 11.6 5.4 11.6 H 9.2",
+        stroke: "#FFFFFF", "stroke-width": "1.6", "stroke-linecap": "round", "stroke-linejoin": "round",
+      }),
+      mkEl("rect", {
+        class: "ct-mark-pane", x: "6.5", y: "3.3", width: "6.3", height: "9.4", rx: "1.8",
+        fill: "#FFFFFF", "fill-opacity": "0.2", stroke: "#FFFFFF", "stroke-opacity": "0.8", "stroke-width": "0.9",
+      }),
+      mkEl("path", { d: "M 8.6 6.7 L 8.6 11.6 L 10.1 10.2 L 12.1 10.2 Z", fill: "#FFFFFF" })
+    );
 
     notchTextEl = document.createElement("span");
     notchTextEl.textContent = "Agent is working here";
@@ -457,7 +462,7 @@
       clearOverlay();
     });
 
-    notchEl.append(sparkleSvg, notchTextEl, stopBtn);
+    notchEl.append(markSvg, notchTextEl, stopBtn);
     rootEl.appendChild(notchEl);
 
     // Cursor: click ring + agent-colored arrow + action speech tag
