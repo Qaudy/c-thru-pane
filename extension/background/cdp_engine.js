@@ -152,12 +152,15 @@ export class CdpEngine {
       }
     });
 
-    chrome.debugger.onDetach.addListener((source) => {
+    chrome.debugger.onDetach.addListener((source, reason) => {
       if (source.tabId !== undefined) {
         const tabId = source.tabId;
+        console.debug("[C-Thru] debugger onDetach", { tabId, reason });
         this.isolatedWorlds.delete(tabId);
-        if (this.attachedTabs.delete(tabId)) {
-          this.detachTab(tabId).catch(() => {});
+        // Chrome has already detached the old session — NEVER call detachTab() here,
+        // or a delayed onDetach from a prior session will detach a newly re-attached session.
+        if (this.attachedTabs.delete(tabId) && !this.attachingPromises.has(tabId)) {
+          this._restoreAutoDiscardable(tabId).catch(() => {});
         }
       }
     });
@@ -459,9 +462,17 @@ export class CdpEngine {
   async send(tabId, method, params = {}) {
     await this.checkOperation(tabId);
     this.operations.get(tabId)?.check();
-    const res = await chrome.debugger.sendCommand({ tabId }, method, params);
-    this.operations.get(tabId)?.check();
-    return res;
+    try {
+      const res = await chrome.debugger.sendCommand({ tabId }, method, params);
+      this.operations.get(tabId)?.check();
+      return res;
+    } catch (err) {
+      if (/Debugger is not attached|Detached while handling command/i.test(String(err?.message || err || ""))) {
+        this.attachedTabs.delete(tabId);
+        this.isolatedWorlds.delete(tabId);
+      }
+      throw err;
+    }
   }
 
   async _restoreAutoDiscardable(tabId) {
@@ -587,9 +598,8 @@ export class CdpEngine {
     const awaitPromise = Boolean(options.awaitPromise);
     const world = options.world === "main" ? "main" : "isolated";
 
-    await this.ensureAttached(tabId);
-
     if (world === "main") {
+      await this.ensureAttached(tabId);
       const res = await this.send(tabId, "Runtime.evaluate", {
         expression,
         returnByValue: true,
@@ -605,8 +615,9 @@ export class CdpEngine {
       return res.result?.value;
     }
 
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
+        await this.ensureAttached(tabId);
         const contextId = await this.ensureIsolatedWorld(tabId);
         const res = await this.send(tabId, "Runtime.evaluate", {
           expression,
@@ -624,12 +635,12 @@ export class CdpEngine {
         return res.result?.value;
       } catch (err) {
         const msg = String(err?.message || err || "");
-        if (attempt === 0 && (isStaleContextError(err) || /Detached while handling command/i.test(msg))) {
+        const isDetach = /Detached while handling command|Debugger is not attached/i.test(msg);
+        if (attempt < 2 && (isStaleContextError(err) || isDetach)) {
           this.isolatedWorlds.delete(tabId);
-          if (/Detached while handling command/i.test(msg)) {
+          if (isDetach) {
             this.attachedTabs.delete(tabId);
-            await withAbort(new Promise((r) => setTimeout(r, 200)), this.operations.get(tabId)?.signal);
-            await this.ensureAttached(tabId);
+            await withAbort(new Promise((r) => setTimeout(r, 150 * (attempt + 1))), this.operations.get(tabId)?.signal);
           }
           continue;
         }
