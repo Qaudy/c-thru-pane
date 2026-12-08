@@ -346,3 +346,60 @@ def test_update_dry_run_checkout_and_tool_modes(monkeypatch, capsys) -> None:
     # Rejects non-HTTPS repo URLs
     rc3 = cli.main(["update", "--dry-run", "--repo-url", "file:///tmp/evil"])
     assert rc3 == 1
+
+
+def test_update_only_shows_extension_reload_when_extension_changed(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    import c_thru_pane
+
+    fake_ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **kw: fake_ok)
+
+    # 1. Git checkout: extension/ unchanged -> no reload prompt
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    monkeypatch.setattr(cli, "_detect_project_root", lambda: repo)
+    monkeypatch.setattr(cli, "_detect_uv_binary", lambda: None)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/git" if name == "git" else None)
+    heads = iter(["aaa111", "bbb222"])
+    monkeypatch.setattr(cli, "_git_rev_head", lambda *_a: next(heads))
+    monkeypatch.setattr(cli, "_git_extension_changed", lambda *_a: False)
+
+    assert cli.main(["update", "--no-restart"]) == 0
+    out_no_ext = capsys.readouterr().out
+    assert "C-Thru Hub updated." in out_no_ext
+    assert "Reload" not in out_no_ext
+
+    # 2. Git checkout: extension/ changed -> shows reload prompt
+    heads2 = iter(["aaa111", "ccc333"])
+    monkeypatch.setattr(cli, "_git_rev_head", lambda *_a: next(heads2))
+    monkeypatch.setattr(cli, "_git_extension_changed", lambda *_a: True)
+
+    assert cli.main(["update", "--no-restart"]) == 0
+    out_git_ext = capsys.readouterr().out
+    assert "Extension files changed" in out_git_ext
+    assert "Reload" in out_git_ext
+
+    # 3. uv tool mode: __extension_version__ unchanged -> no reload prompt
+    monkeypatch.setattr(cli, "_detect_project_root", lambda: None)
+    monkeypatch.setattr(cli, "_detect_uv_binary", lambda: "/usr/local/bin/uv")
+    monkeypatch.setattr(cli, "_read_installed_extension_version", lambda: c_thru_pane.__extension_version__)
+
+    assert cli.main(["update", "--no-restart"]) == 0
+    out_tool_same = capsys.readouterr().out
+    assert "C-Thru Hub updated." in out_tool_same
+    assert "Reload" not in out_tool_same
+    assert "c-thru-extension.zip" not in out_tool_same
+
+    # 4. uv tool mode: __extension_version__ bumped -> shows download + reload prompt
+    monkeypatch.setattr(cli, "_read_installed_extension_version", lambda: "9.9.9")
+
+    assert cli.main(["update", "--no-restart"]) == 0
+    out_tool_new = capsys.readouterr().out
+    assert f"({c_thru_pane.__extension_version__} -> 9.9.9)" in out_tool_new
+    assert "c-thru-extension.zip" in out_tool_new
+    assert "Reload" in out_tool_new

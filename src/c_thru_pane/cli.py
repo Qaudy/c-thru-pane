@@ -500,7 +500,64 @@ def _check_systemd_linger() -> bool:
 DEFAULT_UPDATE_REPO_URL = "git+https://github.com/Qaudy/c-thru-pane.git"
 
 
+def _git_rev_head(git_bin: str, project_root: Path) -> str | None:
+    try:
+        proc = subprocess.run(
+            [git_bin, "-C", str(project_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            rev = proc.stdout.strip()
+            return rev or None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _git_extension_changed(
+    git_bin: str,
+    project_root: Path,
+    old_head: str | None,
+    new_head: str | None,
+) -> bool:
+    if not old_head or not new_head or old_head == new_head:
+        return False
+    try:
+        proc = subprocess.run(
+            [git_bin, "-C", str(project_root), "diff", "--name-only", old_head, new_head, "--", "extension/"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _read_installed_extension_version() -> str | None:
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", "import c_thru_pane; print(getattr(c_thru_pane, '__extension_version__', ''))"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            ver = proc.stdout.strip()
+            return ver or None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def _cmd_update(args: argparse.Namespace) -> int:
+    from . import __extension_version__
+
     repo_url = str(getattr(args, "repo_url", None) or DEFAULT_UPDATE_REPO_URL).strip()
     if not (repo_url.startswith("https://") or repo_url.startswith("git+https://")):
         print("Error: --repo-url must start with https:// or git+https://", file=sys.stderr)
@@ -509,9 +566,11 @@ def _cmd_update(args: argparse.Namespace) -> int:
     uv_bin = _detect_uv_binary()
     project_root = _detect_project_root()
     is_git_checkout = project_root is not None and (project_root / ".git").exists()
+    use_git_mode = is_git_checkout and not getattr(args, "force_tool", False)
 
+    git_bin: str | None = None
     commands: list[list[str]] = []
-    if is_git_checkout and not getattr(args, "force_tool", False):
+    if use_git_mode:
         git_bin = shutil.which("git")
         if not git_bin:
             print("Error: git not found on PATH.", file=sys.stderr)
@@ -531,12 +590,23 @@ def _cmd_update(args: argparse.Namespace) -> int:
             print(f"  {' '.join(cmd)}")
         return 0
 
+    old_head = _git_rev_head(git_bin, project_root) if (use_git_mode and git_bin and project_root) else None
+    old_ext_ver = __extension_version__
+
     for cmd in commands:
         print(f"Running: {' '.join(cmd)}")
         proc = subprocess.run(cmd, check=False)
         if proc.returncode != 0:
             print(f"Update step failed with exit code {proc.returncode}.", file=sys.stderr)
             return proc.returncode
+
+    if use_git_mode and git_bin and project_root:
+        new_head = _git_rev_head(git_bin, project_root)
+        extension_updated = _git_extension_changed(git_bin, project_root, old_head, new_head)
+        new_ext_ver = None
+    else:
+        new_ext_ver = _read_installed_extension_version()
+        extension_updated = bool(old_ext_ver and new_ext_ver and new_ext_ver != old_ext_ver)
 
     if sys.platform.startswith("linux") and not getattr(args, "no_restart", False):
         systemctl_bin = shutil.which("systemctl")
@@ -558,9 +628,15 @@ def _cmd_update(args: argparse.Namespace) -> int:
                     print("Warning: failed to restart c-thru-pane.service — run: systemctl --user restart c-thru-pane", file=sys.stderr)
 
     print("\nC-Thru Hub updated.")
-    print("If a new extension version was released, download c-thru-extension.zip from:")
-    print("  https://github.com/Qaudy/c-thru-pane/releases")
-    print("and click Reload in chrome://extensions.")
+    if extension_updated:
+        if use_git_mode:
+            print("Extension files changed — click Reload on C-Thru in chrome://extensions.")
+        else:
+            print(
+                f"Extension updated ({old_ext_ver} -> {new_ext_ver}) — download c-thru-extension.zip from:"
+            )
+            print("  https://github.com/Qaudy/c-thru-pane/releases")
+            print("and click Reload in chrome://extensions.")
     return 0
 
 
