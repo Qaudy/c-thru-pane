@@ -180,6 +180,22 @@
                   </svg>
                   <span id="modeBadge">Strict</span>
                 </button>
+
+                <span class="composer-divider" aria-hidden="true"></span>
+
+                <button
+                  id="modelPickerBtn"
+                  class="mode-text-btn model-picker-btn"
+                  type="button"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
+                  title="Select model for this agent"
+                >
+                  <span id="modelPickerLabel" class="model-picker-label">Default</span>
+                  <svg class="icon" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                  </svg>
+                </button>
               </div>
 
               <div class="composer-right">
@@ -310,40 +326,30 @@
               </div>
 
               <div class="field">
-                <span class="field-label">Safety Mode</span>
-                <div id="safetyModeGroup" class="mode-list" role="radiogroup" aria-label="Safety Mode">
-                  <button type="button" class="mode-option" data-mode="work_strict" role="radio" aria-checked="true">
-                    <span class="mode-radio" aria-hidden="true"></span>
-                    <span class="mode-option-body">
-                      <span class="mode-option-title">Work Strict</span>
-                      <span class="mode-option-desc">Prompt every click, type &amp; nav · JS eval off</span>
+                <div id="safetyModeGroup" class="choice-list" role="radiogroup" aria-label="Safety Mode">
+                  <button type="button" class="mode-option choice-row" data-mode="work_strict" role="radio" aria-checked="true">
+                    <span class="choice-body">
+                      <span class="choice-title">Work Strict</span>
+                      <span class="choice-desc">Prompt every click, type &amp; nav · JS eval off</span>
                     </span>
+                    <span class="mode-radio" aria-hidden="true"></span>
                   </button>
-                  <button type="button" class="mode-option" data-mode="home_balanced" role="radio" aria-checked="false">
-                    <span class="mode-radio" aria-hidden="true"></span>
-                    <span class="mode-option-body">
-                      <span class="mode-option-title">Home Balanced</span>
-                      <span class="mode-option-desc">Prompt once per site · JS eval &amp; cross-origin ask</span>
+                  <button type="button" class="mode-option choice-row" data-mode="home_balanced" role="radio" aria-checked="false">
+                    <span class="choice-body">
+                      <span class="choice-title">Home Balanced</span>
+                      <span class="choice-desc">Prompt once per site · JS eval &amp; cross-origin ask</span>
                     </span>
+                    <span class="mode-radio" aria-hidden="true"></span>
                   </button>
-                  <button type="button" class="mode-option" data-mode="read_only" role="radio" aria-checked="false">
-                    <span class="mode-radio" aria-hidden="true"></span>
-                    <span class="mode-option-body">
-                      <span class="mode-option-title">Read-Only</span>
-                      <span class="mode-option-desc">Inspect &amp; read only · clicks &amp; typing blocked</span>
+                  <button type="button" class="mode-option choice-row" data-mode="read_only" role="radio" aria-checked="false">
+                    <span class="choice-body">
+                      <span class="choice-title">Read-Only</span>
+                      <span class="choice-desc">Inspect &amp; read only · clicks &amp; typing blocked</span>
                     </span>
+                    <span class="mode-radio" aria-hidden="true"></span>
                   </button>
                 </div>
               </div>
-
-              <label class="field">
-                <span class="field-label-row">
-                  <span class="field-label">Extra Blocked Domains</span>
-                  <button id="saveBlockedBtn" class="text-action-btn save-inline-btn hidden" type="button">Save list</button>
-                </span>
-                <textarea id="blockedDomainsInput" rows="3" placeholder="mybank.com&#10;admin.company.internal"></textarea>
-                <small class="hint">One per line. Browser internals and password managers are always blocked.</small>
-              </label>
 
               <div class="sub-block">
                 <div class="sub-block-head">
@@ -352,41 +358,42 @@
                 </div>
                 <div id="approvedDomainsList" class="domain-chips"></div>
               </div>
-            </section>
 
-            <section class="flat-section">
-              <div class="section-head">
-                <h2 class="section-title">Chat History</h2>
-                <span id="chatScopeSavedToast" class="saved-toast hidden" role="status" aria-live="polite">Saved</span>
-              </div>
-
-              <div class="field">
-                <span class="field-label">Hub Persistence Scope</span>
-                <div id="chatScopeGroup" class="mode-list" role="radiogroup" aria-label="Chat History Scope">
-                  <button type="button" class="mode-option" data-scope="device" role="radio" aria-checked="true">
-                    <span class="mode-radio" aria-hidden="true"></span>
-                    <span class="mode-option-body">
-                      <span class="mode-option-title">This browser only</span>
-                      <span class="mode-option-desc">Saved on Hub per device · keeps work &amp; home separate</span>
+              <details class="settings-disclosure">
+                <summary class="disclosure-summary">
+                  <span class="disclosure-title">Extra Blocked Domains</span>
+                  <svg class="icon disclosure-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                  </svg>
+                </summary>
+                <div class="disclosure-body">
+                  <label class="field">
+                    <span class="field-label-row">
+                      <span class="field-label">One domain per line</span>
+                      <button id="saveBlockedBtn" class="text-action-btn save-inline-btn hidden" type="button">Save list</button>
                     </span>
-                  </button>
-                  <button type="button" class="mode-option" data-scope="shared" role="radio" aria-checked="false">
-                    <span class="mode-radio" aria-hidden="true"></span>
-                    <span class="mode-option-body">
-                      <span class="mode-option-title">Shared across browsers</span>
-                      <span class="mode-option-desc">Saved on Hub per agent · same thread on opted-in devices</span>
-                    </span>
-                  </button>
+                    <textarea id="blockedDomainsInput" rows="3" placeholder="mybank.com&#10;admin.company.internal"></textarea>
+                    <small class="hint">Browser internals and password managers are always blocked.</small>
+                  </label>
                 </div>
-              </div>
+              </details>
             </section>
 
-            <section class="flat-section">
-              <div class="section-head">
-                <h2 class="section-title">Agent Colors</h2>
-                <span id="colorsSavedToast" class="saved-toast hidden" role="status" aria-live="polite">Saved</span>
-              </div>
-              <div id="agentColorsList" class="agent-colors-list" role="list"></div>
+            <section class="flat-section flat-section-compact">
+              <details class="settings-disclosure">
+                <summary class="disclosure-summary">
+                  <span class="disclosure-title">Agent Colors</span>
+                  <span class="disclosure-right">
+                    <span id="colorsSavedToast" class="saved-toast hidden" role="status" aria-live="polite">Saved</span>
+                    <svg class="icon disclosure-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </span>
+                </summary>
+                <div class="disclosure-body">
+                  <div id="agentColorsList" class="agent-colors-list" role="list"></div>
+                </div>
+              </details>
             </section>
           </form>
         </div>
@@ -432,6 +439,27 @@
           <span>New tab</span>
         </button>
       </div>
+    </div>
+
+    <!-- Floating Model Picker Popover (anchored above composer footer) -->
+    <div id="modelPickerPopover" class="agent-popover model-picker-popover hidden" role="menu" aria-label="Select model">
+      <div class="popover-header">
+        <span class="popover-header-left">
+          <span>Model</span>
+        </span>
+      </div>
+      <div id="modelPickerList" class="popover-list"></div>
+      <form id="customModelForm" class="model-custom-form">
+        <input
+          id="customModelInput"
+          class="model-custom-input"
+          type="text"
+          placeholder="Custom model ID..."
+          autocomplete="off"
+          spellcheck="false"
+        >
+        <button class="btn btn-sm btn-secondary" type="submit">Set</button>
+      </form>
     </div>
   </div>
 

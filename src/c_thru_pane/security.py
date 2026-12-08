@@ -136,12 +136,27 @@ def validate_profile_name(name: str) -> str:
     return name
 
 
+MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
+
+
 def validate_session_id(session_id: str | None) -> str | None:
     """Validate CLI session/conversation/thread ID to prevent flag injection."""
     if not session_id or not isinstance(session_id, str):
         return None
     clean = session_id.strip()
     if not SESSION_ID_RE.match(clean):
+        return None
+    return clean
+
+
+def validate_model_name(model: str | None) -> str | None:
+    """Validate optional user-selected model ID/alias to prevent CLI flag injection."""
+    if not model or not isinstance(model, str):
+        return None
+    clean = model.strip()
+    if not clean or clean.lower() == "default":
+        return None
+    if not MODEL_NAME_RE.match(clean):
         return None
     return clean
 

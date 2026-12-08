@@ -1022,3 +1022,34 @@ print(json.dumps({{"type": "text", "text": f"CLI fallback got: {{prompt.splitlin
     history = store.load_chat_history("work-chrome")["hermes"]
     # User message must only be persisted once across fallback
     assert [e["role"] for e in history] == ["user", "assistant"]
+
+
+def test_build_agent_argv_model_selection_and_flag_injection_rejection():
+    from c_thru_pane.security import validate_model_name
+
+    assert validate_model_name("sonnet") == "sonnet"
+    assert validate_model_name("anthropic/claude-sonnet-4") == "anthropic/claude-sonnet-4"
+    assert validate_model_name("default") is None
+    assert validate_model_name("") is None
+    assert validate_model_name("--dangerously-skip-permissions") is None
+    assert validate_model_name("gpt-5; rm -rf /") is None
+
+    claude_argv = build_agent_argv("claude", "/bin/claude", "hi", model="opus")
+    assert "--model" in claude_argv and claude_argv[claude_argv.index("--model") + 1] == "opus"
+
+    codex_argv = build_agent_argv("codex", "/bin/codex", "hi", model="gpt-5.4")
+    assert codex_argv[:4] == ["/bin/codex", "exec", "--model", "gpt-5.4"]
+
+    codex_resume = build_agent_argv("codex", "/bin/codex", "hi", session_id="thr_1", model="o3")
+    assert codex_resume[:6] == ["/bin/codex", "exec", "--model", "o3", "resume", "thr_1"]
+
+    agy_argv = build_agent_argv("antigravity", "/bin/agy", "hi", model="gemini-2.5-pro")
+    assert "--model" in agy_argv and agy_argv[agy_argv.index("--model") + 1] == "gemini-2.5-pro"
+
+    hermes_argv = build_agent_argv("hermes", "/bin/hermes", "hi", profile="ivy", model="anthropic/claude-sonnet-4")
+    assert "--model" in hermes_argv and hermes_argv[hermes_argv.index("--model") + 1] == "anthropic/claude-sonnet-4"
+
+    # Malicious model flag injection is silently dropped
+    evil_argv = build_agent_argv("claude", "/bin/claude", "hi", model="--evil")
+    assert "--model" not in evil_argv
+    assert "--evil" not in evil_argv

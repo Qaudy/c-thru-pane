@@ -39,6 +39,7 @@ from .security import (
     normalize_agent_id,
     scrub_url_secrets,
     validate_hermes_api_url,
+    validate_model_name,
     validate_profile_name,
     validate_session_id,
 )
@@ -306,12 +307,14 @@ def build_agent_argv(
     session_id: str | None = None,
     adapter: str | None = None,
     profile: str | None = None,
+    model: str | None = None,
 ) -> list[str]:
-    """Construct a safe argv list (never a shell string) with validated session IDs & Hermes profiles."""
+    """Construct a safe argv list (never a shell string) with validated session IDs, models & Hermes profiles."""
     eff_adapter = (adapter or normalize_agent_id(agent_id)).strip().lower()
     if eff_adapter not in CHAT_ADAPTERS:
         raise ValueError(f"Unsupported chat adapter '{eff_adapter}' for agent '{agent_id}'")
     safe_sid = validate_session_id(session_id)
+    safe_model = validate_model_name(model)
 
     if eff_adapter == "claude":
         argv = [
@@ -324,6 +327,8 @@ def build_agent_argv(
             "--allowedTools",
             "mcp__c-thru-pane__*",
         ]
+        if safe_model:
+            argv.extend(["--model", safe_model])
         if mcp_config_path is not None:
             argv.extend(["--strict-mcp-config", "--mcp-config", str(mcp_config_path)])
         if safe_sid:
@@ -332,15 +337,18 @@ def build_agent_argv(
 
     if eff_adapter == "antigravity":
         argv = [binary, "-p", prompt, "--output-format", "stream-json"]
+        if safe_model:
+            argv.extend(["--model", safe_model])
         if safe_sid:
             argv.extend(["--conversation", safe_sid])
         return argv
 
     if eff_adapter == "codex":
+        model_flags = ["--model", safe_model] if safe_model else []
         # Hub workspaces are not git repos; without this codex refuses to start.
         if safe_sid:
-            return [binary, "exec", "resume", safe_sid, "--json", "--skip-git-repo-check", "--", prompt]
-        return [binary, "exec", "--json", "--skip-git-repo-check", "--", prompt]
+            return [binary, "exec", *model_flags, "resume", safe_sid, "--json", "--skip-git-repo-check", "--", prompt]
+        return [binary, "exec", *model_flags, "--json", "--skip-git-repo-check", "--", prompt]
 
     if eff_adapter == "hermes":
         argv = [binary]
@@ -348,6 +356,8 @@ def build_agent_argv(
             safe_profile = validate_profile_name(profile)
             argv.extend(["-p", safe_profile])
         argv.extend(["chat", "--format", "stream-json", "--source", "cli", "--oneshot"])
+        if safe_model:
+            argv.extend(["--model", safe_model])
         if safe_sid:
             argv.extend(["--resume", safe_sid])
         argv.extend(["--query-file", "-"])
@@ -636,6 +646,7 @@ class AgentChatRunner:
         skey: tuple[str, str],
         existing_sid: str | None,
         allow_fallback: bool,
+        model: str | None = None,
     ) -> Any:
         raw_api_url = spec.api_url or self.hermes_api_url
         allow_remote = (
@@ -667,7 +678,7 @@ class AgentChatRunner:
             headers["X-Session-Id"] = safe_sid
 
         body = {
-            "model": spec.api_model or DEFAULT_HERMES_API_MODEL,
+            "model": validate_model_name(model) or spec.api_model or DEFAULT_HERMES_API_MODEL,
             "stream": True,
             "messages": [{"role": "user", "content": prompt}],
         }
@@ -955,6 +966,7 @@ class AgentChatRunner:
             }
         self.store.append_chat_entries(device_id, agent_id, [user_record], scope=scope)
 
+        selected_model = validate_model_name(payload.get("model"))
         if spec.adapter == "hermes" and eff_transport in {"api", "auto"}:
             api_result = await self._run_hermes_api_turn(
                 spec=spec,
@@ -967,6 +979,7 @@ class AgentChatRunner:
                 skey=skey,
                 existing_sid=existing_sid,
                 allow_fallback=(eff_transport == "auto"),
+                model=selected_model,
             )
             if api_result is not _FALLBACK_TO_CLI:
                 return api_result
@@ -998,6 +1011,7 @@ class AgentChatRunner:
             session_id=existing_sid,
             adapter=spec.adapter,
             profile=spec.profile,
+            model=selected_model,
         )
         try:
             argv = wrap_windows_cmd_shim(argv)

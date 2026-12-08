@@ -68,7 +68,161 @@ let lastAttachedTabIds = new Set();
 let popoverOpen = false;
 let popoverHighlightIndex = -1;
 let tabPickerOpen = false;
+let modelPickerOpen = false;
 let userScrolledUp = false;
+const selectedModelsByAgent = new Map(); // agentId -> model string (empty = default)
+
+const MODEL_PRESETS_BY_ADAPTER = {
+  claude: [
+    { id: "", label: "Default", sub: "CLI default" },
+    { id: "sonnet", label: "Sonnet", sub: "Fast & capable" },
+    { id: "opus", label: "Opus", sub: "Deep reasoning" },
+    { id: "haiku", label: "Haiku", sub: "Fastest" },
+  ],
+  codex: [
+    { id: "", label: "Default", sub: "CLI default" },
+    { id: "gpt-5.4", label: "gpt-5.4", sub: "Flagship" },
+    { id: "gpt-5.3-codex", label: "gpt-5.3-codex", sub: "Coding" },
+    { id: "o3", label: "o3", sub: "Reasoning" },
+  ],
+  antigravity: [
+    { id: "", label: "Default", sub: "CLI default" },
+    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", sub: "Deep reasoning" },
+    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", sub: "Fast" },
+  ],
+  hermes: [
+    { id: "", label: "Default", sub: "Profile default" },
+    { id: "anthropic/claude-sonnet-4", label: "Claude Sonnet 4", sub: "Anthropic" },
+    { id: "openai/gpt-5.4", label: "GPT-5.4", sub: "OpenAI" },
+    { id: "nousresearch/hermes-4-70b", label: "Hermes 4 70B", sub: "Nous" },
+  ],
+};
+
+function getSelectedModel(agentId) {
+  return selectedModelsByAgent.get(agentId) || "";
+}
+
+function formatModelShortLabel(modelId) {
+  if (!modelId) return "Default";
+  const slash = modelId.lastIndexOf("/");
+  const base = slash >= 0 ? modelId.slice(slash + 1) : modelId;
+  return base.length > 18 ? `${base.slice(0, 17)}…` : base;
+}
+
+function updateModelPickerButton() {
+  const lbl = $("modelPickerLabel");
+  const btn = $("modelPickerBtn");
+  if (!lbl || !btn) return;
+  const cur = getSelectedModel(selectedAgent);
+  lbl.textContent = formatModelShortLabel(cur);
+  btn.title = cur ? `Model: ${cur}` : "Select model for this agent (Default)";
+}
+
+function setSelectedModel(agentId, modelId) {
+  const clean = String(modelId || "").trim();
+  if (clean && clean.toLowerCase() !== "default") {
+    selectedModelsByAgent.set(agentId, clean.slice(0, 128));
+  } else {
+    selectedModelsByAgent.delete(agentId);
+  }
+  const obj = {};
+  for (const [k, v] of selectedModelsByAgent.entries()) {
+    if (v) obj[k] = v;
+  }
+  chrome.storage.local.set({ cthru_agent_models: obj }).catch(() => {});
+  updateModelPickerButton();
+}
+
+function closeModelPickerPopover() {
+  const pop = $("modelPickerPopover");
+  const btn = $("modelPickerBtn");
+  if (!pop || !btn) return;
+  pop.classList.add("hidden");
+  btn.setAttribute("aria-expanded", "false");
+  modelPickerOpen = false;
+}
+
+function positionModelPickerPopover() {
+  const btn = $("modelPickerBtn");
+  const pop = $("modelPickerPopover");
+  if (!btn || !pop) return;
+  const rect = btn.getBoundingClientRect();
+  const popWidth = 244;
+  const left = Math.max(8, Math.min(rect.left, window.innerWidth - popWidth - 8));
+  const bottom = Math.max(8, window.innerHeight - rect.top + 8);
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = "auto";
+  pop.style.bottom = `${Math.round(bottom)}px`;
+}
+
+function openModelPickerPopover() {
+  const pop = $("modelPickerPopover");
+  const btn = $("modelPickerBtn");
+  const list = $("modelPickerList");
+  if (!pop || !btn || !list) return;
+  if (popoverOpen) closeAgentPopover();
+  if (tabPickerOpen) closeTabPickerPopover();
+
+  const meta = getAgentMeta(selectedAgent);
+  const adapter = meta.adapter || selectedAgent;
+  const presets = MODEL_PRESETS_BY_ADAPTER[adapter] || [{ id: "", label: "Default", sub: "Agent default" }];
+  const currentModel = getSelectedModel(selectedAgent);
+
+  list.replaceChildren();
+  const options = [...presets];
+  if (currentModel && !options.some((o) => o.id === currentModel)) {
+    options.push({ id: currentModel, label: currentModel, sub: "Custom" });
+  }
+
+  for (const opt of options) {
+    const isSelected = opt.id === currentModel;
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = `agent-option${isSelected ? " selected" : ""}`;
+    item.setAttribute("role", "menuitemradio");
+    item.setAttribute("aria-checked", String(isSelected));
+
+    const left = document.createElement("div");
+    left.className = "agent-option-left";
+    const textWrap = document.createElement("div");
+    textWrap.className = "agent-option-text";
+    const nameEl = document.createElement("span");
+    nameEl.className = "agent-option-name";
+    nameEl.textContent = opt.label;
+    textWrap.appendChild(nameEl);
+    if (opt.sub) {
+      const subEl = document.createElement("span");
+      subEl.className = "agent-option-sub";
+      subEl.textContent = opt.sub;
+      textWrap.appendChild(subEl);
+    }
+    left.appendChild(textWrap);
+
+    const right = document.createElement("div");
+    right.className = "agent-option-right";
+    if (isSelected) {
+      const chk = document.createElement("span");
+      chk.className = "agent-option-check";
+      chk.appendChild(createSvgIcon("check", 13));
+      right.appendChild(chk);
+    }
+
+    item.append(left, right);
+    item.addEventListener("click", () => {
+      setSelectedModel(selectedAgent, opt.id);
+      closeModelPickerPopover();
+    });
+    list.appendChild(item);
+  }
+
+  const customInput = $("customModelInput");
+  if (customInput) customInput.value = currentModel;
+
+  positionModelPickerPopover();
+  pop.classList.remove("hidden");
+  btn.setAttribute("aria-expanded", "true");
+  modelPickerOpen = true;
+}
 
 const IS_MAC =
   typeof navigator !== "undefined" &&
@@ -494,6 +648,7 @@ function updatePopoverHighlight(shouldScroll = true) {
 
 function openAgentPopover() {
   closeTabPickerPopover();
+  closeModelPickerPopover();
   const pop = $("agentPopover");
   const btn = $("agentSwitcherBtn");
   const agents = getAgentsList();
@@ -554,6 +709,7 @@ function updateChatComposerControls() {
   $("chatInput").placeholder = chatDisabled
     ? "Side-panel chat is disabled for this device on the Pi."
     : `Message ${meta.name}...`;
+  updateModelPickerButton();
 }
 
 function renderTopBar() {
@@ -1456,6 +1612,17 @@ function renderAgentColors() {
   }
 }
 
+const SAFETY_MODE_DESCS = {
+  work_strict: "Prompt every click, type & nav · JS eval off.",
+  home_balanced: "Prompt once per site · JS eval & cross-origin ask.",
+  read_only: "Inspect & read only · clicks & typing blocked.",
+};
+
+const CHAT_SCOPE_DESCS = {
+  device: "Saved on Hub per device · keeps work & home separate.",
+  shared: "Saved on Hub per agent · same thread on opted-in devices.",
+};
+
 function renderSafetyModeRadios(modeKey) {
   const group = $("safetyModeGroup");
   if (!group) return;
@@ -1464,6 +1631,10 @@ function renderSafetyModeRadios(modeKey) {
     btn.classList.toggle("selected", active);
     btn.setAttribute("aria-checked", String(active));
   });
+  const desc = $("safetyModeDesc");
+  if (desc) {
+    desc.textContent = SAFETY_MODE_DESCS[modeKey] || SAFETY_MODE_DESCS.work_strict;
+  }
 }
 
 function renderChatScopeRadios(scopeKey) {
@@ -1475,6 +1646,10 @@ function renderChatScopeRadios(scopeKey) {
     btn.classList.toggle("selected", active);
     btn.setAttribute("aria-checked", String(active));
   });
+  const desc = $("chatScopeDesc");
+  if (desc) {
+    desc.textContent = CHAT_SCOPE_DESCS[eff];
+  }
 }
 
 function renderSettings({ force = false } = {}) {
@@ -1760,7 +1935,7 @@ $("safetyModeGroup").querySelectorAll(".mode-option").forEach((btn) => {
   });
 });
 
-$("chatScopeGroup").querySelectorAll(".mode-option").forEach((btn) => {
+$("chatScopeGroup")?.querySelectorAll(".mode-option").forEach((btn) => {
   btn.addEventListener("click", async () => {
     const nextScope = btn.dataset.scope;
     if (!nextScope) return;
@@ -1820,12 +1995,25 @@ document.addEventListener("click", (e) => {
       closeTabPickerPopover();
     }
   }
+  if (modelPickerOpen) {
+    const modPop = $("modelPickerPopover");
+    const modBtn = $("modelPickerBtn");
+    if (modPop && modBtn && !modPop.contains(e.target) && !modBtn.contains(e.target)) {
+      closeModelPickerPopover();
+    }
+  }
 });
 
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
     e.preventDefault();
     toggleAgentPopover();
+    return;
+  }
+  if (modelPickerOpen && e.key === "Escape") {
+    e.preventDefault();
+    closeModelPickerPopover();
+    $("modelPickerBtn")?.focus();
     return;
   }
   if (tabPickerOpen && e.key === "Escape") {
@@ -1909,6 +2097,19 @@ $("newAttachedTabBtn")?.addEventListener("click", async () => {
   } else {
     showLocalError("");
   }
+});
+
+$("modelPickerBtn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  if (modelPickerOpen) closeModelPickerPopover();
+  else openModelPickerPopover();
+});
+
+$("customModelForm")?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const val = ($("customModelInput")?.value || "").trim();
+  setSelectedModel(selectedAgent, val);
+  closeModelPickerPopover();
 });
 
 $("pickElemBtn").addEventListener("click", async () => {
@@ -2005,11 +2206,13 @@ $("chatForm").addEventListener("submit", async (e) => {
   renderChat();
   updateChatComposerControls();
 
+  const chosenModel = getSelectedModel(agentForTurn);
   const payload = {
     type: "ui:chat_send",
     requestId,
     agentId: agentForTurn,
     message: text,
+    ...(chosenModel ? { model: chosenModel } : {}),
     pickedElement,
   };
   pickedElement = null;
@@ -2231,12 +2434,19 @@ renderChat();
 updateChatComposerControls();
 
 Promise.all([
-  chrome.storage.local.get(["cthru_selected_agent"]).catch(() => ({})),
+  chrome.storage.local.get(["cthru_selected_agent", "cthru_agent_models"]).catch(() => ({})),
   sendBg({ type: "ui:get_state" }).catch(() => null),
   sendBg({ type: "ui:get_chat_history" }).catch(() => null),
 ]).then(([savedUi, stateRes, histRes]) => {
   if (typeof savedUi?.cthru_selected_agent === "string" && savedUi.cthru_selected_agent) {
     selectedAgent = savedUi.cthru_selected_agent;
+  }
+  if (savedUi?.cthru_agent_models && typeof savedUi.cthru_agent_models === "object") {
+    for (const [aid, mod] of Object.entries(savedUi.cthru_agent_models)) {
+      if (typeof aid === "string" && typeof mod === "string" && mod.trim()) {
+        selectedModelsByAgent.set(aid, mod.trim().slice(0, 128));
+      }
+    }
   }
   if (histRes?.history && typeof histRes.history === "object") {
     for (const [aid, entries] of Object.entries(histRes.history)) {

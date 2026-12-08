@@ -16,30 +16,30 @@
   const IDLE_HOLD_MS = 2200;
   const SHOT_RESTORE_FAILSAFE_MS = 5000;
 
-  // --- Cursor motion tuning (Fitts's law + human wrist sweep) ---
-  const MOVE_MIN_MS = 140;
-  const MOVE_MAX_MS = 380;
-  const FITTS_A_MS = 80; // intercept
-  const FITTS_B_MS = 70; // slope per bit of difficulty
+  // --- Cursor motion tuning (snappy Fitts's law + crisp wrist sweep) ---
+  const MOVE_MIN_MS = 55;
+  const MOVE_MAX_MS = 145;
+  const FITTS_A_MS = 30; // intercept
+  const FITTS_B_MS = 28; // slope per bit of difficulty
   const FITTS_TARGET_W = 24; // effective target width in px
   const SNAP_DIST_PX = 0.5;
-  const BOW_RATIO = 0.1; // lateral bow up to 10% of distance...
-  const BOW_MAX_PX = 30; // ...capped at 30px
-  const OVERSHOOT_RATIO = 0.03; // ~3% overshoot...
-  const OVERSHOOT_MAX_PX = 4; // ...max 4px
+  const BOW_RATIO = 0.08; // subtle lateral bow up to 8% of distance...
+  const BOW_MAX_PX = 24; // ...capped at 24px
+  const OVERSHOOT_RATIO = 0.02; // ~2% overshoot...
+  const OVERSHOOT_MAX_PX = 3; // ...max 3px
   const MAIN_END = 0.8; // main move finishes at 80% of the timeline
   const CORR_START = 0.66; // correction runs 66% -> 100% (overlapping the main move)
-  const KEYFRAMES = 16;
-  const TILT_MAX_DEG = 9;
-  const TILT_VEL_SCALE = 1.1; // px/ms of sideways velocity that reaches ~76% of max tilt
+  const KEYFRAMES = 14;
+  const TILT_MAX_DEG = 8;
+  const TILT_VEL_SCALE = 1.3; // px/ms of sideways velocity that reaches ~76% of max tilt
   const EDGE_MARGIN_PX = 4;
-  const REST_X = 18;
-  const REST_FROM_BOTTOM = 35;
-  const RING_MS = 650;
-  const LABEL_HOLD_MS = 1000;
+  const REST_X = 20;
+  const REST_FROM_BOTTOM = 40;
+  const RING_MS = 360;
+  const LABEL_HOLD_MS = 850;
   // Label offsets relative to the arrow tip (the cursor's 0,0)
-  const LABEL_DX = 18;
-  const LABEL_DY = 26;
+  const LABEL_DX = 23;
+  const LABEL_DY = 33;
   const LABEL_MAX_W = 240;
 
   let host = null;
@@ -183,10 +183,10 @@
         position: fixed;
         inset: 0;
         pointer-events: none;
-        border: 2px solid var(--ct-color);
+        border: 2.5px solid var(--ct-color);
         box-shadow: inset 0 0 36px 4px var(--ct-glow);
         opacity: 0;
-        transition: opacity 320ms ease;
+        transition: opacity 90ms ease-out;
       }
       .ct-border.active {
         opacity: 1;
@@ -217,7 +217,7 @@
         opacity: 0;
         visibility: hidden;
         pointer-events: none;
-        transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease, visibility 200ms ease;
+        transition: transform 120ms cubic-bezier(0.22, 1, 0.36, 1), opacity 100ms ease, visibility 100ms ease;
       }
       .ct-notch.active {
         transform: translateX(-50%) translateY(0);
@@ -265,7 +265,7 @@
         background: var(--ct-tint);
         border-radius: 6px;
         opacity: 0;
-        transition: left 200ms cubic-bezier(0.22, 1, 0.36, 1), top 200ms cubic-bezier(0.22, 1, 0.36, 1), width 200ms cubic-bezier(0.22, 1, 0.36, 1), height 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+        transition: left 90ms cubic-bezier(0.22, 1, 0.36, 1), top 90ms cubic-bezier(0.22, 1, 0.36, 1), width 90ms cubic-bezier(0.22, 1, 0.36, 1), height 90ms cubic-bezier(0.22, 1, 0.36, 1), opacity 90ms ease;
       }
       .ct-highlight.active { opacity: 1; }
 
@@ -279,22 +279,22 @@
         pointer-events: none;
         opacity: 0;
         transform: translate3d(${REST_X}px, calc(100vh - ${REST_FROM_BOTTOM}px), 0);
-        transition: opacity 220ms ease;
+        transition: opacity 110ms ease;
         will-change: transform, opacity;
       }
       .ct-cursor.active { opacity: 1; }
       .ct-cursor-arrow {
         position: absolute;
-        /* The path tip (4, 2.5) in a 24-unit viewBox at 26px lands exactly on (0,0) */
-        left: -4.33px;
-        top: -2.71px;
-        width: 26px;
-        height: 26px;
+        /* The path tip (4, 2.5) in a 24-unit viewBox at 34px lands exactly on (0,0) */
+        left: -5.67px;
+        top: -3.54px;
+        width: 34px;
+        height: 34px;
         overflow: visible;
-        transform-origin: 4.33px 2.71px;
+        transform-origin: 5.67px 3.54px;
         scale: 1;
-        transition: scale 200ms cubic-bezier(0.22, 1, 0.36, 1), filter 200ms ease;
-        filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.52));
+        transition: scale 130ms cubic-bezier(0.22, 1, 0.36, 1), filter 130ms ease;
+        filter: drop-shadow(0 2px 7px rgba(0, 0, 0, 0.56));
       }
       .ct-cursor-arrow path {
         fill: var(--ct-color);
@@ -316,16 +316,16 @@
         fill-opacity: 0.55;
       }
 
-      /* Click ring: 40px circle centred on the tip, grown 22% -> 100% by WAAPI */
+      /* Click ring: 52px circle centred on the tip, grown 22% -> 100% by WAAPI */
       .ct-ring {
         position: absolute;
-        left: -20px;
-        top: -20px;
-        width: 40px;
-        height: 40px;
+        left: -26px;
+        top: -26px;
+        width: 52px;
+        height: 52px;
         border-radius: 50%;
-        border: 2px solid var(--ct-color);
-        box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.55);
+        border: 2.5px solid var(--ct-color);
+        box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.6);
         opacity: 0;
         transform: scale(0.22);
         pointer-events: none;

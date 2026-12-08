@@ -489,7 +489,7 @@ export class CdpEngine {
     await Promise.all(Array.from(ids, (id) => this.detachTab(id)));
   }
 
-  async notifyOverlay(tabId, payload, { timeoutMs = 600, cleanup = false } = {}) {
+  async notifyOverlay(tabId, payload, { timeoutMs = 180, cleanup = false } = {}) {
     const check = () => cleanup ? undefined : this.checkOperation(tabId);
     const sendWithTimeout = async () => {
       await check();
@@ -1612,7 +1612,7 @@ export class CdpEngine {
       clickCount: 1,
     });
 
-    const STEPS = 8;
+    const STEPS = 5;
     for (let i = 1; i <= STEPS; i++) {
       const t = i / STEPS;
       const ix = start.x + (end.x - start.x) * t;
@@ -1624,15 +1624,15 @@ export class CdpEngine {
         button: "left",
         buttons: 1,
       });
-      await this.notifyOverlay(tabId, {
+      this.notifyOverlay(tabId, {
         type: "overlay:action",
         agent: agentMeta,
         action: actionText,
         x: ix,
         y: iy,
         ripple: false,
-      });
-      await new Promise((r) => setTimeout(r, 25));
+      }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 10));
     }
 
     await this.send(tabId, "Input.dispatchMouseEvent", {
@@ -1688,12 +1688,12 @@ export class CdpEngine {
       );
     }
     const activeRect = await this._getActiveElementRect(tabId);
-    await this.notifyOverlay(tabId, {
+    this.notifyOverlay(tabId, {
       type: "overlay:action",
       agent: agentMeta,
       action: `Typing (${String(text).length} chars)`,
-      ...(activeRect ? { x: activeRect.cx, y: activeRect.cy, rect: activeRect, waitForArrive: true } : {}),
-    });
+      ...(activeRect ? { x: activeRect.cx, y: activeRect.cy, rect: activeRect } : {}),
+    }).catch(() => {});
     if (!allowSensitive) await this.assertSafeTarget(tabId, { checkActive: true }, strict);
     await this.send(tabId, "Input.insertText", { text: String(text || "") });
     if (press_enter) {
@@ -1773,12 +1773,12 @@ export class CdpEngine {
         throw new Error(STALE_REF_MSG(safeRef));
       }
       const info = await this.resolveRef(tabId, safeRef).catch(() => null);
-      await this.notifyOverlay(tabId, {
+      this.notifyOverlay(tabId, {
         type: "overlay:action",
         agent: agentMeta,
         action: `Scrolling to ${info?.label || safeRef}`,
-        ...(info?.rect ? { x: info.rect.cx, y: info.rect.cy, rect: info.rect, waitForArrive: true } : {}),
-      });
+        ...(info?.rect ? { x: info.rect.cx, y: info.rect.cy, rect: info.rect } : {}),
+      }).catch(() => {});
       return { ok: true, scrolled_to: safeRef };
     }
     // Strictly coerce and clamp numeric scroll amount (prevents JS injection!)
@@ -1796,14 +1796,13 @@ export class CdpEngine {
     ).catch(() => ({ w: 1280, h: 800, isPdf: false }));
     const sx = Math.round(vp.w * (direction === "left" ? 0.35 : direction === "right" ? 0.65 : 0.5));
     const sy = Math.round(vp.h * (direction === "up" ? 0.35 : direction === "down" ? 0.65 : 0.5));
-    await this.notifyOverlay(tabId, {
+    this.notifyOverlay(tabId, {
       type: "overlay:action",
       agent: agentMeta,
       action: `Scrolling ${direction}`,
       x: sx,
       y: sy,
-      waitForArrive: true,
-    });
+    }).catch(() => {});
     if (vp.isPdf) {
       await this.send(tabId, "Input.dispatchMouseEvent", {
         type: "mouseWheel",
@@ -1827,7 +1826,7 @@ export class CdpEngine {
     if (info.sensitive && !allowSensitive) {
       throw new Error("Blocked: target form field is a sensitive password/payment field.");
     }
-    await this.notifyOverlay(tabId, {
+    this.notifyOverlay(tabId, {
       type: "overlay:action",
       agent: agentMeta,
       action: `Updating ${info.label || ref}`,
@@ -1835,8 +1834,7 @@ export class CdpEngine {
       y: info.rect.cy,
       rect: info.rect,
       ripple: true,
-      waitForArrive: true,
-    });
+    }).catch(() => {});
     const safeRef = String(ref).replace(/[^a-zA-Z0-9_-]/g, "");
     const valJson = JSON.stringify(value);
     const result = await this._evalIsolated(

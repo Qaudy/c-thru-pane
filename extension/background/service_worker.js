@@ -1422,6 +1422,10 @@ async function handleRpcRequest(msg, originSocket) {
     });
     const preliminary = evaluate(currentUrl, {});
     if (preliminary.decision === "deny") throw new Error(preliminary.reason);
+    if (preliminary.decision === "allow" && tool !== "tabs_close" && !isBlankOrNewTabUrl(currentUrl)) {
+      // Show tab border & working notch immediately before CDP attach / sensitive-target probing
+      markOverlayBusy(tabId, agentMeta, `${agentMeta.name}: ${tool}`).catch(() => {});
+    }
 
     const inspect = async () => {
       if (!SENSITIVE_TARGET_TOOLS.has(tool)) return {};
@@ -1842,6 +1846,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           await tabGroups.attachTab(agentId, tab.id, agentMeta);
           await cdp.setTabOwner(tab.id, agentId, url);
         });
+        if (url && !isBlankOrNewTabUrl(url) && chrome.scripting?.executeScript) {
+          chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content/overlay.js"] }).catch(() => {});
+        }
         await pushStateToHub();
         await broadcastUiState();
         addAudit({
@@ -1909,6 +1916,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           await tabGroups.attachTab(agentId, active.id, agentMeta);
           await cdp.setTabOwner(active.id, agentId, url);
         });
+        if (url && !isBlankOrNewTabUrl(url) && chrome.scripting?.executeScript) {
+          chrome.scripting.executeScript({ target: { tabId: active.id }, files: ["content/overlay.js"] }).catch(() => {});
+        }
         await pushStateToHub();
         await broadcastUiState();
         addAudit({
@@ -2090,12 +2100,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           bgHist.splice(0, bgHist.length - MAX_CHAT_HISTORY_PER_AGENT);
         }
         scheduleChatHistoryPersist(true);
+        const rawModel = typeof msg.model === "string" ? msg.model.trim() : "";
         ws.send(
           JSON.stringify({
             type: "chat_send",
             request_id: msg.requestId,
             agent_id: chatAgentId,
             message: msg.message,
+            ...(rawModel ? { model: rawModel.slice(0, 128) } : {}),
             attached_tabs: await tabGroups.getAgentTabs(
               chatAgentId,
               state.settings.blockedDomains,
