@@ -346,7 +346,7 @@ def build_agent_argv(
         if profile:
             safe_profile = validate_profile_name(profile)
             argv.extend(["-p", safe_profile])
-        argv.extend(["chat", "--format", "stream-json", "--source", "cthru", "--oneshot"])
+        argv.extend(["chat", "--format", "stream-json", "--source", "cli", "--oneshot"])
         if safe_sid:
             argv.extend(["--resume", safe_sid])
         argv.extend(["--query-file", "-"])
