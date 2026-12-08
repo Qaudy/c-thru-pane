@@ -67,16 +67,16 @@ uv tool install --upgrade --from "git+https://github.com/Qaudy/c-thru-pane.git" 
 
 ### 1. Start the Hub and pair your browser
 
-On the Hub machine, start the Hub in one terminal (`cthru serve`), then generate a pairing token in a second terminal:
+On the Hub machine, start the Hub in one terminal (`cthru serve`), then generate a pairing token in a second terminal (pick any device name you like, e.g. `my-chrome`, `work-brave`, `mac-arc`, or `home-vivaldi`):
 
 ```sh
-cthru pair home-chrome --label "Home Chrome"
+cthru pair my-browser --label "My Browser"
 ```
 
 ### 2. Load the extension & connect (Local or Remote)
 
 1. Download and unzip `c-thru-extension.zip` from [GitHub Releases](https://github.com/Qaudy/c-thru-pane/releases).
-2. Open `chrome://extensions` (or `vivaldi://extensions`), enable **Developer mode**, click **Load unpacked**, and select the unzipped folder containing `manifest.json`.
+2. Open your browser's extensions page (`chrome://extensions`, `brave://extensions`, `vivaldi://extensions`, `edge://extensions`, or `arc://extensions`), enable **Developer mode**, click **Load unpacked**, and select the unzipped folder containing `manifest.json`.
 3. Open **C-Thru** from your browser's Extensions menu, click **Settings** (gear icon), and enter your **Hub WebSocket URL** based on where the Hub is running:
 
    **Option A — Local (same computer):**
@@ -95,7 +95,7 @@ cthru pair home-chrome --label "Home Chrome"
      Then click **Use localhost** (`ws://127.0.0.1:8765/ws`).
    - **Caddy / Nginx / Cloudflare Tunnel:** Proxy `https://your-host.example` → `http://127.0.0.1:8765` (with WebSocket upgrade enabled), then enter `wss://your-host.example/ws`.
 
-4. Enter `home-chrome` as the **Device Name**, paste the pairing token from Step 1 (keep it private), and click **Save & Connect**. Check that the extension says **Connected**.
+4. Enter the same **Device Name** you paired in Step 1 (e.g. `my-browser`), paste the pairing token (keep it private), and click **Save & Connect**. Check that the extension says **Connected**.
 
 > [!NOTE]
 > `ws://` is allowed **only** on loopback (`127.0.0.1`, `localhost`, `[::1]`). Any remote hostname requires `wss://`. Only port `8765` should ever be exposed; port `8766` stays strictly local.
@@ -110,7 +110,7 @@ cthru pair home-chrome --label "Home Chrome"
 
 ```bash
 cthru serve              # Start the Hub (WS gateway :8765 + local MCP :8766)
-cthru pair home-chrome   # Generate a one-time pairing token for a browser
+cthru pair my-browser    # Generate a one-time pairing token for a browser
 cthru doctor             # Diagnose Hub, config, service, tunnel, and Hermes API
 cthru status             # Show live connected browsers and attached tabs
 cthru agents             # List auto-discovered CLIs and Hermes profiles
@@ -132,10 +132,10 @@ cthru install-service    # Install a 24/7 systemd --user service on Linux / Pi
 C-Thru runs Codex in a separate folder for each paired browser and agent, not in the folder where you cloned C-Thru. If Codex's message mentions `--skip-git-repo-check`, it's checking for a Git repository. After the failed turn has created its folder, initialise Git **only in that existing C-Thru workspace**, on the Hub as the user who runs it. For the example browser pairing above and the standard Codex agent, run:
 
 ```bash
-git -C "$HOME/.config/c-thru-pane/workspaces/home-chrome/codex" init
+git -C "$HOME/.config/c-thru-pane/workspaces/my-browser/codex" init
 ```
 
-Replace `home-chrome` and `codex` with the exact device and agent IDs if you used different names. Use the actual config directory if you customised it. This creates local Git metadata only; it does not publish anything or change Codex trust settings. Try the chat again. If it still fails, keep the exact error and `codex --version`: a separate trust or policy message needs a different fix.
+Replace `my-browser` and `codex` with the exact device and agent IDs if you used different names. Use the actual config directory if you customised it. This creates local Git metadata only; it does not publish anything or change Codex trust settings. Try the chat again. If it still fails, keep the exact error and `codex --version`: a separate trust or policy message needs a different fix.
 
 ### Hermes still fails in CLI mode
 
