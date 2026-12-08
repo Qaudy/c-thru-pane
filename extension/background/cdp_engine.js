@@ -406,7 +406,17 @@ export class CdpEngine {
           const tab = await chrome.tabs.get(tabId);
           await check();
           controller.signal.throwIfAborted();
-          await chrome.debugger.attach({ tabId }, CDP_VERSION);
+          try {
+            await chrome.debugger.attach({ tabId }, CDP_VERSION);
+          } catch (attachErr) {
+            if (!/chrome-extension:\/\/ URL of different extension/i.test(String(attachErr?.message || attachErr))) {
+              throw attachErr;
+            }
+            await withAbort(new Promise((r) => setTimeout(r, 250)), controller.signal);
+            await check();
+            controller.signal.throwIfAborted();
+            await chrome.debugger.attach({ tabId }, CDP_VERSION);
+          }
           attached = true;
           await check();
           controller.signal.throwIfAborted();
@@ -613,8 +623,14 @@ export class CdpEngine {
         }
         return res.result?.value;
       } catch (err) {
-        if (attempt === 0 && isStaleContextError(err)) {
+        const msg = String(err?.message || err || "");
+        if (attempt === 0 && (isStaleContextError(err) || /Detached while handling command/i.test(msg))) {
           this.isolatedWorlds.delete(tabId);
+          if (/Detached while handling command/i.test(msg)) {
+            this.attachedTabs.delete(tabId);
+            await withAbort(new Promise((r) => setTimeout(r, 200)), this.operations.get(tabId)?.signal);
+            await this.ensureAttached(tabId);
+          }
           continue;
         }
         throw err;
@@ -892,7 +908,11 @@ export class CdpEngine {
             const label = getLabel(node, interactive, directText).replace(/\\s+/g, ' ').trim().slice(0, 120);
             const extras = [];
             if (tag === 'A' && node.href) {
-              const safeHref = String(node.href).replace(/([?&#](?:[^=&]*?(?:token|secret|password|apikey|api_key|auth|code|session)[^=&]*)=)[^&#]*/gi, '$1[REDACTED]');
+              // Mirrors SENSITIVE_QUERY_KEYS / SENSITIVE_QUERY_SUBSTRINGS in shared/policy.js
+              // (this runs in-page, so it can't import scrubUrl). Keep the two in sync.
+              const sensExact = /^(?:token|access_token|refresh_token|id_token|auth|authorization|api_key|api-key|apikey|key|secret|password|passwd|code|session|session_id|sid|jwt|sig|signature)$/i;
+              const sensSub = /token|secret|password|apikey|api_key|api-key|oauth|auth_key|auth-key|auth_code|auth-code|authorization|session|(?:^|[_-])sid$/i;
+              const safeHref = String(node.href).replace(/([?&#])([^=&#]*)=([^&#]*)/g, (m, sep, k) => (sensExact.test(k) || sensSub.test(k)) ? sep + k + '=[REDACTED]' : m);
               extras.push('href=' + safeHref.slice(0, 120));
             }
             if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
@@ -1106,8 +1126,9 @@ export class CdpEngine {
         ]);
         const CANDIDATE_TAGS = new Set(['A','BUTTON','INPUT','TEXTAREA','SELECT','H1','H2','H3','H4','LABEL','LI','DIV','SPAN','SUMMARY']);
 
+        const looksLikeCss = /[.#\[\]:>+~=*]/.test(raw);
         function collectCss(root) {
-          if (!raw) return;
+          if (!raw || !looksLikeCss) return;
           try {
             root.querySelectorAll(raw).forEach((el) => cssSet.add(el));
           } catch {}
@@ -1143,7 +1164,7 @@ export class CdpEngine {
               const role = roleAttr || tag.toLowerCase();
               const hit = isCssHit
                 || (q && labelLow.includes(q))
-                || (q && role === q);
+                || (q && Boolean(roleAttr) && roleAttr === q);
               if (hit) {
                 hitNodes.add(node);
                 rawHits.push({

@@ -12,6 +12,24 @@ import { appendBoundedStreamText, validateHubUrl } from "../shared/policy.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
+const APPROVAL_VERBS = {
+  tabs_create: "open a tab",
+  tabs_close: "close a tab",
+  navigate: "navigate",
+  click: "click on the page",
+  hover: "hover on the page",
+  drag: "drag on the page",
+  type_text: "type text",
+  press_key: "press a key",
+  scroll: "scroll the page",
+  form_input: "fill a form field",
+  javascript_eval: "run JavaScript",
+};
+
+function formatApprovalVerb(tool) {
+  return APPROVAL_VERBS[tool] || String(tool || "perform an action").replace(/_/g, " ");
+}
+
 const SHORT_MODE_LABELS = {
   work_strict: "Strict",
   home_balanced: "Balanced",
@@ -953,7 +971,7 @@ function renderApprovals() {
 
   const title = document.createElement("span");
   title.className = "approval-title";
-  title.textContent = `${item.agentName || agentMeta.name} wants to ${item.tool}`;
+  title.textContent = `${item.agentName || agentMeta.name} wants to ${formatApprovalVerb(item.tool)}`;
   titleWrap.append(dot, title);
   head.appendChild(titleWrap);
 
@@ -1001,17 +1019,22 @@ function renderApprovals() {
     const metaCol = document.createElement("div");
     metaCol.className = "approval-target-meta";
 
+    const rawTitle = (item.tabTitle || "").trim();
+    const rawUrl = (item.tabUrl || "").trim();
+    const isBlankTarget = rawUrl === "about:blank" || rawUrl === "chrome://newtab/" || rawUrl === "chrome://newtab";
+    const displayTitle = isBlankTarget ? "New Tab" : (rawTitle || "(untitled)");
+
     const tabTitleEl = document.createElement("div");
     tabTitleEl.className = "approval-target-title";
-    tabTitleEl.textContent = item.tabTitle || "(untitled)";
-    tabTitleEl.title = item.tabTitle || "";
+    tabTitleEl.textContent = displayTitle;
+    tabTitleEl.title = displayTitle;
     metaCol.appendChild(tabTitleEl);
 
-    if (item.tabUrl) {
+    if (rawUrl && !isBlankTarget && rawUrl !== displayTitle) {
       const tabUrlEl = document.createElement("div");
       tabUrlEl.className = "approval-target-url";
-      tabUrlEl.textContent = item.tabUrl;
-      tabUrlEl.title = item.tabUrl;
+      tabUrlEl.textContent = rawUrl;
+      tabUrlEl.title = rawUrl;
       metaCol.appendChild(tabUrlEl);
     }
 

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "C-Thru — Multi-Agent Browser Companion",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "See-through, security-first, non-blocking browser companion for Antigravity, Codex, Claude, and Hermes across Chrome, Vivaldi, and Chromium browsers.",
   "icons": {
     "16": "icons/icon16.png",

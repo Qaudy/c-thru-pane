@@ -7,7 +7,7 @@
 // - Falls back seamlessly to per-agent session opt-in sets on Vivaldi / Tab Stack builds.
 
 import { DEFAULT_AGENTS, buildDynamicAgentMeta } from "../shared/constants.js";
-import { checkUrlAllowed, scrubUrl } from "../shared/policy.js";
+import { checkUrlAllowed, isBlankOrNewTabUrl, scrubUrl } from "../shared/policy.js";
 
 const SESSION_TABS_KEY = "cthru_opted_in_tabs_v2";
 const SESSION_GROUPS_KEY = "cthru_owned_groups_v2";
@@ -187,11 +187,16 @@ export class TabGroupManager {
     if (pruned) await this._persistSession();
 
     return Array.from(byId.values()).filter((t) => this._ownerOf(t) === id).map((t) => {
-      const check = t.url ? checkUrlAllowed(t.url, extraBlockedDomains, { allowFileScheme: true }) : { allowed: false };
+      const blank = isBlankOrNewTabUrl(t.url);
+      const check = blank
+        ? { allowed: true }
+        : (t.url ? checkUrlAllowed(t.url, extraBlockedDomains, { allowFileScheme: true }) : { allowed: false });
+      const rawTitle = t.title || "";
+      const title = blank && (!rawTitle || rawTitle === "about:blank") ? "New Tab" : (rawTitle || "(untitled)");
       return {
         tab_id: t.id,
         window_id: t.windowId,
-        title: t.title || "(untitled)",
+        title,
         url: scrubUrl(t.url || ""),
         active: Boolean(t.active),
         blocked: !check.allowed,
