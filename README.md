@@ -1,6 +1,4 @@
-<p align="center">
-  <img src="docs/images/hero-banner.png" alt="C-Thru — Security-first multi-agent browser companion" width="100%" />
-</p>
+<h1 align="center">C-Thru</h1>
 
 <p align="center">
   <a href="https://github.com/Qaudy/c-thru-pane/releases"><img src="https://img.shields.io/badge/Version-0.4.1-111110?style=for-the-badge&labelColor=1A1A18" alt="Version 0.4.1"></a>
