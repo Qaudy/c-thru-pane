@@ -361,32 +361,19 @@ node tests/test_extension_policy.mjs
 
 ## Uninstall
 
-<details>
-<summary>Completely remove C-Thru from a machine</summary>
-
-**Linux / macOS:**
+**Linux, macOS, WSL2:**
 
 ```bash
-# Stop and remove systemd user service (Linux only)
-systemctl --user disable --now c-thru-pane 2>/dev/null || true
-rm -f ~/.config/systemd/user/c-thru-pane.service
-systemctl --user daemon-reload 2>/dev/null || true
-
-# Uninstall the global CLI and remove config, tokens, workspaces, and chat history
-uv tool uninstall c-thru-pane 2>/dev/null || true
-rm -rf ~/.config/c-thru-pane
+curl -LsSf https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/uninstall.sh | sh
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-uv tool uninstall c-thru-pane
-Remove-Item -Recurse -Force "$env:USERPROFILE\.config\c-thru-pane" -ErrorAction SilentlyContinue
+iex (irm https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/uninstall.ps1)
 ```
 
-Then remove the **C-Thru** extension from `chrome://extensions` (and delete the unzipped extension folder). If you ran `cthru wire`, remove the `c-thru-pane` MCP entry from your agent configs or restore the `.bak` files it created.
-
-</details>
+This stops and removes the `systemd --user` service (Linux), surgically removes only the `c-thru-pane` / `c_thru_pane` MCP entries from Claude/Codex/Hermes configs (leaving all other agent settings untouched), uninstalls `cthru`, and deletes `~/.config/c-thru-pane`. Finally, click **Remove** on **C-Thru** in `chrome://extensions` (and delete any cloned repo folder if you cloned it manually).
 
 ---
 
