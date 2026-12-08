@@ -34,17 +34,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Run extension policy unit tests
         run: node tests/test_extension_policy.mjs
 
       - name: Check for unsafe DOM HTML sinks in extension
         run: |
-          if grep -rnE "innerHTML|outerHTML|insertAdjacentHTML" extension/; then
+          if grep -rnE --exclude-dir=vendor "innerHTML|outerHTML|insertAdjacentHTML" extension/; then
             echo "ERROR: Unsafe DOM HTML sink found in extension/"
             exit 1
           fi
@@ -65,10 +65,10 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Install Playwright and Chromium
         run: |

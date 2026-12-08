@@ -2,6 +2,18 @@
 // Statically imports the PDF.js worker module and attaches it to globalThis.pdfjsWorker so
 // PDF.js runs cleanly inside Chrome MV3 Service Workers (no Worker constructor, no dynamic import()).
 
+if (typeof Promise.withResolvers !== "function") {
+  Promise.withResolvers = function withResolvers() {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+}
+
 import * as pdfjsWorker from "../vendor/pdfjs/pdf.worker.min.mjs";
 import * as pdfjsLib from "../vendor/pdfjs/pdf.min.mjs";
 
