@@ -24,15 +24,30 @@ Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom pr
 
 ### 1. Install C-Thru
 
-On the computer where your agent runs, make sure [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Git](https://git-scm.com/install/) are installed. Start your agent once in a terminal to check it is signed in.
+On the computer where your agent runs, make sure [Git](https://git-scm.com/install/) is installed and start your agent once in a terminal to check it is signed in.
 
-Run this **from any folder**:
+Run this **from any folder** (automatically installs `uv` if needed, installs `cthru`, and adds it to your `PATH`):
 
 ```sh
-uv tool install --from "git+https://github.com/Qaudy/c-thru-pane.git@2fca53c99970f81ddcad42b5ee96e6183d080531" c-thru-pane
+# macOS / Linux
+curl -LsSf https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/install.sh | sh
 ```
 
-This pins the Hub to the revision that includes the Hermes session-source fix. If `cthru` isn't recognised, run `uv tool update-shell` and open a new terminal. You only need uv for installation; you don't need `uv run` to use C-Thru.
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/install.ps1 | iex"
+```
+
+<details>
+<summary>Or install directly with <code>uv</code></summary>
+
+```sh
+uv tool install --upgrade --from "git+https://github.com/Qaudy/c-thru-pane.git" c-thru-pane && uv tool update-shell
+```
+
+</details>
+
+Open a new terminal if `cthru` is not in your current session's `PATH` yet. You don't need `uv run` or a repo clone to use C-Thru.
 
 ### 2. Start the Hub and connect Chrome
 
