@@ -732,7 +732,7 @@ class AgentChatRunner:
                         resp_sid = validate_session_id(resp.headers.get("X-Session-Id"))
                         captured_explicit_sid = bool(resp_sid)
                         if resp_sid:
-                            self._sessions[skey] = resp_sid
+                            self._record_session(device_id, agent_id, resp_sid)
 
                         while True:
                             raw_line = await resp.content.readline()
@@ -756,12 +756,12 @@ class AgentChatRunner:
 
                             chunk_sid = validate_session_id(chunk.get("session_id"))
                             if chunk_sid:
-                                self._sessions[skey] = chunk_sid
+                                self._record_session(device_id, agent_id, chunk_sid)
                                 captured_explicit_sid = True
                             elif not captured_explicit_sid:
                                 fallback_sid = validate_session_id(chunk.get("id"))
                                 if fallback_sid:
-                                    self._sessions[skey] = fallback_sid
+                                    self._record_session(device_id, agent_id, fallback_sid)
 
                             choices = chunk.get("choices")
                             if isinstance(choices, list) and choices:
@@ -818,13 +818,32 @@ class AgentChatRunner:
             )
         return None
 
+    def _record_session(self, device_id: str, agent_id: str, session_id: str) -> None:
+        self._sessions[(device_id, agent_id)] = session_id
+        try:
+            self.store.set_chat_session_id(device_id, agent_id, session_id)
+        except Exception:
+            logger.debug("Could not persist session_id for %s/%s", device_id, agent_id)
+
+    def _get_session(self, device_id: str, agent_id: str) -> str | None:
+        skey = (device_id, agent_id)
+        cached = self._sessions.get(skey)
+        if cached:
+            return cached
+        persisted = self.store.get_chat_session_id(device_id, agent_id)
+        if persisted:
+            self._sessions[skey] = persisted
+        return persisted
+
     def clear_device_sessions(self, device_id: str) -> None:
-        """Drop all cached CLI --resume session IDs for a device (e.g. on revoke/re-pair)."""
+        """Drop all cached and persisted CLI --resume session IDs for a device (e.g. on revoke/re-pair)."""
         for key in [k for k in self._sessions if k[0] == device_id]:
             self._sessions.pop(key, None)
+        self.store.clear_device_chat_sessions(device_id)
 
     async def handle_chat_reset(self, device_id: str, agent_id: str) -> None:
         self._sessions.pop((device_id, agent_id), None)
+        self.store.clear_chat_session_id(device_id, agent_id)
         self.store.reload_if_changed()
         rec = self.store.config.devices.get(device_id)
         if rec is not None and not rec.allow_chat:
@@ -954,7 +973,7 @@ class AgentChatRunner:
         scope = self.store.get_device_chat_scope(device_id)
         # Keep CLI --resume / API X-Session-Id sessions strictly per-device even when transcript history is shared.
         skey = (device_id, agent_id)
-        existing_sid = self._sessions.get(skey)
+        existing_sid = self._get_session(device_id, agent_id)
 
         picked_raw = payload.get("picked_element")
         picked_el = picked_raw.get("element") if isinstance(picked_raw, dict) else None
@@ -1079,7 +1098,7 @@ class AgentChatRunner:
                     line = raw_line.decode("utf-8", errors="replace")
                     parsed = parse_stream_line(spec.adapter, line)
                     if parsed.get("session_id"):
-                        self._sessions[skey] = parsed["session_id"]
+                        self._record_session(device_id, agent_id, parsed["session_id"])
                     if parsed.get("tool"):
                         assistant_tools.append(str(parsed["tool"]))
                         await self._send_event(ws, request_id, "tool", tool=parsed["tool"])

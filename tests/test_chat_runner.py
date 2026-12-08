@@ -1053,3 +1053,29 @@ def test_build_agent_argv_model_selection_and_flag_injection_rejection():
     evil_argv = build_agent_argv("claude", "/bin/claude", "hi", model="--evil")
     assert "--model" not in evil_argv
     assert "--evil" not in evil_argv
+
+
+async def test_chat_runner_persists_session_id_across_hub_restart(tmp_path: Path):
+    """CLI --resume session IDs survive Hub restart and are cleared on chat reset or device revoke."""
+    store = ConfigStore(tmp_path / "cfg")
+    store.pair_device("home-chrome")
+    runner1 = AgentChatRunner(store)
+    runner1._record_session("home-chrome", "claude", "sess_persist_42")
+
+    # Simulate Hub restart with a fresh ConfigStore + AgentChatRunner instance
+    store2 = ConfigStore(tmp_path / "cfg")
+    runner2 = AgentChatRunner(store2)
+    assert runner2._get_session("home-chrome", "claude") == "sess_persist_42"
+    # Session file must not pollute load_chat_history()
+    assert store2.load_chat_history("home-chrome") == {}
+
+    # Reset clears the persisted session ID
+    await runner2.handle_chat_reset("home-chrome", "claude")
+    runner3 = AgentChatRunner(ConfigStore(tmp_path / "cfg"))
+    assert runner3._get_session("home-chrome", "claude") is None
+
+    # Device revoke also purges persisted session IDs
+    runner3._record_session("home-chrome", "codex", "thr_99")
+    store2.revoke_device("home-chrome")
+    runner4 = AgentChatRunner(ConfigStore(tmp_path / "cfg"))
+    assert runner4._get_session("home-chrome", "codex") is None

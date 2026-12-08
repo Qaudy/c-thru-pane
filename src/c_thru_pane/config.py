@@ -22,7 +22,7 @@ try:
 except ImportError:  # POSIX
     msvcrt = None  # type: ignore[assignment]
 
-from .security import generate_token, hash_token, normalize_agent_id, validate_device_id, verify_token
+from .security import generate_token, hash_token, normalize_agent_id, validate_device_id, validate_session_id, verify_token
 
 LAST_SEEN_WRITE_INTERVAL = 60.0
 CHAT_HISTORY_SCOPES = frozenset({"device", "shared"})
@@ -529,12 +529,19 @@ class ConfigStore:
         if devices_dir.is_symlink():
             return
         dev_dir = devices_dir / clean_dev
-        if dev_dir.is_symlink() or not dev_dir.is_dir():
-            return
-        try:
-            shutil.rmtree(dev_dir)
-        except OSError:
-            pass
+        if not dev_dir.is_symlink() and dev_dir.is_dir():
+            try:
+                shutil.rmtree(dev_dir)
+            except OSError:
+                pass
+        sessions_dir = self.chats_dir / "sessions"
+        if not sessions_dir.is_symlink():
+            sess_file = sessions_dir / f"{clean_dev}.json"
+            try:
+                if sess_file.exists() and not sess_file.is_symlink():
+                    sess_file.unlink()
+            except OSError:
+                pass
 
     def ensure_workspace(self, device_id: str, agent_id: str | None = None) -> Path:
         """Create a private device directory with a separate workspace per agent."""
@@ -706,6 +713,99 @@ class ConfigStore:
     ) -> None:
         eff_scope = normalize_chat_scope(scope) if scope is not None else self.get_device_chat_scope(device_id)
         path = self._chat_thread_path(device_id, agent_id, eff_scope)
+        with self._locked(exclusive=True):
+            try:
+                if path.exists() and not path.is_symlink():
+                    path.unlink()
+            except OSError:
+                pass
+
+    # --- Per-Device Persisted CLI / API Session IDs (survive Hub restarts) ---
+
+    def _chat_sessions_path(self, device_id: str) -> Path:
+        clean_dev = validate_device_id(device_id)
+        return self.chats_dir / "sessions" / f"{clean_dev}.json"
+
+    def get_chat_session_id(self, device_id: str, agent_id: str) -> str | None:
+        try:
+            path = self._chat_sessions_path(device_id)
+            clean_agent = normalize_agent_id(agent_id)
+        except ValueError:
+            return None
+        with self._locked(exclusive=False):
+            if self.chats_dir.is_symlink() or (self.chats_dir / "sessions").is_symlink():
+                return None
+            if not path.is_file() or path.is_symlink():
+                return None
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return None
+            sessions = raw.get("sessions") if isinstance(raw, dict) else None
+            if not isinstance(sessions, dict):
+                return None
+            return validate_session_id(sessions.get(clean_agent))
+
+    def set_chat_session_id(self, device_id: str, agent_id: str, session_id: str | None) -> None:
+        safe_sid = validate_session_id(session_id)
+        if not safe_sid:
+            return
+        clean_dev = validate_device_id(device_id)
+        clean_agent = normalize_agent_id(agent_id)
+        with self._locked(exclusive=True):
+            _ensure_private_dir(self.chats_dir)
+            sessions_dir = self.chats_dir / "sessions"
+            _ensure_private_dir(sessions_dir)
+            path = sessions_dir / f"{clean_dev}.json"
+            sessions: dict[str, str] = {}
+            if path.is_file() and not path.is_symlink():
+                try:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict) and isinstance(raw.get("sessions"), dict):
+                        for k, v in raw["sessions"].items():
+                            sv = validate_session_id(v)
+                            if isinstance(k, str) and sv:
+                                sessions[k] = sv
+                except (OSError, json.JSONDecodeError):
+                    sessions = {}
+            if sessions.get(clean_agent) == safe_sid:
+                return
+            sessions[clean_agent] = safe_sid
+            _write_private_json(
+                path,
+                {"device_id": clean_dev, "updated_at": time.time(), "sessions": sessions},
+            )
+
+    def clear_chat_session_id(self, device_id: str, agent_id: str) -> None:
+        try:
+            path = self._chat_sessions_path(device_id)
+            clean_agent = normalize_agent_id(agent_id)
+        except ValueError:
+            return
+        with self._locked(exclusive=True):
+            if not path.is_file() or path.is_symlink():
+                return
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                sessions = raw.get("sessions") if isinstance(raw, dict) else None
+                if not isinstance(sessions, dict) or clean_agent not in sessions:
+                    return
+                sessions.pop(clean_agent, None)
+                if sessions:
+                    _write_private_json(
+                        path,
+                        {"device_id": device_id, "updated_at": time.time(), "sessions": sessions},
+                    )
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def clear_device_chat_sessions(self, device_id: str) -> None:
+        try:
+            path = self._chat_sessions_path(device_id)
+        except ValueError:
+            return
         with self._locked(exclusive=True):
             try:
                 if path.exists() and not path.is_symlink():
