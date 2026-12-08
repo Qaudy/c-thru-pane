@@ -31,7 +31,7 @@ Run the Hub locally on your laptop or remotely on a Raspberry Pi / VPS over SSH,
 
 ## Quick Install
 
-**Start here:** one computer, Chrome, and one agent you already use. No Pi or Tailscale needed. Make sure [Git](https://git-scm.com/install/) is installed and sign in to your agent once in a terminal.
+Install C-Thru on the computer where your agents run (your laptop, desktop, Raspberry Pi, or VPS). Make sure [Git](https://git-scm.com/install/) is installed and sign in to your agent once in a terminal.
 
 ### Linux, macOS, WSL2
 
@@ -65,20 +65,42 @@ uv tool install --upgrade --from "git+https://github.com/Qaudy/c-thru-pane.git" 
 
 ## Quick Start
 
-### 1. Start the Hub and connect Chrome
+### 1. Start the Hub and pair your browser
 
-In one terminal, run `cthru serve` and leave it open. In a second terminal, run:
+On the Hub machine, start the Hub in one terminal (`cthru serve`), then generate a pairing token in a second terminal:
 
 ```sh
 cthru pair home-chrome --label "Home Chrome"
 ```
 
-1. Download and unzip `c-thru-extension.zip` from [GitHub Releases](https://github.com/Qaudy/c-thru-pane/releases).
-2. At `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and choose the unzipped folder containing `manifest.json`. Open C-Thru from Chrome's Extensions menu.
-3. In C-Thru's settings, click **Use localhost**. Enter `home-chrome` as the **Device Name** and paste the token printed by the pairing command. Keep the token private.
-4. Click **Save & Connect**. Check that the extension says **Connected**.
+### 2. Load the extension & connect (Local or Remote)
 
-### 2. Try one message
+1. Download and unzip `c-thru-extension.zip` from [GitHub Releases](https://github.com/Qaudy/c-thru-pane/releases).
+2. Open `chrome://extensions` (or `vivaldi://extensions`), enable **Developer mode**, click **Load unpacked**, and select the unzipped folder containing `manifest.json`.
+3. Open **C-Thru** from your browser's Extensions menu, click **Settings** (gear icon), and enter your **Hub WebSocket URL** based on where the Hub is running:
+
+   **Option A — Local (same computer):**
+   - Click **Use localhost** (`ws://127.0.0.1:8765/ws`).
+
+   **Option B — Remote (Raspberry Pi / VPS / another machine):**
+   - **Tailscale Serve *(recommended)*:** On the Hub machine, expose port `8765`:
+     ```sh
+     tailscale serve --bg --https=8765 http://127.0.0.1:8765
+     ```
+     Then enter `wss://<your-host>.<your-tailnet>.ts.net:8765/ws` in C-Thru's **Hub WebSocket URL**.
+   - **SSH tunnel:** On your browser computer, run:
+     ```sh
+     ssh -N -L 8765:127.0.0.1:8765 user@your-server
+     ```
+     Then click **Use localhost** (`ws://127.0.0.1:8765/ws`).
+   - **Caddy / Nginx / Cloudflare Tunnel:** Proxy `https://your-host.example` → `http://127.0.0.1:8765` (with WebSocket upgrade enabled), then enter `wss://your-host.example/ws`.
+
+4. Enter `home-chrome` as the **Device Name**, paste the pairing token from Step 1 (keep it private), and click **Save & Connect**. Check that the extension says **Connected**.
+
+> [!NOTE]
+> `ws://` is allowed **only** on loopback (`127.0.0.1`, `localhost`, `[::1]`). Any remote hostname requires `wss://`. Only port `8765` should ever be exposed; port `8766` stays strictly local.
+
+### 3. Try one message
 
 1. Choose your agent at the top of the C-Thru panel and select **Read-Only** in settings.
 2. Open [example.com](https://example.com/). Click **+** next to the C-Thru message box and attach that tab.
