@@ -31,6 +31,8 @@ from .chat_runner import (
     DEFAULT_HERMES_TRANSPORT,
     AgentChatRunner,
 )
+from .companion import CompanionSettings, install_companion_startup, run_companion
+from .protocol import BROWSER_NAMES
 from .config import ConfigStore
 from .hub import BridgeHub
 from .mcp_server import build_mcp_app
@@ -78,8 +80,21 @@ async def _run_servers(
 
     ws_site = web.TCPSite(ws_runner, "127.0.0.1", ws_port)
     mcp_site = web.TCPSite(mcp_runner, "127.0.0.1", mcp_port)
-    await ws_site.start()
-    await mcp_site.start()
+    try:
+        try:
+            await ws_site.start()
+        except OSError as exc:
+            exc._cthru_port = ws_port  # type: ignore[attr-defined]
+            raise
+        try:
+            await mcp_site.start()
+        except OSError as exc:
+            exc._cthru_port = mcp_port  # type: ignore[attr-defined]
+            raise
+    except OSError:
+        await ws_runner.cleanup()
+        await mcp_runner.cleanup()
+        raise
 
     print("C-Thru Pane Hub running:")
     print(f"  Extension WS Gateway (expose via tailscale serve): ws://127.0.0.1:{ws_port}/ws")
@@ -863,6 +878,23 @@ def main(argv: list[str] | None = None) -> int:
         help="Allow non-loopback Hermes API URLs (requires https://)",
     )
 
+    p_companion = sub.add_parser("companion", help="Manage outbound desktop browser launch helpers")
+    helpers = p_companion.add_subparsers(dest="operation", required=True)
+    pair = helpers.add_parser("pair", help="Pair or rotate a companion on the Hub")
+    pair.add_argument("companion_id")
+    pair.add_argument("--device", required=True)
+    pair.add_argument("--label", default="")
+    helpers.add_parser("list", help="List paired companions on the Hub")
+    helpers.add_parser("revoke").add_argument("companion_id")
+    run = helpers.add_parser("run", help="Connect from the graphical desktop login session")
+    run.add_argument("--hub-url")
+    run.add_argument("--id", dest="companion_id")
+    run.add_argument("--token")
+    run.add_argument("--browser", choices=BROWSER_NAMES)
+    run.add_argument("--mode", choices=["auto", "ask"])
+    run.add_argument("--save", action="store_true", help="Save these settings before connecting")
+    helpers.add_parser("install-startup").add_argument("--dry-run", action="store_true")
+
     p_pair = sub.add_parser("pair", help="Create or rotate a pairing token for a browser device")
     p_pair.add_argument("device_id", help="Short device name, e.g. home-vivaldi or work-chrome")
     p_pair.add_argument("--label", default="", help="Friendly display label")
@@ -968,6 +1000,29 @@ def main(argv: list[str] | None = None) -> int:
     )
     store = ConfigStore()
 
+    if args.command == "companion":
+        try:
+            if args.operation == "pair":
+                record, token = store.pair_companion(args.companion_id, args.device, args.label)
+                print(f"Companion {record.companion_id} paired to {record.device_id}\n{token}")
+            elif args.operation == "list":
+                for rec in store.list_companions():
+                    print(rec.companion_id, rec.device_id, "revoked" if rec.revoked else "paired", rec.label, sep="\t")
+            elif args.operation == "revoke":
+                if not store.revoke_companion(args.companion_id):
+                    raise ValueError("Unknown companion ID")
+                print(f"Revoked {args.companion_id}")
+            elif args.operation == "install-startup":
+                print(install_companion_startup(dry_run=args.dry_run))
+            else:
+                settings = CompanionSettings.load(hub_url=args.hub_url, companion_id=args.companion_id,
+                                                  token=args.token, browser=args.browser, mode=args.mode)
+                if args.save:
+                    settings.save()
+                asyncio.run(run_companion(settings))
+        except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as exc:
+            p_companion.exit(1, f"Companion configuration or startup failed: {exc}\n")
+        return 0
     if args.command == "serve":
         if not all(
             math.isfinite(seconds) and seconds > 0
@@ -996,7 +1051,22 @@ def main(argv: list[str] | None = None) -> int:
             serve_kwargs["hermes_api_key_env"] = args.hermes_api_key_env
         if args.allow_remote_hermes_api:
             serve_kwargs["allow_remote_hermes_api"] = True
-        asyncio.run(_run_servers(store, ws_port, mcp_port, **serve_kwargs))
+        try:
+            asyncio.run(_run_servers(store, ws_port, mcp_port, **serve_kwargs))
+        except OSError as exc:
+            import errno as _errno
+            if exc.errno in {_errno.EADDRINUSE, 10048}:
+                busy_port = getattr(exc, "_cthru_port", ws_port)
+                print(f"C-Thru Hub is already running (port {busy_port} is in use).", file=sys.stderr)
+                if sys.platform.startswith("linux"):
+                    print(
+                        "Check it with `cthru status`, or run `systemctl --user stop c-thru-pane` first.",
+                        file=sys.stderr,
+                    )
+                else:
+                    print("Check it with `cthru status` or stop the existing Hub first.", file=sys.stderr)
+                return 1
+            raise
         return 0
     if args.command == "pair":
         return _cmd_pair(store, args)

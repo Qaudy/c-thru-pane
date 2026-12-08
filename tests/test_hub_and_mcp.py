@@ -783,7 +783,7 @@ async def test_mcp_no_browser_connected_gives_actionable_guidance(tmp_path):
             "params": {"name": "browsers_list", "arguments": {}},
         })
         listing = json.loads((await resp.json())["result"]["content"][0]["text"])
-        assert listing == {"browsers": [], "hint": NO_BROWSER_CONNECTED_MESSAGE}
+        assert listing == {"browsers": [], "companions": [], "hint": NO_BROWSER_CONNECTED_MESSAGE}
 
 
 async def test_unknown_device_lists_online_alternatives(tmp_path):

@@ -404,13 +404,7 @@ def build_mcp_app(
         denied = _guard_admin_auth(request)
         if denied is not None:
             return denied
-        return web.json_response(
-            {
-                "browsers": hub.list_browsers(),
-                "agents": hub.list_agents(),
-                "recent_audit": list(hub.audit_log)[-25:],
-            }
-        )
+        return web.json_response(hub.status_snapshot())
 
     async def handle_internal_revoke(request: web.Request) -> web.Response:
         denied = _guard_admin_auth(request)

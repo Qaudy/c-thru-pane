@@ -14,8 +14,8 @@ from typing import Any, Callable
 from aiohttp import web
 
 from .agents import AgentSpec, discover_agents, resolve_agent_spec
-from .config import ConfigStore, DeviceRecord
-from .protocol import MUTATING_TOOLS, UNTRUSTED_OUTPUT_TOOLS
+from .config import CompanionRecord, ConfigStore, DeviceRecord
+from .protocol import BROWSER_NAMES, MUTATING_TOOLS, UNTRUSTED_OUTPUT_TOOLS
 from .security import (
     ActionRateLimiter,
     check_url_allowed,
@@ -84,6 +84,25 @@ class ConnectedDevice:
         }
 
 
+@dataclass
+class CompanionConnection:
+    record: CompanionRecord
+    ws: web.WebSocketResponse
+    browsers: list[str]
+    mode: str
+    platform: str
+    wake: PendingWake | None = None
+
+
+@dataclass
+class PendingWake:
+    browser: str | None
+    request_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    ack: asyncio.Future[str] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
+    sender: asyncio.Task[str] = field(init=False)
+    callers: int = 0
+
+
 class BridgeHub:
     """Routes MCP tool calls & side-panel chat between Pi agents and connected browser devices."""
 
@@ -107,6 +126,9 @@ class BridgeHub:
                 which_fn=which_fn,
             )
         )
+        self.companions: dict[str, CompanionConnection] = {}
+        self._online_waiters: dict[str, set[asyncio.Event]] = {}
+        self._last_wake: dict[str, float] = {}
         self.devices: dict[str, ConnectedDevice] = {}
         self._active_sockets: dict[str, set[web.WebSocketResponse]] = {}
         self._device_locks: dict[str, asyncio.Lock] = {}
@@ -280,6 +302,143 @@ class BridgeHub:
                 if not fut.done():
                     fut.set_exception(HubError(message))
 
+    def _companion_valid(self, conn: CompanionConnection) -> bool:
+        self.store.reload_if_changed()
+        rec = self.store.config.companions.get(conn.record.companion_id)
+        return bool(rec and not rec.revoked and rec.token_hash == conn.record.token_hash and not conn.ws.closed)
+
+    async def register_companion(
+        self, record: CompanionRecord, ws: web.WebSocketResponse, *, browsers: list[str],
+        mode: str, platform: str,
+    ) -> CompanionConnection:
+        cid = record.companion_id
+        old = self.companions.get(cid)
+        if old:
+            self.unregister_companion(cid, old.ws)
+        conn = CompanionConnection(record, ws, browsers, mode, platform)
+        self.companions[cid] = conn
+        if old:
+            await old.ws.close(code=4009, message=b"Replaced by newer connection")
+        return conn
+
+    def unregister_companion(self, companion_id: str, ws: web.WebSocketResponse) -> None:
+        if self.is_current_companion_socket(companion_id, ws):
+            conn = self.companions.pop(companion_id)
+            if conn.wake and not conn.wake.ack.done():
+                conn.wake.ack.set_result("disconnected")
+
+    def is_current_companion_socket(self, companion_id: str, ws: web.WebSocketResponse) -> bool:
+        conn = self.companions.get(companion_id)
+        return conn is not None and conn.ws is ws
+
+    def list_companions(self, *, locked_device_id: str | None = None) -> list[dict]:
+        return [
+            {"companion_id": conn.record.companion_id, "device_id": conn.record.device_id,
+             "label": conn.record.label, "browsers": conn.browsers, "mode": conn.mode,
+             "platform": conn.platform, "online": True,
+             "browser_online": conn.record.device_id in self.devices}
+            for conn in self.companions.values()
+            if (not locked_device_id or conn.record.device_id == locked_device_id) and self._companion_valid(conn)
+        ]
+
+    def handle_companion_wake_ack(self, companion_id: str, data: dict, *, ws: web.WebSocketResponse) -> None:
+        if not self.is_current_companion_socket(companion_id, ws):
+            return
+        conn = self.companions[companion_id]
+        wake = conn.wake
+        if (wake and not wake.ack.done() and self._companion_valid(conn)
+                and data.get("request_id") == wake.request_id
+                and data.get("status") in ("accepted", "denied", "error")):
+            wake.ack.set_result(data["status"])
+
+    async def wake_browser(
+        self, *, device_id: str | None = None, browser: str | None = None,
+        agent_id: str = "antigravity", wait_seconds: float = 15.0,
+    ) -> dict:
+        """Share one launch per companion while each caller waits for its own online deadline."""
+        agent_id = normalize_agent_id(agent_id)
+        if browser is not None and browser not in BROWSER_NAMES:
+            raise HubError("Unknown browser name.")
+
+        def already_connected(target):
+            return {"ok": True, "already_connected": True, "device_id": target,
+                    "launch_accepted": False, "browser_online": True}
+
+        if device_id in self.devices:
+            return already_connected(device_id)
+        matches = [c for c in self.companions.values() if self._companion_valid(c)
+                   and (device_id is None or c.record.device_id == device_id)]
+        if not matches:
+            raise HubError("No matching desktop companion is online.")
+        if len(matches) != 1:
+            raise HubError("Multiple desktop companions match. Specify a uniquely paired device_id.")
+        conn = matches[0]
+        device_id = conn.record.device_id
+        if device_id in self.devices:
+            return already_connected(device_id)
+
+        device = self.store.config.devices.get(device_id)
+        if device and (device.revoked or not device.allow_mcp):
+            raise HubError("MCP control is disabled or revoked for this browser device.")
+        if browser and browser not in conn.browsers:
+            raise HubError("Requested browser is unavailable on this companion.")
+        cid = conn.record.companion_id
+        result = {"device_id": device_id, "companion_id": cid, "launch_accepted": False,
+                  "browser_online": False, "ok": False}
+        wake = conn.wake
+        if wake is None:
+            now = time.monotonic()
+            if now - self._last_wake.get(cid, -float("inf")) < 15:
+                return {**result, "status": "cooldown", "message": "Wait 15 seconds between wake requests."}
+            self._last_wake[cid] = now
+            wake = conn.wake = PendingWake(browser)
+            wake.sender = asyncio.create_task(self._send_wake(conn, wake, agent_id))
+        elif browser != wake.browser:
+            return {**result, "status": "busy", "message": "Another browser launch is already in progress."}
+
+        online = asyncio.Event()
+        waiters = self._online_waiters.setdefault(device_id, set())
+        waiters.add(online)
+        wake.callers += 1
+        try:
+            status = await asyncio.shield(wake.sender)
+            if status != "accepted":
+                return {**result, "status": status}
+            if device_id not in self.devices:
+                try:
+                    await asyncio.wait_for(online.wait(), timeout=wait_seconds)
+                except TimeoutError:
+                    pass
+            if device_id in self.devices:
+                return {**result, "ok": True, "launch_accepted": True, "browser_online": True, "status": "online"}
+            return {**result, "launch_accepted": True, "status": "browser_offline",
+                    "message": "Launch accepted, but the browser extension did not connect in time."}
+        finally:
+            waiters.discard(online)
+            if not waiters:
+                self._online_waiters.pop(device_id)
+            wake.callers -= 1
+            if not wake.callers:
+                wake.sender.cancel()
+                conn.wake = None
+
+    async def _send_wake(self, conn: CompanionConnection, wake: PendingWake, agent_id: str) -> str:
+        if not self._companion_valid(conn) or not self.is_current_companion_socket(conn.record.companion_id, conn.ws):
+            return "disconnected"
+        try:
+            async with asyncio.timeout(60):
+                await conn.ws.send_json({"type": "wake", "request_id": wake.request_id,
+                                         "browser": wake.browser or "", "agent_id": agent_id})
+                return await wake.ack
+        except TimeoutError:
+            return "ack_timeout"
+        except (RuntimeError, OSError):
+            return "disconnected"
+
+    def status_snapshot(self) -> dict:
+        return {"browsers": self.list_browsers(), "companions": self.list_companions(),
+                "agents": self.list_agents(), "recent_audit": list(self.audit_log)[-25:]}
+
     async def register_device(
         self,
         record: DeviceRecord,
@@ -308,6 +467,8 @@ class BridgeHub:
                 extension_version=extension_version,
             )
             self.devices[record.device_id] = conn
+            for event in self._online_waiters.get(record.device_id, ()):
+                event.set()
             self._audit("device_connected", device_id=record.device_id, safety_mode=safety_mode)
 
         for old_ws in to_close:
@@ -589,9 +750,10 @@ class BridgeHub:
 
         if tool_name == "browsers_list":
             browsers = self.list_browsers(locked_device_id=locked_device_id)
-            listing: dict[str, Any] = {"browsers": browsers}
+            companions = self.list_companions(locked_device_id=locked_device_id)
+            listing: dict[str, Any] = {"browsers": browsers, "companions": companions}
             if not browsers:
-                listing["hint"] = NO_BROWSER_CONNECTED_MESSAGE
+                listing["hint"] = "Use browser_wake with a listed companion device_id." if companions else NO_BROWSER_CONNECTED_MESSAGE
             return [{"type": "text", "text": json.dumps(listing, indent=2)}]
 
         requested_device = args.pop("device_id", None)
@@ -603,6 +765,11 @@ class BridgeHub:
             device_id = locked_device_id
         else:
             device_id = requested_device or default_device_id
+
+        if tool_name == "browser_wake":
+            result = await self.wake_browser(device_id=device_id, browser=args.get("browser"),
+                                             agent_id=clean_agent, wait_seconds=args.get("wait_seconds") or 15)
+            return [{"type": "text", "text": json.dumps(result)}]
 
         if tool_name == "chat_post":
             text = str(args.get("message") or "").strip()[:16_000]

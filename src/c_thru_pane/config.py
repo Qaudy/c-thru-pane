@@ -137,6 +137,17 @@ class DeviceRecord:
 
 
 @dataclass
+class CompanionRecord:
+    companion_id: str
+    token_hash: str
+    device_id: str
+    label: str
+    created_at: float
+    last_seen: float = 0.0
+    revoked: bool = False
+
+
+@dataclass
 class BridgeConfig:
     ws_host: str = "127.0.0.1"
     ws_port: int = 8765
@@ -148,6 +159,7 @@ class BridgeConfig:
     extra_blocked_domains: list[str] = field(default_factory=list)
     devices: dict[str, DeviceRecord] = field(default_factory=dict)
     agent_tokens: dict[str, str] = field(default_factory=dict)
+    companions: dict[str, CompanionRecord] = field(default_factory=dict)
 
 
 class ConfigStore:
@@ -224,6 +236,7 @@ class ConfigStore:
             require_mcp_auth=bool(raw.get("require_mcp_auth", True)),
             extra_blocked_domains=list(raw.get("extra_blocked_domains", [])),
             devices=devices,
+            companions={k: CompanionRecord(**v) for k, v in raw.get("companions", {}).items()},
             agent_tokens=agent_tokens,
         )
 
@@ -244,6 +257,7 @@ class ConfigStore:
             "admin_token_hash": self.config.admin_token_hash,
             "require_mcp_auth": self.config.require_mcp_auth,
             "extra_blocked_domains": self.config.extra_blocked_domains,
+            "companions": {k: asdict(v) for k, v in self.config.companions.items()},
             "devices": {k: asdict(v) for k, v in self.config.devices.items()},
             "agent_tokens": dict(self.config.agent_tokens),
         }
@@ -290,6 +304,8 @@ class ConfigStore:
 
     def verify_mcp_token(self, token: str | None) -> bool:
         self.reload_if_changed()
+        if isinstance(token, str) and token.startswith("ctc_"):
+            return False
         if not self.config.require_mcp_auth:
             return True
         return verify_token(token, self.config.mcp_token_hash)
@@ -392,6 +408,44 @@ class ConfigStore:
         self.reload_if_changed()
         return sorted(self.config.agent_tokens.keys())
 
+    def pair_companion(self, companion_id: str, device_id: str, label: str = "") -> tuple[CompanionRecord, str]:
+        companion_id = validate_device_id(companion_id)
+        device_id = validate_device_id(device_id)
+        token = generate_token("ctc")
+        rec = CompanionRecord(companion_id, hash_token(token), device_id, label or companion_id, time.time())
+        with self._locked():
+            self.config = self._load_unlocked()
+            self.config.companions[companion_id] = rec
+            self._save_unlocked()
+        return rec, token
+
+    def verify_companion(self, companion_id: str, token: str) -> CompanionRecord | None:
+        self.reload_if_changed()
+        rec = self.config.companions.get(companion_id)
+        if not rec or rec.revoked or not isinstance(token, str) or not token.startswith("ctc_"):
+            return None
+        if not verify_token(token, rec.token_hash):
+            return None
+        return self.record_companion_seen(rec)
+
+    def list_companions(self) -> list[CompanionRecord]:
+        self.reload_if_changed()
+        return sorted(self.config.companions.values(), key=lambda rec: rec.companion_id)
+
+    def revoke_companion(self, companion_id: str) -> bool:
+        with self._locked():
+            self.config = self._load_unlocked()
+            rec = self.config.companions.get(companion_id)
+            if rec is None:
+                return False
+            rec.revoked = True
+            rec.token_hash = ""
+            self._save_unlocked()
+            return True
+
+    def record_companion_seen(self, record: CompanionRecord) -> CompanionRecord | None:
+        return self._record_seen("companions", record.companion_id, record)
+
     def pair_device(
         self,
         device_id: str,
@@ -429,17 +483,20 @@ class ConfigStore:
         return self.record_device_seen(rec)
 
     def record_device_seen(self, record: DeviceRecord) -> DeviceRecord | None:
+        return self._record_seen("devices", record.device_id, record)
+
+    def _record_seen(self, collection: str, key: str, record):
         """Persist activity at most once per interval for the current pairing."""
         now = time.time()
         self.reload_if_changed()
-        rec = self.config.devices.get(record.device_id)
+        rec = getattr(self.config, collection).get(key)
         if rec is None or rec.revoked or rec.token_hash != record.token_hash:
             return None
         if rec.last_seen and now - rec.last_seen < LAST_SEEN_WRITE_INTERVAL:
             return rec
         with self._locked():
             self.config = self._load_unlocked()
-            rec = self.config.devices.get(record.device_id)
+            rec = getattr(self.config, collection).get(key)
             if rec is None or rec.revoked or rec.token_hash != record.token_hash:
                 return None
             if not rec.last_seen or now - rec.last_seen >= LAST_SEEN_WRITE_INTERVAL:

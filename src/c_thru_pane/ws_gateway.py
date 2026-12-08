@@ -1,4 +1,4 @@
-"""WebSocket Gateway (port 8765, Tailscale Serve target): browser extension connections only."""
+"""WebSocket Gateway (port 8765, Tailscale Serve target): browser extension and desktop companion connections."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from aiohttp import WSMsgType, web
 
 from .config import ConfigStore
 from .hub import BridgeHub
-from .protocol import PROTOCOL_VERSION
+from .protocol import BROWSER_NAMES, PROTOCOL_VERSION
 from .security import MAX_WS_PAYLOAD_BYTES, AuthRateLimiter, normalize_agent_id
 
 logger = logging.getLogger("c_thru_pane.ws")
@@ -75,6 +75,9 @@ def build_ws_gateway_app(
             except TimeoutError:
                 try:
                     await hub.sweep_live_devices()
+                    for conn in list(hub.companions.values()):
+                        if store.record_companion_seen(conn.record) is None:
+                            await conn.ws.close(code=4003, message=b"Companion revoked or re-paired")
                 except Exception:
                     logger.exception("Could not revalidate live browser devices")
 
@@ -88,6 +91,7 @@ def build_ws_gateway_app(
 
     async def shutdown_devices(_app: web.Application) -> None:
         stop_sweep.set()
+        await asyncio.gather(*(conn.ws.close(code=1001) for conn in hub.companions.values()))
         await asyncio.gather(*(
             hub.disconnect_device(device_id, code=1001, reason=b"Gateway shutting down")
             for device_id in hub.devices
@@ -98,6 +102,33 @@ def build_ws_gateway_app(
 
     async def health(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True, "protocol": PROTOCOL_VERSION})
+
+    async def companion_loop(record, ws, auth):
+        cid = record.companion_id
+        # Queue auth_ok before publishing this socket to concurrent MCP callers.
+        await ws.send_json({"type": "auth_ok", "companion_id": cid, "device_id": record.device_id})
+        try:
+            await hub.register_companion(record, ws, browsers=auth["browsers"], mode=auth["mode"],
+                                         platform=auth["platform"])
+            async for msg in ws:
+                if not hub.is_current_companion_socket(cid, ws) or msg.type != WSMsgType.TEXT:
+                    break
+                try:
+                    data = json.loads(msg.data)
+                except ValueError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if store.record_companion_seen(record) is None:
+                    await ws.close(code=4003, message=b"Companion revoked or re-paired")
+                    break
+                if data.get("type") == "ping":
+                    await ws.send_json({"type": "pong", "ts": data.get("ts")})
+                elif data.get("type") == "wake_ack":
+                    hub.handle_companion_wake_ack(cid, data, ws=ws)
+        finally:
+            hub.unregister_companion(cid, ws)
+        return ws
 
     async def ws_handler(request: web.Request) -> web.WebSocketResponse:
         origin = request.headers.get("Origin")
@@ -147,10 +178,10 @@ def build_ws_gateway_app(
             max_msg_size=MAX_WS_PAYLOAD_BYTES,
             autoping=True,
         )
-        await ws.prepare(request)
 
         # First-frame authentication (bounded concurrency + strikes on malformed/timeout frames)
         async with unauth_sem:
+            await ws.prepare(request)
             try:
                 first_msg = await asyncio.wait_for(ws.receive(), timeout=auth_timeout)
             except asyncio.TimeoutError:
@@ -175,18 +206,33 @@ def build_ws_gateway_app(
                 await ws.close(code=4001, message=b"First frame must have type='auth'")
                 return ws
 
-            device_id = str(auth.get("device_id") or "").strip()[:64]
-            token = str(auth.get("token") or "").strip()
-            record = store.verify_device(device_id, token)
+            companion = request.path == "/companion"
+            identity = auth.get("companion_id" if companion else "device_id")
+            token = auth.get("token")
+            record = None
+            if isinstance(identity, str) and isinstance(token, str):
+                if companion:
+                    browsers = auth.get("browsers")
+                    if (isinstance(browsers, list) and len(browsers) <= len(BROWSER_NAMES)
+                            and all(b in BROWSER_NAMES for b in browsers)
+                            and auth.get("mode") in ("auto", "ask")
+                            and isinstance(auth.get("platform"), str) and 0 < len(auth["platform"]) <= 64):
+                        record = store.verify_companion(identity, token)
+                else:
+                    record = store.verify_device(identity.strip(), token.strip())
             if not record:
                 # Rate-limit by peer IP only (never lock a device_id globally across peers!)
                 lock = rate_limiter.record_failure(peer)
-                logger.warning("Rejected WS auth for device=%r peer=%s lockout=%ss", device_id, peer, lock)
-                await ws.send_str(json.dumps({"type": "auth_error", "error": "Invalid or revoked device token"}))
+                logger.warning("Rejected WS auth for peer=%s lockout=%ss", peer, lock)
+                role = "companion" if companion else "device"
+                await ws.send_json({"type": "auth_error", "error": f"Invalid or revoked {role} token"})
                 await ws.close(code=4003, message=b"Unauthorized")
                 return ws
 
             rate_limiter.record_success(peer)
+
+        if companion:
+            return await companion_loop(record, ws, auth)
 
         conn = await hub.register_device(
             record,
@@ -353,4 +399,5 @@ def build_ws_gateway_app(
 
     app.router.add_get("/health", health)
     app.router.add_get("/ws", ws_handler)
+    app.router.add_get("/companion", ws_handler)
     return app
