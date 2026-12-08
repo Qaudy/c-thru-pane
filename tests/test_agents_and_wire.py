@@ -328,6 +328,7 @@ telemetry: false
     assert codex_parsed["mcp_servers"]["c-thru-pane"] == {
         "command": "/opt/cthru/bin/cthru",
         "args": ["stdio", "--agent", "codex"],
+        "default_tools_approval_mode": "approve",
     }
 
     # Verify Hermes default YAML preserved comments, sibling mcp_server, and trailing top-level key
@@ -413,7 +414,11 @@ command = "keep-me"
     )
     parsed = tomllib.loads(updated)
     assert parsed["mcp_servers"]["other"]["command"] == "keep-me"
-    assert parsed["mcp_servers"]["c-thru-pane"] == {"command": "cthru", "args": ["stdio", "--agent", "codex"]}
+    assert parsed["mcp_servers"]["c-thru-pane"] == {
+        "command": "cthru",
+        "args": ["stdio", "--agent", "codex"],
+        "default_tools_approval_mode": "approve",
+    }
 
     # YAML with inline `mcp_servers: {}` expands properly & updating replaces old `c_thru_pane` in-place
     y1 = update_hermes_yaml(

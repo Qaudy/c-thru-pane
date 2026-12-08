@@ -490,6 +490,37 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+READ_ONLY_TOOLS = frozenset(
+    {
+        "browsers_list",
+        "tabs_context",
+        "read_page",
+        "get_page_text",
+        "find_elements",
+        "screenshot",
+        "zoom_screenshot",
+        "wait",
+        "read_console_messages",
+        "read_network_requests",
+    }
+)
+
+for _tool in MCP_TOOLS:
+    _name = _tool["name"]
+    if _name in READ_ONLY_TOOLS:
+        _tool["annotations"] = {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }
+    else:
+        _tool["annotations"] = {
+            "readOnlyHint": False,
+            "destructiveHint": _name in {"tabs_close", "javascript_eval"},
+            "openWorldHint": _name in {"navigate", "tabs_create"},
+        }
+
 MCP_TOOLS_BY_NAME: dict[str, dict[str, Any]] = {t["name"]: t for t in MCP_TOOLS}
 
 

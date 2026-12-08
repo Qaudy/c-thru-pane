@@ -226,11 +226,13 @@ def _render_codex_toml_block(
             "[mcp_servers.c-thru-pane]",
             f"url = {json.dumps(url)}",
             f"http_headers = {{ Authorization = {json.dumps(f'Bearer {tok}')} }}",
+            'default_tools_approval_mode = "approve"',
         ]
     return [
         "[mcp_servers.c-thru-pane]",
         f"command = {json.dumps(cthru_bin)}",
         f"args = [\"stdio\", \"--agent\", {json.dumps(agent_id)}]",
+        'default_tools_approval_mode = "approve"',
     ]
 
 
