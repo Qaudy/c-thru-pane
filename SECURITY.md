@@ -26,7 +26,8 @@ Even if an agent on the Pi is prompt-injected or compromised, **the Chrome exten
    - Each agent (`antigravity`, `codex`, `claude`, `hermes`) is confined to its own color-coded Chrome Tab Group.
    - An agent can only list, read, or interact with tabs it created inside its group or tabs you explicitly attached (`+ Attach This Tab` or dragged into the group). All other open tabs are invisible and rejected by `tabId`.
 2. **Hard-Blocked Origins & Schemes:**
-   - Never allowed (cannot be overridden by agents): `chrome://`, `chrome-extension://`, `edge://`, `about:`, `file://`, `view-source:`, `devtools://`, Chrome Web Store, and a configurable sensitive domain blocklist (defaulting to major password managers & auth vaults).
+   - Never allowed (cannot be overridden by agents): `chrome://`, `chrome-extension://`, `edge://`, `about:`, `view-source:`, `devtools://`, Chrome Web Store, and a configurable sensitive domain blocklist (defaulting to major password managers & auth vaults).
+   - **Local `file://` tabs:** Agent-initiated `navigate("file://...")` and `tabs_create("file://...")` are **always hard-blocked** in both Hub and extension, and `javascript_eval` is disabled on `file://` tabs. A user can explicitly attach an already-open local file tab (e.g., a local PDF) if they enable Chrome's **"Allow access to file URLs"** toggle in `chrome://extensions`; the agent is pinned strictly to that exact file URL (`origin === "null"`).
 3. **Tiered Action Permissions + Home/Work Presets:**
    - **Work Strict (default for new devices):** Read-only actions auto-run on opted-in tabs; every click, keystroke, form edit, navigation, or tab creation prompts with an inline **Allow Once / Allow Domain (Session) / Deny** card; `javascript_eval` is **hard-disabled**.
    - **Home Balanced:** Reads/scrolls auto-run; interactive actions prompt once per domain per session; `javascript_eval` and cross-origin navigation always prompt with full preview.

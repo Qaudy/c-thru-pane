@@ -34,6 +34,50 @@ assert.equal(checkUrlAllowed("vivaldi://settings").allowed, false);
 assert.equal(checkUrlAllowed("https://vault.bitwarden.com").allowed, false);
 assert.equal(checkUrlAllowed("https://app.mybank.com", ["mybank.com"]).allowed, false);
 
+// 2b. Local file:// policy: hard-blocked by default (navigate/tabs_create), permitted only with allowFileScheme
+const sampleLocalPdf = "file:///C:/Users/user-pc/Downloads/Spier_Wine_Farm_AI_Readability_Cost_Estimate.pdf";
+assert.equal(checkUrlAllowed(sampleLocalPdf).allowed, false);
+assert.equal(checkUrlAllowed(sampleLocalPdf, [], { allowFileScheme: true }).allowed, true);
+assert.equal(checkUrlAllowed(sampleLocalPdf, [], { allowFileScheme: true }).isLocalFile, true);
+assert.equal(checkUrlAllowed("chrome://extensions", [], { allowFileScheme: true }).allowed, false);
+assert.equal(
+  evaluateActionPolicy({
+    tool: "screenshot",
+    safetyMode: "work_strict",
+    paused: false,
+    currentUrl: sampleLocalPdf,
+  }).decision,
+  "allow"
+);
+assert.equal(
+  evaluateActionPolicy({
+    tool: "navigate",
+    safetyMode: "home_balanced",
+    paused: false,
+    currentUrl: "https://example.com",
+    targetUrl: sampleLocalPdf,
+  }).decision,
+  "deny"
+);
+assert.equal(
+  evaluateActionPolicy({
+    tool: "tabs_create",
+    safetyMode: "home_balanced",
+    paused: false,
+    targetUrl: sampleLocalPdf,
+  }).decision,
+  "deny"
+);
+assert.equal(
+  evaluateActionPolicy({
+    tool: "javascript_eval",
+    safetyMode: "home_balanced",
+    paused: false,
+    currentUrl: sampleLocalPdf,
+  }).decision,
+  "deny"
+);
+
 // 3. Header & URL query scrubbing inside browser
 const scrubbed = scrubHeaders({
   Authorization: "Bearer secret",

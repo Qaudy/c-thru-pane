@@ -252,10 +252,21 @@ export function formatConnectionDiagnostic({
   );
 }
 
+export function isFileUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return false;
+  try {
+    return new URL(rawUrl.trim()).protocol === "file:";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Check if a tab/navigation URL is permitted by hard-coded & user-configured domain blocklists.
+ * By default only http(s) URLs are allowed; pass `{ allowFileScheme: true }` ONLY for
+ * user-explicitly-attached local `file://` tabs (never for agent-initiated navigate/tabs_create).
  */
-export function checkUrlAllowed(rawUrl, extraBlockedDomains = []) {
+export function checkUrlAllowed(rawUrl, extraBlockedDomains = [], { allowFileScheme = false } = {}) {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) {
     return { allowed: false, reason: "Empty URL" };
   }
@@ -264,6 +275,15 @@ export function checkUrlAllowed(rawUrl, extraBlockedDomains = []) {
     parsed = new URL(rawUrl.trim());
   } catch {
     return { allowed: false, reason: "Malformed URL" };
+  }
+  if (parsed.protocol === "file:") {
+    if (allowFileScheme) {
+      return { allowed: true, host: "", origin: "null", isLocalFile: true };
+    }
+    return {
+      allowed: false,
+      reason: `Blocked browser-internal or non-HTTP scheme '${parsed.protocol}'`,
+    };
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return {
@@ -405,7 +425,7 @@ export function evaluateActionPolicy({
     (tool === "navigate" && isBlankOrNewTabUrl(currentUrl));
 
   if (currentUrl && tool !== "tabs_context" && tool !== "tabs_create" && !allowBlankCurrent) {
-    const curCheck = checkUrlAllowed(currentUrl, extraBlockedDomains);
+    const curCheck = checkUrlAllowed(currentUrl, extraBlockedDomains, { allowFileScheme: true });
     if (!curCheck.allowed) {
       return { decision: "deny", reason: curCheck.reason, risk: "high" };
     }
@@ -438,6 +458,13 @@ export function evaluateActionPolicy({
   }
 
   if (tool === "javascript_eval") {
+    if (isFileUrl(currentUrl)) {
+      return {
+        decision: "deny",
+        reason: "javascript_eval is disabled on local file:// tabs.",
+        risk: "high",
+      };
+    }
     if (safetyMode === "work_strict") {
       return {
         decision: "deny",

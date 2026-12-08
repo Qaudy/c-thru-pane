@@ -21,6 +21,7 @@ import {
   evaluateActionPolicy,
   formatConnectionDiagnostic,
   isBlankOrNewTabUrl,
+  isFileUrl,
   isHighRiskApprovalNotification,
   normalizeSafetyMode,
   scrubUrl,
@@ -28,6 +29,18 @@ import {
 } from "../shared/policy.js";
 import { CdpEngine, withAbort } from "./cdp_engine.js";
 import { TabGroupManager } from "./tab_groups.js";
+
+const FILE_ACCESS_HINT =
+  "To attach local file:// tabs, open chrome://extensions -> C-Thru -> Details and enable 'Allow access to file URLs'.";
+
+async function canAccessFileUrls() {
+  if (typeof chrome.extension?.isAllowedFileSchemeAccess !== "function") return false;
+  try {
+    return Boolean(await chrome.extension.isAllowedFileSchemeAccess());
+  } catch {
+    return false;
+  }
+}
 
 const DEFAULT_SETTINGS = {
   hubUrl: "",
@@ -1387,7 +1400,10 @@ async function handleRpcRequest(msg, originSocket) {
         throw new Error("Aborted: tab origin changed while the action was pending.");
       }
       if (tool !== "tabs_close" && !(tool === "navigate" && isBlankOrNewTabUrl(freshUrl))) {
-        const check = checkUrlAllowed(freshUrl, state.settings.blockedDomains);
+        if (isFileUrl(freshUrl) && !(await canAccessFileUrls())) {
+          throw new Error(`Aborted: ${FILE_ACCESS_HINT}`);
+        }
+        const check = checkUrlAllowed(freshUrl, state.settings.blockedDomains, { allowFileScheme: true });
         if (!check.allowed) throw new Error(`Aborted: ${check.reason}`);
       }
       rpc.check();
@@ -1604,7 +1620,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     cdp.invalidateTabOwner(tabId, owner).catch(() => {});
   }
   if (changeInfo.url && !isBlankOrNewTabUrl(changeInfo.url)) {
-    const check = checkUrlAllowed(changeInfo.url, state.settings.blockedDomains);
+    const check = checkUrlAllowed(changeInfo.url, state.settings.blockedDomains, { allowFileScheme: true });
     if (!check.allowed && (cdp.tabOwners.get(tabId) || activeOverlays.has(tabId))) {
       cancelRpcs("Tab navigated to a blocked destination.", (rpc) => rpc.tabId === tabId);
       cdp.clearTabBuffers(tabId);
@@ -1616,7 +1632,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   // 3. Auto-reattach live overlay smoothly after page reload / navigation completes
   if (changeInfo.status === "complete" && activeOverlays.has(tabId) && !state.paused) {
     const url = tab?.url || "";
-    if (url && !isBlankOrNewTabUrl(url) && checkUrlAllowed(url, state.settings.blockedDomains).allowed) {
+    if (url && !isBlankOrNewTabUrl(url) && checkUrlAllowed(url, state.settings.blockedDomains, { allowFileScheme: true }).allowed) {
       const entry = activeOverlays.get(tabId);
       if (entry) {
         await cdp.notifyOverlay(tabId, {
@@ -1761,18 +1777,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case "ui:list_window_tabs": {
         const tabs = await chrome.tabs.query({ currentWindow: true });
+        const fileAccessAllowed = await canAccessFileUrls();
         const result = [];
         for (const t of tabs) {
           if (!t?.id) continue;
           const url = t.url || "";
           const blank = isBlankOrNewTabUrl(url);
+          const localFile = isFileUrl(url);
           if (!blank) {
-            const check = checkUrlAllowed(url, state.settings.blockedDomains);
+            const check = checkUrlAllowed(url, state.settings.blockedDomains, { allowFileScheme: true });
             if (!check.allowed) continue;
           }
           const owner = await tabGroups.getTabOwner(t);
           let domain = "";
-          if (!blank && url) {
+          if (localFile) {
+            domain = fileAccessAllowed ? "Local file" : "Local file (enable file access)";
+          } else if (!blank && url) {
             try {
               domain = new URL(url).hostname;
             } catch {
@@ -1802,7 +1822,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         const url = tab.url || "";
         if (!isBlankOrNewTabUrl(url)) {
-          const check = checkUrlAllowed(url, state.settings.blockedDomains);
+          if (isFileUrl(url) && !(await canAccessFileUrls())) {
+            sendResponse({ ok: false, error: FILE_ACCESS_HINT });
+            return;
+          }
+          const check = checkUrlAllowed(url, state.settings.blockedDomains, { allowFileScheme: true });
           if (!check.allowed) {
             sendResponse({ ok: false, error: `Cannot attach tab: ${check.reason}` });
             return;
@@ -1865,7 +1889,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         const url = active.url || "";
         if (!isBlankOrNewTabUrl(url)) {
-          const check = checkUrlAllowed(url, state.settings.blockedDomains);
+          if (isFileUrl(url) && !(await canAccessFileUrls())) {
+            sendResponse({ ok: false, error: FILE_ACCESS_HINT });
+            return;
+          }
+          const check = checkUrlAllowed(url, state.settings.blockedDomains, { allowFileScheme: true });
           if (!check.allowed) {
             sendResponse({ ok: false, error: `Cannot attach tab: ${check.reason}` });
             return;
@@ -1934,7 +1962,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, error: "No active webpage tab to pick from." });
           return;
         }
-        const check = checkUrlAllowed(active.url || "", state.settings.blockedDomains);
+        const activeUrl = active.url || "";
+        if (isFileUrl(activeUrl) && !(await canAccessFileUrls())) {
+          sendResponse({ ok: false, error: FILE_ACCESS_HINT });
+          return;
+        }
+        const check = checkUrlAllowed(activeUrl, state.settings.blockedDomains, { allowFileScheme: true });
         if (!check.allowed) {
           sendResponse({ ok: false, error: `Element picker blocked on this page: ${check.reason}` });
           return;

@@ -187,7 +187,7 @@ export class TabGroupManager {
     if (pruned) await this._persistSession();
 
     return Array.from(byId.values()).filter((t) => this._ownerOf(t) === id).map((t) => {
-      const check = t.url ? checkUrlAllowed(t.url, extraBlockedDomains) : { allowed: false };
+      const check = t.url ? checkUrlAllowed(t.url, extraBlockedDomains, { allowFileScheme: true }) : { allowed: false };
       return {
         tab_id: t.id,
         window_id: t.windowId,

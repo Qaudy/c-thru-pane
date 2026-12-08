@@ -753,6 +753,19 @@ export class CdpEngine {
         const VIEWPORT_ONLY = !ROOT_REF && ${Boolean(viewport_only)};
         const CONTAINER_SEL = 'tr, li, article, dialog, [role="row"], [role="listitem"]';
 
+        if (!ROOT_REF && document.contentType === 'application/pdf') {
+          return {
+            url: location.href,
+            title: document.title,
+            viewport: { width: window.innerWidth, height: window.innerHeight, scrollY: 0 },
+            tree: '[Chrome PDF Viewer: text is rendered inside the built-in PDF plugin and cannot be extracted from the DOM. Use screenshot / zoom_screenshot and scroll to read pages visually.]',
+            refs: {},
+            node_count: 0,
+            truncated: false,
+            is_pdf: true,
+          };
+        }
+
         let startNode = document.body;
         if (ROOT_REF) {
           startNode = __cthruLookupRef(ROOT_REF);
@@ -972,6 +985,14 @@ export class CdpEngine {
       tabId,
       `(() => {
         ${IS_SENSITIVE_FN}
+        if (document.contentType === 'application/pdf') {
+          return {
+            url: location.href,
+            title: document.title,
+            text: '[Chrome PDF Viewer: text is rendered inside the built-in PDF plugin and cannot be extracted from the DOM. Use screenshot / zoom_screenshot and scroll to read pages visually.]',
+            is_pdf: true,
+          };
+        }
         if (!document.body) return { url: location.href, title: document.title, text: '' };
         const BLOCK = new Set(['P','DIV','SECTION','ARTICLE','LI','TR','H1','H2','H3','H4','H5','H6','BR','HEADER','FOOTER','MAIN','NAV','BLOCKQUOTE','PRE']);
         const out = [];
@@ -1122,6 +1143,7 @@ export class CdpEngine {
             viewport.offsetLeft !== 0 || viewport.offsetTop !== 0 ||
             typeof chrome.dom?.openOrClosedShadowRoot !== "function") return null;
         const rects = [];
+        const isTopLevelPdf = document.contentType === "application/pdf";
         function collect(root) {
           for (const element of root.querySelectorAll("*")) {
             const shadow = element.namespaceURI === "http://www.w3.org/1999/xhtml"
@@ -1132,9 +1154,15 @@ export class CdpEngine {
             const autocomplete = element.getAttribute("autocomplete") || "";
             const metadata = ["name", "id", "aria-label", "placeholder"]
               .map((name) => element.getAttribute(name) || "").join(" ");
+            // Top-level Chrome PDF Viewer wraps the PDF in a single <embed type="application/pdf">;
+            // do not black out the entire PDF document, while still masking any other embeds/frames/inputs.
+            const isPdfViewerEmbed =
+              isTopLevelPdf &&
+              element.tagName === "EMBED" &&
+              type.toLowerCase() === "application/pdf";
             // Mask the entire rendered frame, including inaccessible cross-origin
             // frames. A descendant's rect does not account for iframe transforms.
-            if (["IFRAME", "FRAME", "FENCEDFRAME", "OBJECT", "EMBED"].includes(element.tagName) ||
+            if ((!isPdfViewerEmbed && ["IFRAME", "FRAME", "FENCEDFRAME", "OBJECT", "EMBED"].includes(element.tagName)) ||
                 /^password$/i.test(type) ||
                 /(password|cc-number|cc-csc|cc-exp|one-time-code|otp)/i.test(autocomplete) ||
                 /(password|passcode|credit.?card|card.?number|cvv|cvc|ssn|one.?time|otp|secret.?key|api.?key)/i.test(metadata)) {
@@ -1666,7 +1694,10 @@ export class CdpEngine {
     const dx = direction === "left" ? -amt : direction === "right" ? amt : 0;
     const dy = direction === "up" ? -amt : direction === "down" ? amt : 0;
 
-    const vp = await this._evalIsolated(tabId, `({ w: window.innerWidth || 1280, h: window.innerHeight || 800 })`).catch(() => ({ w: 1280, h: 800 }));
+    const vp = await this._evalIsolated(
+      tabId,
+      `({ w: window.innerWidth || 1280, h: window.innerHeight || 800, isPdf: document.contentType === 'application/pdf' })`
+    ).catch(() => ({ w: 1280, h: 800, isPdf: false }));
     const sx = Math.round(vp.w * (direction === "left" ? 0.35 : direction === "right" ? 0.65 : 0.5));
     const sy = Math.round(vp.h * (direction === "up" ? 0.35 : direction === "down" ? 0.65 : 0.5));
     await this.notifyOverlay(tabId, {
@@ -1677,6 +1708,16 @@ export class CdpEngine {
       y: sy,
       waitForArrive: true,
     });
+    if (vp.isPdf) {
+      await this.send(tabId, "Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        x: sx,
+        y: sy,
+        deltaX: dx,
+        deltaY: dy,
+      });
+      return { ok: true, scrolled_pdf: true, delta: { x: dx, y: dy } };
+    }
     const pos = await this._evalIsolated(
       tabId,
       `(() => { window.scrollBy({ left: ${dx}, top: ${dy}, behavior: 'instant' }); return { x: Math.round(window.scrollX), y: Math.round(window.scrollY) }; })()`
