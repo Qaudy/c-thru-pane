@@ -1,41 +1,55 @@
-<div align="center">
+<p align="center">
+  <img src="docs/images/hero-banner.png" alt="C-Thru — Security-first multi-agent browser companion" width="100%" />
+</p>
 
-<img src="docs/images/hero-banner.png" alt="C-Thru — Security-first multi-agent browser companion" width="100%" />
+<p align="center">
+  <a href="https://github.com/Qaudy/c-thru-pane/releases"><img src="https://img.shields.io/badge/Version-0.4.1-111110?style=for-the-badge&labelColor=1A1A18" alt="Version 0.4.1"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Source%20Available-F59E0B?style=for-the-badge&labelColor=1A1A18" alt="Source Available"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%2B-3B82F6?style=for-the-badge&labelColor=1A1A18" alt="Python 3.11+"></a>
+  <a href="extension/manifest.json"><img src="https://img.shields.io/badge/Extension-Manifest%20V3-10B981?style=for-the-badge&labelColor=1A1A18" alt="Manifest V3"></a>
+  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-Zero--Trust-EF4444?style=for-the-badge&labelColor=1A1A18" alt="Zero-Trust Security"></a>
+</p>
 
-**A security-first, non-blocking multi-agent browser companion for Chrome, Vivaldi, Brave, Edge, and Arc.**
+<p align="center">
+  <a href="#quick-install">Quick Install</a> · <a href="#quick-start">Quick Start</a> · <a href="#first-run-troubleshooting">Troubleshooting</a> · <a href="#hermes-transport-cli-stdin-vs-persistent-gateway-api">Hermes Setup</a> · <a href="#safety-modes">Safety Modes</a> · <a href="#mcp-toolset">MCP Tools</a> · <a href="#cli-reference">CLI</a> · <a href="SECURITY.md">Security</a>
+</p>
 
-Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom profiles), and any **MCP agent** work alongside you across your home and work browsers—running either **locally on the same machine** or **remotely** over SSH, Tailscale, or any TLS proxy.
+**A security-first, non-blocking multi-agent browser companion for Chrome, Vivaldi, Brave, Edge, and Arc.** Let **Hermes** (and all custom profiles), **Claude Code**, **Codex**, **Antigravity**, and any **MCP agent** work alongside you inside your real signed-in browser—without ever stealing focus, hijacking your window, or running with all-or-nothing permissions.
 
-[![Version](https://img.shields.io/badge/version-0.4.1-111110?style=flat-square&labelColor=1A1A18)](https://github.com/Qaudy/c-thru-pane)
-[![License: Source Available](https://img.shields.io/badge/license-Source%20Available-F59E0B?style=flat-square&labelColor=1A1A18)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3B82F6?style=flat-square&labelColor=1A1A18)](pyproject.toml)
-[![Manifest V3](https://img.shields.io/badge/extension-Manifest%20V3-F59E0B?style=flat-square&labelColor=1A1A18)](extension/manifest.json)
-[![Security](https://img.shields.io/badge/security-zero--trust-EF4444?style=flat-square&labelColor=1A1A18)](SECURITY.md)
+Run the Hub locally on your laptop or remotely on a Raspberry Pi / VPS over SSH, Tailscale, or any TLS proxy (~35–60 MB RAM, ~0% idle CPU).
 
-[Requirements](#requirements--dependencies) · [Quick Start](#quick-start) · [Troubleshooting](#first-run-troubleshooting) · [Hermes Setup](#hermes-transport-cli-stdin-vs-persistent-gateway-api) · [Safety Modes](#safety-modes) · [MCP Tools](#mcp-toolset) · [CLI Reference](#cli-reference) · [Security](SECURITY.md)
-
-</div>
+<table>
+<tr><td><b>See-through &amp; non-blocking</b></td><td>Every click, keystroke, scroll, DOM read, and screenshot runs over per-tab background CDP (<code>chrome.debugger</code>)—never stealing focus or switching your active tab.</td></tr>
+<tr><td><b>Live per-agent cursors</b></td><td>Each agent gets its own color-coded tab group and a closed Shadow DOM overlay (<code>pointer-events: none</code>) with a gliding cursor, soft tab border, and top-center working notch with a <b>Stop</b> button—while your own clicks pass straight through.</td></tr>
+<tr><td><b>Every agent, one side panel</b></td><td>Auto-discovers <code>hermes</code>, <code>~/.hermes/profiles/*</code>, <code>claude</code>, <code>codex</code>, and <code>agy</code>, plus any external MCP client. Pick page elements to attach to prompts, or let terminal agents message you directly via <code>chat_post</code>.</td></tr>
+<tr><td><b>Native Hermes Gateway &amp; CLI</b></td><td>Streams directly from your running Hermes Gateway API (<code>127.0.0.1:8642/p/&lt;profile&gt;/v1</code> with automatic loopback <code>API_SERVER_KEY</code> discovery) or falls back cleanly to CLI <code>stdin</code> (<code>--query-file -</code>).</td></tr>
+<tr><td><b>Reactive &amp; remote-ready</b></td><td>Auto-connects on browser launch with a 25s keepalive heartbeat, native desktop approval notifications when the panel is closed, and Hub-persisted chat history (per-browser or shared across home &amp; work browsers).</td></tr>
+<tr><td><b>Zero-trust by default</b></td><td>Strict per-agent tab opt-in, CDP isolated-world DOM probes, fail-closed pixel redaction on screenshots (passwords, payment fields, cross-origin iframes), per-agent bound MCP tokens, a Kill Switch, and a 30 actions/min circuit breaker.</td></tr>
+</table>
 
 ---
 
-## Quick Start
+## Quick Install
 
-**Start here:** one computer, Chrome, and one agent you already use. No Pi or Tailscale needed. The **Hub** is the C-Thru program that connects your browser extension to your agent.
+**Start here:** one computer, Chrome, and one agent you already use. No Pi or Tailscale needed. Make sure [Git](https://git-scm.com/install/) is installed and sign in to your agent once in a terminal.
 
-### 1. Install C-Thru
+### Linux, macOS, WSL2
 
-On the computer where your agent runs, make sure [Git](https://git-scm.com/install/) is installed and start your agent once in a terminal to check it is signed in.
-
-Run this **from any folder** (automatically installs `uv` if needed, installs `cthru`, and adds it to your `PATH`):
-
-```sh
-# macOS / Linux
+```bash
 curl -LsSf https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/install.sh | sh
 ```
 
+### Windows (PowerShell)
+
 ```powershell
-# Windows (PowerShell)
-powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/install.ps1 | iex"
+iex (irm https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/install.ps1)
+```
+
+After installation:
+
+```bash
+source ~/.bashrc    # reload shell (or: source ~/.zshrc, or open a new terminal)
+cthru serve         # start the Hub
 ```
 
 <details>
@@ -47,9 +61,11 @@ uv tool install --upgrade --from "git+https://github.com/Qaudy/c-thru-pane.git" 
 
 </details>
 
-Open a new terminal if `cthru` is not in your current session's `PATH` yet. You don't need `uv run` or a repo clone to use C-Thru.
+---
 
-### 2. Start the Hub and connect Chrome
+## Quick Start
+
+### 1. Start the Hub and connect Chrome
 
 In one terminal, run `cthru serve` and leave it open. In a second terminal, run:
 
@@ -62,11 +78,23 @@ cthru pair home-chrome --label "Home Chrome"
 3. In C-Thru's settings, click **Use localhost**. Enter `home-chrome` as the **Device Name** and paste the token printed by the pairing command. Keep the token private.
 4. Click **Save & Connect**. Check that the extension says **Connected**.
 
-### 3. Try one message
+### 2. Try one message
 
 1. Choose your agent at the top of the C-Thru panel and select **Read-Only** in settings.
 2. Open [example.com](https://example.com/). Click **+** next to the C-Thru message box and attach that tab.
 3. Ask: **What’s the heading on the tab I attached?** You should see “Example Domain.” If the agent can reply but has no browser tools, see [Connect your agent's browser tools](#connect-your-agents-browser-tools).
+
+### Common commands at a glance
+
+```bash
+cthru serve              # Start the Hub (WS gateway :8765 + local MCP :8766)
+cthru pair home-chrome   # Generate a one-time pairing token for a browser
+cthru doctor             # Diagnose Hub, config, service, tunnel, and Hermes API
+cthru status             # Show live connected browsers and attached tabs
+cthru agents             # List auto-discovered CLIs and Hermes profiles
+cthru wire               # Wire C-Thru MCP tools into detected agent configs
+cthru install-service    # Install a 24/7 systemd --user service on Linux / Pi
+```
 
 ## First-run troubleshooting
 
@@ -75,7 +103,7 @@ cthru pair home-chrome --label "Home Chrome"
 | **Offline** or **Disconnected** | On the Hub computer, run `cthru doctor`. Make sure `cthru serve` is still running, the Hub URL is correct, and the device name and pairing token came from the same pairing. Use `cthru status` to see connected browsers. |
 | **Agent missing or not signed in** | Run `cthru agents` on the Hub computer. Sign in to the agent there as the same OS user that runs the Hub. The browser computer may be a different machine. |
 | **Codex says “Not inside a trusted directory”** | If the error also mentions `--skip-git-repo-check`, [see the Codex workspace fix](#codex-workspace-is-not-a-git-repository). Do not enable global trust or disable sandboxing. |
-| **Hermes reports an unavailable session source** | Install the current Hub version using the Quick Start, then restart it. Current C-Thru uses `cli` as the Hermes CLI session source. For a first setup, start the Hub with `cthru serve --hermes-transport cli` rather than adding a Gateway. A per-agent transport in `agents.json` overrides this flag. |
+| **Hermes reports an unavailable session source** | Install the current Hub version using the Quick Install above, then restart it. Current C-Thru uses `cli` as the Hermes CLI session source. For a first setup, start the Hub with `cthru serve --hermes-transport cli` rather than adding a Gateway. A per-agent transport in `agents.json` overrides this flag. |
 
 ### Codex workspace is not a Git repository
 
@@ -91,6 +119,8 @@ Replace `home-chrome` and `codex` with the exact device and agent IDs if you use
 
 Test Hermes directly on the Hub computer as the same OS user, using the same profile as in C-Thru. Check `hermes --version`. If Hermes itself is outdated or cannot start a chat, follow the [Hermes CLI update instructions](https://hermes-agent.nousresearch.com/docs/reference/cli-commands), test it again, then restart the Hub. Updating the browser extension alone doesn't update either the Hub or Hermes.
 
+---
+
 ## Advanced setup
 
 - [Remote browsers and an always-on Pi](#remote-browsers-and-an-always-on-pi)
@@ -100,27 +130,10 @@ Test Hermes directly on the Hub computer as the same OS user, using the same pro
 - [Develop from a checkout](#development--contributing)
 
 <details>
-<summary>How C-Thru works and complete requirements</summary>
-
-## Why C-Thru?
-
-Most browser automation tools hijack your window, steal focus, or run with all-or-nothing permissions. **C-Thru** (`cthru`) is built to stay out of your way while keeping you in complete control:
-
-| Capability | How it works |
-| :--- | :--- |
-| **See-through & non-blocking** | Every click, keystroke, scroll, DOM read, and screenshot runs over per-tab background CDP (`chrome.debugger`)—never stealing focus or switching your active tab. |
-| **Live per-agent cursor & overlay** | A closed Shadow DOM overlay (`pointer-events: none`) renders a Fitts's-law gliding cursor in each agent's custom color, a soft edge border, a top-center working notch with a **Stop** button, and an anti-snooping action tag—while your own clicks pass straight through. |
-| **Reactive background tabs & desktop approvals** | Auto-connects on browser launch with a 25s keepalive heartbeat. Terminal/MCP agents can open fresh background tabs without you ever opening the side panel, and approvals pop native desktop notifications when the panel is closed (high-risk/sensitive actions always open the side panel for full inspection). |
-| **Multi-agent side panel + Hub-synced chat** | Chat directly with auto-discovered agents (`agy`, `codex`, `claude`, `hermes`, and `~/.hermes/profiles/*`), pick webpage elements to attach to messages, or let terminal agents message you directly in the browser chat via `chat_post`. Chat history persists privately on the Hub (per-browser or shared across browsers). |
-| **Zero-trust by default** | Strict per-agent tab opt-in, execution-time policy & origin re-verification, fail-closed pixel redaction for passwords/payment fields and cross-origin iframes, one-click Kill Switch, and a 30 actions/min circuit breaker. |
-| **Lightweight & cross-platform** | One async Python (`uv`) daemon (~35–60 MB RAM, ~0% idle CPU) running on **Linux, macOS, and Windows**—paired with a zero-build MV3 extension. |
-
----
+<summary>Complete requirements &amp; port security notes</summary>
 
 > [!IMPORTANT]
 > Only port `8765` (`/ws`) should ever be tunneled or proxied for remote browsers. Port `8766` (`/mcp` and `/internal/*`) is strictly bound to `127.0.0.1`. See [SECURITY.md](SECURITY.md) for the full threat model.
-
----
 
 ## Requirements & Dependencies
 
