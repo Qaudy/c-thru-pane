@@ -603,3 +603,31 @@ def test_cli_mcp_token_per_agent_lifecycle(tmp_path: Path, monkeypatch, capsys):
     assert main(["mcp-token"]) == 0
     global_tok = capsys.readouterr().out.strip()
     assert global_tok.startswith("ctmcp_")
+
+
+def test_default_config_dir_prefers_dot_cthru_with_legacy_fallback(tmp_path: Path, monkeypatch) -> None:
+    from c_thru_pane.config import default_config_dir
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.delenv("CTHRU_HOME", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    # New install defaults to ~/.cthru
+    assert default_config_dir() == fake_home / ".cthru"
+
+    # Existing legacy ~/.config/c-thru-pane is preserved automatically when ~/.cthru doesn't exist
+    legacy = fake_home / ".config" / "c-thru-pane"
+    legacy.mkdir(parents=True)
+    assert default_config_dir() == legacy
+
+    # Once ~/.cthru exists, it takes precedence over legacy
+    primary = fake_home / ".cthru"
+    primary.mkdir()
+    assert default_config_dir() == primary
+
+    # CTHRU_HOME always overrides both
+    custom = tmp_path / "custom_cthru"
+    monkeypatch.setenv("CTHRU_HOME", str(custom))
+    assert default_config_dir() == custom

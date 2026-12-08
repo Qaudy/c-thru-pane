@@ -17,6 +17,12 @@ Write-Host "Installing C-Thru (cthru)..."
 uv tool install --upgrade --from $RepoUrl c-thru-pane
 uv tool update-shell | Out-Null
 
+$legacyDir = Join-Path $env:USERPROFILE ".config\c-thru-pane"
+$cthruDir = Join-Path $env:USERPROFILE ".cthru"
+if (-not (Test-Path $legacyDir) -and -not (Test-Path $cthruDir)) {
+    New-Item -ItemType Directory -Path $cthruDir -Force | Out-Null
+}
+
 $cthruCmd = Get-Command cthru -ErrorAction SilentlyContinue
 if ($cthruCmd) {
     Write-Host ""

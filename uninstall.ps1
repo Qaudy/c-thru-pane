@@ -1,5 +1,5 @@
 # C-Thru one-line uninstaller for Windows (PowerShell).
-# Safely removes surgical MCP config entries, the global CLI, and ~/.config/c-thru-pane.
+# Safely removes surgical MCP config entries, the global CLI, and ~/.cthru (plus legacy ~/.config/c-thru-pane).
 $ErrorActionPreference = "SilentlyContinue"
 
 Write-Host "Uninstalling C-Thru..."
@@ -72,9 +72,13 @@ if (Get-Command uv -ErrorAction SilentlyContinue) {
     uv tool uninstall c-thru-pane | Out-Null
 }
 
-$cfgDir = Join-Path $env:USERPROFILE ".config\c-thru-pane"
-if (Test-Path $cfgDir) {
-    Remove-Item -Recurse -Force $cfgDir
+foreach ($dir in @(
+    (Join-Path $env:USERPROFILE ".cthru"),
+    (Join-Path $env:USERPROFILE ".config\c-thru-pane")
+)) {
+    if (Test-Path $dir) {
+        Remove-Item -Recurse -Force $dir
+    }
 }
 
 Write-Host ""

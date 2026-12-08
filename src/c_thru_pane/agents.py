@@ -251,7 +251,7 @@ def _scan_hermes_profiles(
 
 
 def _load_custom_agent_entries(agents_json_path: Path) -> list[tuple[str, dict[str, Any]]]:
-    """Load optional ~/.config/c-thru-pane/agents.json in dict, list, or {agents: [...]} shape."""
+    """Load optional ~/.cthru/agents.json in dict, list, or {agents: [...]} shape."""
     if not agents_json_path.exists():
         return []
     try:

@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # C-Thru one-line uninstaller for macOS and Linux.
-# Safely removes the systemd user service, surgical MCP config entries, global CLI, and ~/.config/c-thru-pane.
+# Safely removes the systemd user service, surgical MCP config entries, global CLI, and ~/.cthru (plus legacy ~/.config/c-thru-pane).
 set -eu
 
 echo "Uninstalling C-Thru..."
@@ -84,7 +84,7 @@ elif [ -x "$HOME/.local/bin/uv" ]; then
 fi
 
 # 4. Remove C-Thru config, tokens, workspaces, and chat history
-rm -rf "$HOME/.config/c-thru-pane"
+rm -rf "$HOME/.cthru" "$HOME/.config/c-thru-pane"
 
 echo ""
 echo "C-Thru uninstalled. Your agents and their other settings were left untouched."

@@ -66,9 +66,14 @@ def default_config_dir() -> Path:
     env_dir = os.environ.get("CTHRU_HOME")
     if env_dir:
         return Path(env_dir).expanduser()
+    primary = Path.home() / ".cthru"
+    if primary.exists():
+        return primary
     xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
-    return base / "c-thru-pane"
+    legacy = (Path(xdg).expanduser() if xdg else Path.home() / ".config") / "c-thru-pane"
+    if legacy.exists():
+        return legacy
+    return primary
 
 
 def _ensure_private_dir(path: Path) -> None:
@@ -146,7 +151,7 @@ class BridgeConfig:
 
 
 class ConfigStore:
-    """Manages ~/.config/c-thru-pane/state.json with strict perms, flock, and live reload."""
+    """Manages ~/.cthru/state.json (with legacy ~/.config/c-thru-pane fallback), strict perms, flock, and live reload."""
 
     def __init__(self, config_dir: Path | None = None):
         self.config_dir = config_dir or default_config_dir()

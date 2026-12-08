@@ -21,6 +21,12 @@ echo "Installing C-Thru (cthru)..."
 uv tool install --upgrade --from "$REPO_URL" c-thru-pane
 uv tool update-shell >/dev/null 2>&1 || true
 
+# Create ~/.cthru home directory (0700) for new installs unless legacy ~/.config/c-thru-pane exists
+if [ ! -d "$HOME/.config/c-thru-pane" ] && [ ! -e "$HOME/.cthru" ]; then
+  mkdir -p "$HOME/.cthru"
+  chmod 700 "$HOME/.cthru" 2>/dev/null || true
+fi
+
 export PATH="$HOME/.local/bin:$PATH"
 
 if command -v cthru >/dev/null 2>&1; then

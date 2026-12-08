@@ -132,7 +132,7 @@ cthru install-service    # Install a 24/7 systemd --user service on Linux / Pi
 C-Thru runs Codex in a separate folder for each paired browser and agent, not in the folder where you cloned C-Thru. If Codex's message mentions `--skip-git-repo-check`, it's checking for a Git repository. After the failed turn has created its folder, initialise Git **only in that existing C-Thru workspace**, on the Hub as the user who runs it. For the example browser pairing above and the standard Codex agent, run:
 
 ```bash
-git -C "$HOME/.config/c-thru-pane/workspaces/my-browser/codex" init
+git -C "$HOME/.cthru/workspaces/my-browser/codex" init
 ```
 
 Replace `my-browser` and `codex` with the exact device and agent IDs if you used different names. Use the actual config directory if you customised it. This creates local Git metadata only; it does not publish anything or change Codex trust settings. Try the chat again. If it still fails, keep the exact error and `codex --version`: a separate trust or policy message needs a different fix.
@@ -225,13 +225,13 @@ Side-panel chat turns default to a **180s** idle timeout and **900s** wall-clock
 cthru serve --chat-idle-timeout 180 --chat-wall-timeout 900
 ```
 
-Chat workspaces live under `workspaces/<device_id>/<agent_id>` and Hub-persisted chat transcripts live under `chats/` (`chats/devices/<device_id>/<agent_id>.json` for **This browser only** or `chats/shared/<agent_id>.json` for **Shared across browsers**, created lazily on the first message and capped at 80 messages/agent) inside `~/.config/c-thru-pane` (`0700` dir, `0600` files). Browser-side `chrome.storage.local` stores your Hub URL, device token, safety mode, colors, and an offline cache of the synced chat history.
+Chat workspaces live under `workspaces/<device_id>/<agent_id>` and Hub-persisted chat transcripts live under `chats/` (`chats/devices/<device_id>/<agent_id>.json` for **This browser only** or `chats/shared/<agent_id>.json` for **Shared across browsers**, created lazily on the first message and capped at 80 messages/agent) inside `~/.cthru` (`0700` dir, `0600` files; existing `~/.config/c-thru-pane` installs remain supported automatically). Browser-side `chrome.storage.local` stores your Hub URL, device token, safety mode, colors, and an offline cache of the synced chat history.
 
 </details>
 
 ### Connect your agent's browser tools
 
-Inspect all detected CLIs (`agy`, `codex`, `claude`, `hermes`), `~/.hermes/profiles/*` profiles, and custom entries from `~/.config/c-thru-pane/agents.json`:
+Inspect all detected CLIs (`agy`, `codex`, `claude`, `hermes`), `~/.hermes/profiles/*` profiles, and custom entries from `~/.cthru/agents.json`:
 
 ```bash
 cthru agents
@@ -288,7 +288,7 @@ CTHRU_HERMES_API_KEY="sk-..." cthru serve \
 
 Supported environment variables: `CTHRU_HERMES_TRANSPORT` (`cli` | `auto` | `api`), `CTHRU_HERMES_API_URL` (default `http://127.0.0.1:8642`), `CTHRU_HERMES_API_KEY_ENV`, and `CTHRU_HERMES_API_KEY`.
 
-#### Option 2: Per-agent / custom-port / display-name overrides in `~/.config/c-thru-pane/agents.json`
+#### Option 2: Per-agent / custom-port / display-name overrides in `~/.cthru/agents.json`
 
 Per-agent entries override global `cthru serve` flags — useful if you want to **rename your default Hermes profile** (which lives in `~/.hermes/` rather than `~/.hermes/profiles/` and shows up as `Hermes` by default), configure only specific profiles to use the API, or point a standalone profile at its own port (e.g. `8643`):
 
@@ -395,7 +395,7 @@ curl -LsSf https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/uninstall.sh
 iex (irm https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/uninstall.ps1)
 ```
 
-This stops and removes the `systemd --user` service (Linux), surgically removes only the `c-thru-pane` / `c_thru_pane` MCP entries from Claude/Codex/Hermes configs (leaving all other agent settings untouched), uninstalls `cthru`, and deletes `~/.config/c-thru-pane`. Finally, click **Remove** on **C-Thru** in `chrome://extensions` (and delete any cloned repo folder if you cloned it manually).
+This stops and removes the `systemd --user` service (Linux), surgically removes only the `c-thru-pane` / `c_thru_pane` MCP entries from Claude/Codex/Hermes configs (leaving all other agent settings untouched), uninstalls `cthru`, and deletes `~/.cthru` (and legacy `~/.config/c-thru-pane`). Finally, click **Remove** on **C-Thru** in `chrome://extensions` (and delete any cloned repo folder if you cloned it manually).
 
 ---
 
