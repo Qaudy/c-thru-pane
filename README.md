@@ -359,6 +359,37 @@ node tests/test_extension_policy.mjs
 
 ---
 
+## Uninstall
+
+<details>
+<summary>Completely remove C-Thru from a machine</summary>
+
+**Linux / macOS:**
+
+```bash
+# Stop and remove systemd user service (Linux only)
+systemctl --user disable --now c-thru-pane 2>/dev/null || true
+rm -f ~/.config/systemd/user/c-thru-pane.service
+systemctl --user daemon-reload 2>/dev/null || true
+
+# Uninstall the global CLI and remove config, tokens, workspaces, and chat history
+uv tool uninstall c-thru-pane 2>/dev/null || true
+rm -rf ~/.config/c-thru-pane
+```
+
+**Windows (PowerShell):**
+
+```powershell
+uv tool uninstall c-thru-pane
+Remove-Item -Recurse -Force "$env:USERPROFILE\.config\c-thru-pane" -ErrorAction SilentlyContinue
+```
+
+Then remove the **C-Thru** extension from `chrome://extensions` (and delete the unzipped extension folder). If you ran `cthru wire`, remove the `c-thru-pane` MCP entry from your agent configs or restore the `.bak` files it created.
+
+</details>
+
+---
+
 ## License
 
 **Source-Available — All Rights Reserved** © 2026 Qaudy. Free for **personal, non-commercial use** and Pull Requests back to this repository. Commercial use, redistribution, and competing forks/republishing are prohibited without a commercial license. See [LICENSE](LICENSE) for full terms.
