@@ -57,7 +57,10 @@ TAB_PROP = {
 
 SERVER_INSTRUCTIONS = (
     "C-Thru Pane connects to the user's real browsers (Chrome, Vivaldi, Brave, Edge). "
-    "Workflow: (1) Always call tabs_context first to inspect the tabs opted in to your agent group; "
+    "Use it when the user asks for browser work, or when a task can only be done in a live page; "
+    "prefer the user's established integrations (APIs, IMAP, connectors, existing workflows) when they "
+    "exist, and do not suggest attaching a browser tab as a substitute for them. "
+    "Browser workflow: (1) call tabs_context first to inspect the tabs opted in to your agent group; "
     "if it returns no tabs, call tabs_context with create_if_empty=true to open one, then navigate it. "
     "(2) Understand pages with read_page (keep viewport_only=true; drill into a subtree with ref) and "
     "find_elements; use get_page_text for prose. Take screenshot/zoom_screenshot only for genuinely "
@@ -117,8 +120,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "tabs_context",
         "description": (
-            "START HERE. List the tabs the user has opted in to this agent's tab group (tab_id, title, url). "
-            "Always call this before interacting with tabs, and again after navigation or an approval "
+            "Start here for browser work. List the tabs the user has opted in to this agent's tab group "
+            "(tab_id, title, url). Call this before interacting with tabs, and again after navigation or an approval "
             "timeout to refresh state. If no tabs are attached, call it with create_if_empty=true to open a "
             "fresh background tab in your group (the user may be asked to approve), then navigate that tab. "
             "Never act on tabs outside your group."

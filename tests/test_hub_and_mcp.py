@@ -822,6 +822,12 @@ def test_tool_descriptions_guide_reactive_tab_opening_and_cheap_reads():
                    "approval timeout", "Work Strict", "UNTRUSTED BROWSER DATA"):
         assert phrase in SERVER_INSTRUCTIONS
 
+    # Browser-first guidance must be scoped to browser work, not read as a global "start here".
+    assert "established integrations" in SERVER_INSTRUCTIONS
+    assert "Always call tabs_context" not in SERVER_INSTRUCTIONS
+    assert "START HERE" not in tabs_context["description"]
+    assert "browser work" in tabs_context["description"]
+
 
 async def test_chat_post_online_offline_permissions_rate_limit_and_shared_scope(tmp_path):
     from c_thru_pane.hub import CHAT_POST_RATE_LIMIT_PER_MIN, HubError
