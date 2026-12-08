@@ -2,6 +2,7 @@
 // NEVER steals window focus or switches the user's active tab.
 
 import { checkUrlAllowed, scrubHeaders, scrubUrl } from "../shared/policy.js";
+import { extractPdfTextFromUrl } from "./pdf_extract.js";
 
 const CDP_VERSION = "1.3";
 const MAX_RING_ITEMS = 150;
@@ -758,9 +759,9 @@ export class CdpEngine {
             url: location.href,
             title: document.title,
             viewport: { width: window.innerWidth, height: window.innerHeight, scrollY: 0 },
-            tree: '[Chrome PDF Viewer: text is rendered inside the built-in PDF plugin and cannot be extracted from the DOM. Use screenshot / zoom_screenshot and scroll to read pages visually.]',
+            text: '',
             refs: {},
-            node_count: 0,
+            ref_count: 0,
             truncated: false,
             is_pdf: true,
           };
@@ -959,6 +960,32 @@ export class CdpEngine {
       throw new Error(data.error);
     }
 
+    if (data?.is_pdf && data.url) {
+      try {
+        const pdf = await extractPdfTextFromUrl(data.url);
+        return {
+          url: scrubUrl(data.url),
+          title: data.title,
+          viewport: data.viewport,
+          ref_count: 0,
+          truncated: pdf.truncated,
+          is_pdf: true,
+          page_count: pdf.page_count,
+          text: pdf.text,
+        };
+      } catch (err) {
+        return {
+          url: scrubUrl(data.url),
+          title: data.title,
+          viewport: data.viewport,
+          ref_count: 0,
+          truncated: false,
+          is_pdf: true,
+          text: `[PDF text extraction failed: ${err?.message || String(err)}]`,
+        };
+      }
+    }
+
     let cache = this.refCache.get(tabId);
     if (!cache) {
       cache = new Map();
@@ -1039,6 +1066,26 @@ export class CdpEngine {
         return { url: location.href, title: document.title, text };
       })()`
     );
+    if (res?.is_pdf && res.url) {
+      try {
+        const pdf = await extractPdfTextFromUrl(res.url);
+        return {
+          url: scrubUrl(res.url),
+          title: res.title,
+          is_pdf: true,
+          page_count: pdf.page_count,
+          truncated: pdf.truncated,
+          text: pdf.text,
+        };
+      } catch (err) {
+        return {
+          url: scrubUrl(res.url),
+          title: res.title,
+          is_pdf: true,
+          text: `[PDF text extraction failed: ${err?.message || String(err)}]`,
+        };
+      }
+    }
     return { ...res, url: scrubUrl(res.url) };
   }
 
@@ -1119,6 +1166,32 @@ export class CdpEngine {
         return { url: location.href, matches };
       })()`
     );
+    if (data?.is_pdf && data.url) {
+      try {
+        const pdf = await extractPdfTextFromUrl(data.url);
+        return {
+          url: scrubUrl(data.url),
+          title: data.title,
+          viewport: data.viewport,
+          ref_count: 0,
+          truncated: pdf.truncated,
+          is_pdf: true,
+          page_count: pdf.page_count,
+          text: pdf.text,
+        };
+      } catch (err) {
+        return {
+          url: scrubUrl(data.url),
+          title: data.title,
+          viewport: data.viewport,
+          ref_count: 0,
+          truncated: false,
+          is_pdf: true,
+          text: `[PDF text extraction failed: ${err?.message || String(err)}]`,
+        };
+      }
+    }
+
     let cache = this.refCache.get(tabId);
     if (!cache) {
       cache = new Map();
@@ -1126,6 +1199,26 @@ export class CdpEngine {
     }
     for (const m of res.matches || []) {
       cache.set(m.ref, m);
+    }
+    if (res?.is_pdf && res.url) {
+      try {
+        const pdf = await extractPdfTextFromUrl(res.url);
+        return {
+          url: scrubUrl(res.url),
+          title: res.title,
+          is_pdf: true,
+          page_count: pdf.page_count,
+          truncated: pdf.truncated,
+          text: pdf.text,
+        };
+      } catch (err) {
+        return {
+          url: scrubUrl(res.url),
+          title: res.title,
+          is_pdf: true,
+          text: `[PDF text extraction failed: ${err?.message || String(err)}]`,
+        };
+      }
     }
     return { ...res, url: scrubUrl(res.url) };
   }

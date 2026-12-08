@@ -1681,6 +1681,41 @@ for (const [name, settings, shouldConnect] of [
   assert.equal(calls.filter(([kind]) => kind === "offscreen:close").length, 1);
 }
 
+// In-extension PDF text extraction (MV3 service-worker compatible, no Worker constructor)
+{
+  const { extractPdfTextFromBytes } = await import("../extension/background/pdf_extract.js");
+  const samplePdf = `%PDF-1.4
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj
+4 0 obj << /Length 73 >> stream
+BT /F1 12 Tf 72 720 Td (Spier Wine Farm Estimate: R45,000 excl VAT) Tj ET
+endstream endobj
+5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000000365 00000 n 
+trailer << /Size 6 /Root 1 0 R >>
+startxref
+435
+%%EOF`;
+  const extracted = await extractPdfTextFromBytes(new TextEncoder().encode(samplePdf));
+  assert.equal(extracted.page_count, 1);
+  assert.equal(extracted.has_selectable_text, true);
+  assert.equal(extracted.truncated, false);
+  assert.match(extracted.text, /Spier Wine Farm Estimate: R45,000 excl VAT/);
+
+  await assert.rejects(
+    () => extractPdfTextFromBytes(new TextEncoder().encode("not a pdf at all")),
+    /valid PDF/i
+  );
+}
+
 for (const path of await readdir(extensionRoot, { recursive: true })) {
   if (!path.endsWith(".js")) continue;
   const source = await readFile(new URL(path, extensionRoot), "utf8");
