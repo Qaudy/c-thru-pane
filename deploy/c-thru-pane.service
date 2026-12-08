@@ -1,3 +1,22 @@
+# C-Thru Pane Hub — systemd --user service template
+#
+# Recommended: auto-generate this unit with your host's actual repo and `uv` paths:
+#   uv run cthru install-service
+#
+# Or copy this file to ~/.config/systemd/user/c-thru-pane.service and override
+# WorkingDirectory / ExecStart if your checkout or `uv` binary lives elsewhere:
+#   systemctl --user edit c-thru-pane
+#   # Add:
+#   # [Service]
+#   # WorkingDirectory=/path/to/c-thru-pane
+#   # ExecStart=
+#   # ExecStart=/path/to/uv run cthru serve
+#
+# Headless Raspberry Pi / Linux servers (start at boot without interactive login):
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now c-thru-pane
+#   sudo loginctl enable-linger "$USER"
+
 [Unit]
 Description=C-Thru Pane Multi-Agent Pi Hub
 After=network-online.target tailscaled.service

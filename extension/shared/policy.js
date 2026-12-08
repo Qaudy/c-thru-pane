@@ -171,6 +171,88 @@ export function validateHubUrl(rawUrl) {
 }
 
 /**
+ * Redact token-shaped strings, auth headers, URL credentials, and sensitive query params
+ * so secrets can never leak into connection diagnostics or logs.
+ */
+export function redactTokenLike(text) {
+  if (typeof text !== "string" || !text) return "";
+  return text
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi, "$1[REDACTED]@")
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
+    .replace(/(?<![A-Za-z0-9_-])(?:ctmcp|cts|ct)_[A-Za-z0-9._-]+/gi, "[REDACTED]")
+    .replace(
+      /([?&;,\s](?:access_token|refresh_token|id_token|api[_-]?key|token|secret|password|passwd|auth|authorization|session(?:_id)?|sid)=)[^&#\s]+/gi,
+      "$1[REDACTED]"
+    );
+}
+
+/**
+ * Format a concise, actionable, secret-safe connection diagnostic for the extension UI.
+ */
+export function formatConnectionDiagnostic({
+  hubUrl = "",
+  hasToken = true,
+  closeCode = 0,
+  reason = "",
+  hadOpened = false,
+  authError = "",
+} = {}) {
+  const rawUrl = typeof hubUrl === "string" ? hubUrl.trim() : "";
+  if (!rawUrl || !hasToken) {
+    return "Not configured — enter your Hub URL and pairing token in Settings.";
+  }
+
+  const hasAuthError = Boolean(
+    (typeof authError === "string" && authError.trim()) ||
+    closeCode === 4001 ||
+    closeCode === 4003
+  );
+  if (hasAuthError) {
+    return "Pairing token rejected or device revoked — re-pair with 'cthru pair <device>' and paste the new token in Settings.";
+  }
+
+  let host = "";
+  let isLoopback = false;
+  let isValidUrl = false;
+  try {
+    const parsed = new URL(rawUrl);
+    host = parsed.host;
+    const hostname = parsed.hostname.toLowerCase();
+    isLoopback =
+      hostname === "127.0.0.1" ||
+      hostname === "localhost" ||
+      hostname === "::1" ||
+      hostname === "[::1]";
+    isValidUrl = Boolean(host);
+  } catch {
+    isValidUrl = false;
+  }
+
+  // Scrub any unused reason text in case callers rely on sanitization; never embed raw secrets.
+  void redactTokenLike(reason);
+
+  if (isValidUrl) {
+    if (!hadOpened && isLoopback) {
+      return redactTokenLike(
+        `Cannot reach Hub at ${host} — check that 'cthru serve' is running (or your SSH tunnel is active), then run 'cthru doctor'.`
+      );
+    }
+    if (!hadOpened) {
+      return redactTokenLike(
+        `Cannot reach remote Hub at ${host} — check your Tailscale Serve / TLS proxy and that 'cthru serve' is running ('cthru doctor').`
+      );
+    }
+    return redactTokenLike(
+      `Connection to ${host} dropped — reconnecting... (check 'cthru serve' or your tunnel if this persists).`
+    );
+  }
+
+  return redactTokenLike(
+    `Connection closed (${closeCode || "network error"}) — check 'cthru doctor'.`
+  );
+}
+
+/**
  * Check if a tab/navigation URL is permitted by hard-coded & user-configured domain blocklists.
  */
 export function checkUrlAllowed(rawUrl, extraBlockedDomains = []) {

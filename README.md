@@ -6,7 +6,7 @@
 
 Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom profiles), and any **MCP agent** work alongside you across your home and work browsers—running either **locally on the same machine** or **remotely** over SSH, Tailscale, or any TLS proxy.
 
-[![Version](https://img.shields.io/badge/version-0.4.0-111110?style=flat-square&labelColor=1A1A18)](https://github.com/Qaudy/c-thru-pane)
+[![Version](https://img.shields.io/badge/version-0.4.1-111110?style=flat-square&labelColor=1A1A18)](https://github.com/Qaudy/c-thru-pane)
 [![License: Source Available](https://img.shields.io/badge/license-Source%20Available-F59E0B?style=flat-square&labelColor=1A1A18)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3B82F6?style=flat-square&labelColor=1A1A18)](pyproject.toml)
 [![Manifest V3](https://img.shields.io/badge/extension-Manifest%20V3-F59E0B?style=flat-square&labelColor=1A1A18)](extension/manifest.json)
@@ -97,13 +97,26 @@ Choose how your browser connects to the Hub:
 > The extension allows `ws://` **only** on loopback (`127.0.0.1`, `localhost`, `[::1]`). Any remote hostname requires `wss://` so tokens and page data never travel unencrypted.
 
 <details>
-<summary>Optional: Run 24/7 with <code>systemd --user</code> &amp; tune chat timeouts</summary>
+<summary>Optional: Run 24/7 with <code>systemd --user</code> (headless Pi / Linux) &amp; tune chat timeouts</summary>
+
+Auto-generate and install the user service with your host's actual repo and `uv` paths:
 
 ```bash
-mkdir -p ~/.config/systemd/user
-cp deploy/c-thru-pane.service ~/.config/systemd/user/
+uv run cthru install-service              # writes ~/.config/systemd/user/c-thru-pane.service (use --dry-run to preview)
 systemctl --user daemon-reload
 systemctl --user enable --now c-thru-pane
+sudo loginctl enable-linger "$USER"       # required on headless Pi / Linux so the Hub starts at boot without login
+```
+
+**Headless reboot acceptance check:** reboot the Pi without logging in, then confirm your browser extension reconnects automatically (or SSH in and run `uv run cthru doctor`).
+
+If you prefer copying the template [`deploy/c-thru-pane.service`](deploy/c-thru-pane.service) manually and your checkout or `uv` binary is in a custom path, override it with `systemctl --user edit c-thru-pane`:
+
+```ini
+[Service]
+WorkingDirectory=/path/to/c-thru-pane
+ExecStart=
+ExecStart=/path/to/uv run cthru serve
 ```
 
 Side-panel chat turns default to a **180s** idle timeout and **900s** wall-clock timeout. Override with:
@@ -271,6 +284,8 @@ Every mode enforces hard blocks on browser internals (`chrome://`, `vivaldi://`,
 | `cthru pair <device>` | Pair a new browser device and print its one-time 256-bit token |
 | `cthru devices` | List paired devices, permissions, and persisted `last_seen` timestamps |
 | `cthru status` | Show live connected devices, attached tabs, and active hub state |
+| `cthru doctor [--json]` | Run non-destructive config, Hub, paired-device, systemd linger, Tailscale, and Hermes API diagnostics |
+| `cthru install-service` | Generate and install a `systemd --user` service unit with auto-detected host paths (`--dry-run` to preview) |
 | `cthru revoke <device>` | Immediately revoke a device token and disconnect its live socket |
 | `cthru agents` | List auto-discovered CLIs, Hermes profiles, and custom agents |
 | `cthru wire [--dry-run]` | Safely wire `c-thru-pane` into detected agent MCP configs (with per-agent `ctmcp_` tokens) |

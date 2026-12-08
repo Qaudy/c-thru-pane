@@ -19,6 +19,7 @@ import {
   buildApprovalNotificationOptions,
   checkUrlAllowed,
   evaluateActionPolicy,
+  formatConnectionDiagnostic,
   isBlankOrNewTabUrl,
   isHighRiskApprovalNotification,
   normalizeSafetyMode,
@@ -731,13 +732,23 @@ async function connectToHub({ reconnect = false } = {}) {
   const urlCheck = validateHubUrl(state.settings.hubUrl);
   if (!urlCheck.ok) {
     state.wsStatus = "error";
-    state.wsError = urlCheck.error;
+    state.wsError = !state.settings.hubUrl.trim()
+      ? formatConnectionDiagnostic({
+          hubUrl: state.settings.hubUrl,
+          hasToken: Boolean(state.settings.token.trim()),
+        })
+      : urlCheck.error;
     await broadcastUiState();
     return;
   }
   if (!state.settings.deviceId.trim() || !state.settings.token.trim()) {
     state.wsStatus = "error";
-    state.wsError = "Device ID and Pairing Token are required.";
+    state.wsError = !state.settings.token.trim()
+      ? formatConnectionDiagnostic({
+          hubUrl: state.settings.hubUrl,
+          hasToken: false,
+        })
+      : "Device ID and Pairing Token are required.";
     await broadcastUiState();
     return;
   }
@@ -753,17 +764,24 @@ async function connectToHub({ reconnect = false } = {}) {
     socket = new WebSocket(urlCheck.url);
   } catch (err) {
     state.wsStatus = "error";
-    state.wsError = String(err?.message || err);
+    state.wsError = formatConnectionDiagnostic({
+      hubUrl: state.settings.hubUrl,
+      hasToken: Boolean(state.settings.token.trim()),
+      hadOpened: false,
+      reason: String(err?.message || err),
+    });
     await broadcastUiState();
     scheduleReconnectAlarm();
     return;
   }
   ws = socket;
+  let wsHadOpened = false;
   let authRejected = false;
   let sawTransportError = false;
 
   socket.addEventListener("open", () => {
     if (ws !== socket) return;
+    wsHadOpened = true;
     // Security: send token in FIRST WebSocket auth frame, never in URL query string
     socket.send(
       JSON.stringify({
@@ -817,7 +835,12 @@ async function connectToHub({ reconnect = false } = {}) {
       clearCachedChatHistory();
       intentionalDisconnect = true;
       state.wsStatus = "error";
-      state.wsError = msg.error || "Authentication rejected";
+      state.wsError = formatConnectionDiagnostic({
+        hubUrl: state.settings.hubUrl,
+        hasToken: Boolean(state.settings.token.trim()),
+        hadOpened: wsHadOpened,
+        authError: msg.error || "Authentication rejected",
+      });
       setOffscreenKeepalive(false);
       addAudit({ agent: "system", tool: "auth", status: "denied", detail: state.wsError });
       await broadcastUiState();
@@ -838,7 +861,13 @@ async function connectToHub({ reconnect = false } = {}) {
     sawTransportError = true;
     cancelConnectionWork("WebSocket transport error.");
     state.wsStatus = "error";
-    state.wsError = "WebSocket transport error (check Tailscale / Hub URL).";
+    if (!authRejected) {
+      state.wsError = formatConnectionDiagnostic({
+        hubUrl: state.settings.hubUrl,
+        hasToken: Boolean(state.settings.token.trim()),
+        hadOpened: wsHadOpened,
+      });
+    }
     setOffscreenKeepalive(false);
     broadcastUiState();
   });
@@ -849,11 +878,20 @@ async function connectToHub({ reconnect = false } = {}) {
     cancelConnectionWork("Disconnected from Pi Hub.");
     setOffscreenKeepalive(false);
 
-    if (authRejected || ev.code === 4003) {
+    if (authRejected || ev.code === 4001 || ev.code === 4003) {
       clearCachedChatHistory();
       intentionalDisconnect = true;
       state.wsStatus = "error";
-      if (!state.wsError) state.wsError = "Device token revoked or unauthorized.";
+      if (!authRejected || !state.wsError) {
+        state.wsError = formatConnectionDiagnostic({
+          hubUrl: state.settings.hubUrl,
+          hasToken: Boolean(state.settings.token.trim()),
+          closeCode: ev.code,
+          reason: ev.reason || "",
+          hadOpened: wsHadOpened,
+          authError: authRejected ? "Authentication rejected" : "",
+        });
+      }
     } else if (ev.code === 4009) {
       // Prevent infinite reconnect ping-pong when two browsers share the same Device ID
       intentionalDisconnect = true;
@@ -861,8 +899,14 @@ async function connectToHub({ reconnect = false } = {}) {
       state.wsError = "Replaced by another browser using the same Device ID. Rename one device.";
     } else if (!intentionalDisconnect) {
       state.wsStatus = "disconnected";
-      if (!sawTransportError) {
-        state.wsError = ev.reason || "Connection lost; reconnecting...";
+      if (!sawTransportError || !state.wsError) {
+        state.wsError = formatConnectionDiagnostic({
+          hubUrl: state.settings.hubUrl,
+          hasToken: Boolean(state.settings.token.trim()),
+          closeCode: ev.code,
+          reason: ev.reason || "",
+          hadOpened: wsHadOpened,
+        });
       }
       scheduleReconnectAlarm();
     } else {

@@ -10,8 +10,10 @@ import {
   buildApprovalNotificationOptions,
   checkUrlAllowed,
   evaluateActionPolicy,
+  formatConnectionDiagnostic,
   isHighRiskApprovalNotification,
   normalizeSafetyMode,
+  redactTokenLike,
   scrubHeaders,
   scrubUrl,
   validateHubUrl,
@@ -155,6 +157,100 @@ for (const invalidMode of ["", "bogus", null, undefined, 42]) {
   const r3 = appendBoundedStreamText(r2.text, "more", 10);
   assert.equal(r3.text, r2.text);
   assert.equal(r3.truncated, true);
+}
+
+// 3g. Actionable connection diagnostics & zero-token-leak guarantees
+{
+  const NOT_CONFIGURED = "Not configured — enter your Hub URL and pairing token in Settings.";
+  const AUTH_REJECTED =
+    "Pairing token rejected or device revoked — re-pair with 'cthru pair <device>' and paste the new token in Settings.";
+
+  assert.equal(formatConnectionDiagnostic(), NOT_CONFIGURED);
+  assert.equal(formatConnectionDiagnostic({ hubUrl: "", hasToken: true }), NOT_CONFIGURED);
+  assert.equal(formatConnectionDiagnostic({ hubUrl: "   ", hasToken: true }), NOT_CONFIGURED);
+  assert.equal(
+    formatConnectionDiagnostic({ hubUrl: "ws://127.0.0.1:8765/ws", hasToken: false }),
+    NOT_CONFIGURED
+  );
+
+  assert.equal(
+    formatConnectionDiagnostic({ hubUrl: "wss://pi.example.ts.net:8765/ws", closeCode: 4001 }),
+    AUTH_REJECTED
+  );
+  assert.equal(
+    formatConnectionDiagnostic({ hubUrl: "wss://pi.example.ts.net:8765/ws", closeCode: 4003 }),
+    AUTH_REJECTED
+  );
+  assert.equal(
+    formatConnectionDiagnostic({ hubUrl: "ws://127.0.0.1:8765/ws", authError: "Invalid token" }),
+    AUTH_REJECTED
+  );
+
+  assert.equal(
+    formatConnectionDiagnostic({ hubUrl: "ws://127.0.0.1:8765/ws", hadOpened: false }),
+    "Cannot reach Hub at 127.0.0.1:8765 — check that 'cthru serve' is running (or your SSH tunnel is active), then run 'cthru doctor'."
+  );
+  assert.equal(
+    formatConnectionDiagnostic({ hubUrl: "ws://localhost:8765/ws", hadOpened: false }),
+    "Cannot reach Hub at localhost:8765 — check that 'cthru serve' is running (or your SSH tunnel is active), then run 'cthru doctor'."
+  );
+  assert.equal(
+    formatConnectionDiagnostic({ hubUrl: "ws://[::1]:8765/ws", hadOpened: false }),
+    "Cannot reach Hub at [::1]:8765 — check that 'cthru serve' is running (or your SSH tunnel is active), then run 'cthru doctor'."
+  );
+
+  assert.equal(
+    formatConnectionDiagnostic({ hubUrl: "wss://pi.example.ts.net:8765/ws", hadOpened: false }),
+    "Cannot reach remote Hub at pi.example.ts.net:8765 — check your Tailscale Serve / TLS proxy and that 'cthru serve' is running ('cthru doctor')."
+  );
+
+  assert.equal(
+    formatConnectionDiagnostic({ hubUrl: "ws://127.0.0.1:8765/ws", hadOpened: true, closeCode: 1006 }),
+    "Connection to 127.0.0.1:8765 dropped — reconnecting... (check 'cthru serve' or your tunnel if this persists)."
+  );
+  assert.equal(
+    formatConnectionDiagnostic({ hubUrl: "wss://pi.example.ts.net:8765/ws", hadOpened: true, closeCode: 1011 }),
+    "Connection to pi.example.ts.net:8765 dropped — reconnecting... (check 'cthru serve' or your tunnel if this persists)."
+  );
+
+  assert.equal(
+    formatConnectionDiagnostic({ hubUrl: "not-a-valid-url", closeCode: 1011 }),
+    "Connection closed (1011) — check 'cthru doctor'."
+  );
+  assert.equal(
+    formatConnectionDiagnostic({ hubUrl: "not-a-valid-url", closeCode: 0 }),
+    "Connection closed (network error) — check 'cthru doctor'."
+  );
+
+  // Secret-safety: embedded URL credentials/tokens and Bearer/ct_ tokens in reason must NEVER leak
+  const leakyUrl = "wss://user:secret@pi.ts.net:8765/ws?token=ct_supersecret123456";
+  const leakyReason = "Bearer ct_supersecret123456";
+  for (const opts of [
+    { hubUrl: leakyUrl, hadOpened: false, reason: leakyReason },
+    { hubUrl: leakyUrl, hadOpened: true, closeCode: 1006, reason: leakyReason },
+    { hubUrl: leakyUrl, authError: leakyReason, reason: leakyReason },
+  ]) {
+    const diag = formatConnectionDiagnostic(opts);
+    assert.ok(!diag.includes("secret"), diag);
+    assert.ok(!diag.includes("ct_supersecret123456"), diag);
+    assert.ok(!diag.includes("user:secret"), diag);
+    if (!opts.authError) {
+      assert.ok(diag.includes("pi.ts.net:8765"), diag);
+    }
+  }
+
+  const redactedBearer = redactTokenLike("Bearer ct_supersecret123456");
+  assert.ok(!redactedBearer.includes("ct_supersecret123456"));
+  assert.ok(!redactedBearer.includes("secret"));
+  assert.ok(redactedBearer.includes("[REDACTED]"));
+
+  const redactedPrefixes = redactTokenLike("tokens: ct_abc12345 ctmcp_xyz98765 cts_sess555");
+  assert.doesNotMatch(redactedPrefixes, /ct_abc12345|ctmcp_xyz98765|cts_sess555/);
+
+  const redactedUrl = redactTokenLike(leakyUrl);
+  assert.ok(!redactedUrl.includes("secret"));
+  assert.ok(!redactedUrl.includes("ct_supersecret123456"));
+  assert.ok(!redactedUrl.includes("user:secret"));
 }
 
 // 4. about:blank / new-tab navigation & tabs_close escape hatch
@@ -1486,6 +1582,12 @@ for (const [name, settings, shouldConnect] of [
       await liveSocket.message({ type: "auth_error", error: "Token revoked" });
       assert.deepEqual((await send({ type: "ui:get_chat_history" })).history, {});
       assert.equal((await api.storage.local.get(["cthru_chat_history"])).cthru_chat_history, undefined);
+      const authErrState = (await send({ type: "ui:get_state" })).state;
+      assert.match(authErrState.wsError, /Pairing token rejected or device revoked/);
+      // Subsequent generic close must not overwrite the auth_error diagnostic
+      liveSocket.close(1006, "");
+      await until(async () => true);
+      assert.equal((await send({ type: "ui:get_state" })).state.wsError, authErrState.wsError);
 
       // (g) M2: WS close code 4003 also clears cached chat history; allow_chat=false rejects chat_post
       await send({ type: "ui:connect" });
