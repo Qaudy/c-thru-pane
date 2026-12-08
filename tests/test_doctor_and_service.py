@@ -326,3 +326,23 @@ def test_doctor_warns_when_paired_devices_exist_but_none_connected(
         httpd.shutdown()
         httpd.server_close()
         ws_sock.close()
+
+
+def test_update_dry_run_checkout_and_tool_modes(monkeypatch, capsys) -> None:
+    # Git checkout mode (default in this repo)
+    rc = cli.main(["update", "--dry-run"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "pull --ff-only" in out
+
+    # Non-checkout (uv tool install) mode
+    monkeypatch.setattr(cli, "_detect_project_root", lambda: None)
+    monkeypatch.setattr(cli, "_detect_uv_binary", lambda: "/usr/local/bin/uv")
+    rc2 = cli.main(["update", "--dry-run"])
+    assert rc2 == 0
+    out2 = capsys.readouterr().out
+    assert "tool install --force --upgrade --from git+https://github.com/Qaudy/c-thru-pane.git c-thru-pane" in out2
+
+    # Rejects non-HTTPS repo URLs
+    rc3 = cli.main(["update", "--dry-run", "--repo-url", "file:///tmp/evil"])
+    assert rc3 == 1

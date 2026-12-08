@@ -497,6 +497,73 @@ def _check_systemd_linger() -> bool:
     return False
 
 
+DEFAULT_UPDATE_REPO_URL = "git+https://github.com/Qaudy/c-thru-pane.git"
+
+
+def _cmd_update(args: argparse.Namespace) -> int:
+    repo_url = str(getattr(args, "repo_url", None) or DEFAULT_UPDATE_REPO_URL).strip()
+    if not (repo_url.startswith("https://") or repo_url.startswith("git+https://")):
+        print("Error: --repo-url must start with https:// or git+https://", file=sys.stderr)
+        return 1
+
+    uv_bin = _detect_uv_binary()
+    project_root = _detect_project_root()
+    is_git_checkout = project_root is not None and (project_root / ".git").exists()
+
+    commands: list[list[str]] = []
+    if is_git_checkout and not getattr(args, "force_tool", False):
+        git_bin = shutil.which("git")
+        if not git_bin:
+            print("Error: git not found on PATH.", file=sys.stderr)
+            return 1
+        commands.append([git_bin, "-C", str(project_root), "pull", "--ff-only"])
+        if uv_bin:
+            commands.append([uv_bin, "sync", "--directory", str(project_root)])
+    else:
+        if not uv_bin:
+            print("Error: uv not found on PATH. Re-run the installer from README.md.", file=sys.stderr)
+            return 1
+        commands.append([uv_bin, "tool", "install", "--force", "--upgrade", "--from", repo_url, "c-thru-pane"])
+
+    if args.dry_run:
+        print("Dry run — would execute:")
+        for cmd in commands:
+            print(f"  {' '.join(cmd)}")
+        return 0
+
+    for cmd in commands:
+        print(f"Running: {' '.join(cmd)}")
+        proc = subprocess.run(cmd, check=False)
+        if proc.returncode != 0:
+            print(f"Update step failed with exit code {proc.returncode}.", file=sys.stderr)
+            return proc.returncode
+
+    if sys.platform.startswith("linux") and not getattr(args, "no_restart", False):
+        systemctl_bin = shutil.which("systemctl")
+        if systemctl_bin:
+            active_proc = subprocess.run(
+                [systemctl_bin, "--user", "is-active", "c-thru-pane"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if active_proc.returncode == 0 and active_proc.stdout.strip() == "active":
+                print("Restarting systemd user service: c-thru-pane...")
+                restart_proc = subprocess.run(
+                    [systemctl_bin, "--user", "restart", "c-thru-pane"],
+                    check=False,
+                )
+                if restart_proc.returncode != 0:
+                    print("Warning: failed to restart c-thru-pane.service — run: systemctl --user restart c-thru-pane", file=sys.stderr)
+
+    print("\nC-Thru Hub updated.")
+    print("If a new extension version was released, download c-thru-extension.zip from:")
+    print("  https://github.com/Qaudy/c-thru-pane/releases")
+    print("and click Reload in chrome://extensions.")
+    return 0
+
+
 def _cmd_doctor(store: ConfigStore, args: argparse.Namespace) -> int:
     ws_port = args.ws_port if args.ws_port is not None else store.config.ws_port
     mcp_port = args.mcp_port if args.mcp_port is not None else store.config.mcp_port
@@ -810,6 +877,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_doctor.add_argument("--json", action="store_true", dest="as_json", help="Output structured JSON")
 
+    p_update = sub.add_parser(
+        "update",
+        help="Update C-Thru Hub to the latest version and restart the service if active",
+    )
+    p_update.add_argument("--dry-run", action="store_true", help="Print update commands without executing")
+    p_update.add_argument("--no-restart", action="store_true", help="Skip restarting systemd --user c-thru-pane")
+    p_update.add_argument("--repo-url", default=DEFAULT_UPDATE_REPO_URL, help="Git HTTPS repository URL for uv tool install")
+
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -876,6 +951,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_install_service(args)
     if args.command == "doctor":
         return _cmd_doctor(store, args)
+    if args.command == "update":
+        return _cmd_update(args)
     return 1
 
 

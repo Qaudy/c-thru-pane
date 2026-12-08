@@ -115,6 +115,7 @@ cthru doctor             # Diagnose Hub, config, service, tunnel, and Hermes API
 cthru status             # Show live connected browsers and attached tabs
 cthru agents             # List auto-discovered CLIs and Hermes profiles
 cthru wire               # Wire C-Thru MCP tools into detected agent configs
+cthru update             # Update C-Thru Hub to the latest version (and restart service)
 cthru install-service    # Install a 24/7 systemd --user service on Linux / Pi
 ```
 
@@ -357,6 +358,7 @@ Every mode enforces hard blocks on browser internals (`chrome://`, `vivaldi://`,
 | `cthru devices` | List paired devices, permissions, and persisted `last_seen` timestamps |
 | `cthru status` | Show live connected devices, attached tabs, and active hub state |
 | `cthru doctor [--json]` | Run non-destructive config, Hub, paired-device, systemd linger, Tailscale, and Hermes API diagnostics |
+| `cthru update [--dry-run]` | Update C-Thru Hub to the latest version and restart `c-thru-pane.service` if active |
 | `cthru install-service` | Generate and install a `systemd --user` service unit with auto-detected host paths (`--dry-run` to preview) |
 | `cthru revoke <device>` | Immediately revoke a device token and disconnect its live socket |
 | `cthru agents` | List auto-discovered CLIs, Hermes profiles, and custom agents |
