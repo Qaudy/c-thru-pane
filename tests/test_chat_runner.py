@@ -86,6 +86,10 @@ def test_build_agent_argv_no_shell_or_flag_injection(tmp_path: Path):
     )
     assert codex_resume[:5] == ["/bin/codex", "exec", "resume", "thr_7", "--json"]
     assert "--" in codex_resume
+    # Hub workspaces are not git repos; codex refuses to run there without this flag.
+    assert "--skip-git-repo-check" in codex_resume[: codex_resume.index("--")]
+    codex_new = build_agent_argv("codex", "/bin/codex", "hi")
+    assert codex_new == ["/bin/codex", "exec", "--json", "--skip-git-repo-check", "--", "hi"]
 
     # Hermes profile argv builds `hermes -p <profile> chat --format stream-json --source cli --oneshot --resume <sid> --query-file -`
     ivy_argv = build_agent_argv(
@@ -191,6 +195,36 @@ def test_parse_stream_line_variants():
     ) == {"session_id": "local-99", "final_text": "Done"}
 
 
+def test_parse_stream_line_antigravity_step_events():
+    conv = "4cb04f24-2fe1-40c8-8574-09b6aaacccbc"
+
+    def step(**fields):
+        return json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, **fields}})
+
+    assert parse_stream_line(
+        "antigravity", json.dumps({"event": "init", "conversation_id": conv, "init": {}})
+    ) == {"session_id": conv}
+    assert parse_stream_line(
+        "antigravity", step(state="ACTIVE", step_type="agent_response", text_delta="Hi! How can")
+    ) == {"session_id": conv, "delta": "Hi! How can"}
+    # Tool reported once, when it starts.
+    assert parse_stream_line(
+        "antigravity", step(state="ACTIVE", step_type="tool", tool_name="run_command")
+    ) == {"session_id": conv, "tool": "run_command"}
+    assert parse_stream_line(
+        "antigravity", step(state="DONE", step_type="tool", tool_name="run_command")
+    ) == {"session_id": conv}
+    assert parse_stream_line(
+        "antigravity", step(state="DONE", step_type="user_input")
+    ) == {"session_id": conv}
+    assert parse_stream_line(
+        "antigravity",
+        json.dumps({"event": "result", "result": {
+            "conversation_id": conv, "status": "SUCCESS", "response": "Hi! How can I help you today?\n",
+        }}),
+    ) == {"session_id": conv, "final_text": "Hi! How can I help you today?\n"}
+
+
 class _FakeWS:
     def __init__(self):
         self.closed = False
@@ -236,6 +270,67 @@ print(json.dumps({{"type": "stream_event", "session_id": "s99", "event": {{"delt
     # Transient scoped MCP config cleaned up & token revoked
     assert list(store.runtime_dir.glob("mcp_*.json")) == []
     assert hub._scoped_tokens == {}
+
+
+async def test_chat_runner_antigravity_step_stream_reaches_panel(tmp_path: Path):
+    """Regression: agy's {"event": "step_update"} stream was dropped, leaving a blank reply."""
+    script = tmp_path / "mock_agy.py"
+    script.write_text(
+        f"""#!{sys.executable}
+import json
+c = "conv-1"
+for ev in [
+    {{"event": "init", "conversation_id": c, "init": {{}}}},
+    {{"event": "step_update", "step_update": {{"conversation_id": c, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command"}}}},
+    {{"event": "step_update", "step_update": {{"conversation_id": c, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Hi "}}}},
+    {{"event": "step_update", "step_update": {{"conversation_id": c, "state": "DONE", "step_type": "agent_response", "text_delta": "there"}}}},
+    {{"event": "result", "result": {{"conversation_id": c, "status": "SUCCESS", "response": "Hi there"}}}},
+]:
+    print(json.dumps(ev), flush=True)
+""",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+
+    store = ConfigStore(tmp_path / "cfg")
+    runner = AgentChatRunner(store, hub=BridgeHub(store), mcp_port=8766)
+    ws = _FakeWS()
+    with patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=str(script)):
+        await asyncio.wait_for(
+            runner.handle_chat_send(
+                "home-chrome", ws,  # type: ignore[arg-type]
+                {"request_id": "r1", "agent_id": "antigravity", "message": "hi"},
+            ),
+            timeout=5.0,
+        )
+
+    assert "".join(m["text"] for m in ws.sent if m.get("event") == "delta") == "Hi there"
+    assert [m["tool"] for m in ws.sent if m.get("event") == "tool"] == ["run_command"]
+    assert ws.sent[-1]["event"] == "done"
+    assert runner._sessions[("home-chrome", "antigravity")] == "conv-1"
+    assert store.load_chat_history("home-chrome")["antigravity"][-1]["text"] == "Hi there"
+
+
+async def test_chat_runner_silent_successful_exit_reports_error(tmp_path: Path):
+    """An agent that exits 0 with no reply must surface an error, not a blank bubble."""
+    script = tmp_path / "mock_silent.py"
+    script.write_text(f"#!{sys.executable}\nprint('{{\"event\": \"unknown\"}}', flush=True)\n", encoding="utf-8")
+    script.chmod(0o755)
+
+    store = ConfigStore(tmp_path / "cfg")
+    runner = AgentChatRunner(store, hub=BridgeHub(store), mcp_port=8766)
+    ws = _FakeWS()
+    with patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=str(script)):
+        await asyncio.wait_for(
+            runner.handle_chat_send(
+                "home-chrome", ws,  # type: ignore[arg-type]
+                {"request_id": "r1", "agent_id": "codex", "message": "hi"},
+            ),
+            timeout=5.0,
+        )
+
+    assert ws.sent[-1]["event"] == "error"
+    assert "without a reply" in ws.sent[-1]["error"]
 
 
 async def test_chat_runner_cancel_escalates_to_sigkill(tmp_path: Path):
@@ -489,7 +584,9 @@ while not Path(pid_file).exists():
             await asyncio.wait_for(runner.handle_chat_send("work", ws, {
                 "request_id": "r1", "agent_id": "claude", "message": "hello",
             }), timeout=5)
-        assert ws.sent[-1]["event"] == "done"
+        # The mock agent never replies, so the turn ends with the empty-reply error.
+        assert ws.sent[-1]["event"] == "error"
+        assert "without a reply" in ws.sent[-1]["error"]
         assert ws.sent[-1]["agent_id"] == "claude"
         # SIGKILL delivery and the kernel's transition to an exited state are asynchronous.
         async with asyncio.timeout(1):
@@ -602,7 +699,7 @@ async def test_chat_runner_spawns_cmd_shim_via_comspec_on_windows(tmp_path, monk
         })
     argv = spawn.call_args.args
     assert list(argv[:6]) == [r"C:\Windows\system32\cmd.exe", "/d", "/v:off", "/s", "/c", r"C:\npm\codex.cmd"]
-    assert argv[6:9] == ("exec", "--json", "--")
+    assert argv[6:10] == ("exec", "--json", "--skip-git-repo-check", "--")
     assert "shell" not in spawn.call_args.kwargs
     assert ws.sent[-1]["event"] == "error"
 

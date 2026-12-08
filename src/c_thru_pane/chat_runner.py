@@ -337,9 +337,10 @@ def build_agent_argv(
         return argv
 
     if eff_adapter == "codex":
+        # Hub workspaces are not git repos; without this codex refuses to start.
         if safe_sid:
-            return [binary, "exec", "resume", safe_sid, "--json", "--", prompt]
-        return [binary, "exec", "--json", "--", prompt]
+            return [binary, "exec", "resume", safe_sid, "--json", "--skip-git-repo-check", "--", prompt]
+        return [binary, "exec", "--json", "--skip-git-repo-check", "--", prompt]
 
     if eff_adapter == "hermes":
         argv = [binary]
@@ -376,6 +377,31 @@ def parse_stream_line(agent_id: str, line: str) -> dict[str, Any]:
     )
     if sid:
         out["session_id"] = sid
+
+    # Antigravity (agy) stream-json: {"event": "init"|"step_update"|"result", ...}
+    agy_event = obj.get("event") if isinstance(obj.get("event"), str) else None
+    if agy_event == "step_update":
+        step = obj.get("step_update")
+        if isinstance(step, dict):
+            sid = validate_session_id(step.get("conversation_id"))
+            if sid:
+                out["session_id"] = sid
+            stype = step.get("step_type")
+            if stype == "agent_response" and isinstance(step.get("text_delta"), str) and step["text_delta"]:
+                out["delta"] = step["text_delta"]
+            elif stype == "tool" and step.get("state") == "ACTIVE" and isinstance(step.get("tool_name"), str):
+                out["tool"] = step["tool_name"]
+        return out
+    if agy_event == "result" and isinstance(obj.get("result"), dict):
+        res = obj["result"]
+        sid = validate_session_id(res.get("conversation_id"))
+        if sid:
+            out["session_id"] = sid
+        if isinstance(res.get("response"), str) and res["response"]:
+            out["final_text"] = res["response"]
+        return out
+    if agy_event == "init":
+        return out
 
     ev_type = obj.get("type")
 
@@ -1087,13 +1113,24 @@ class AgentChatRunner:
             return err_msg
 
         final_body = "".join(assistant_chunks)
-        if final_body or assistant_tools:
+        if not final_body.strip() and not assistant_tools:
+            # Never leave a blank bubble: an unparsed or empty stream is a failure the user must see.
+            err_msg = f"{spec.name} finished without a reply."
+            if err_text:
+                err_msg = f"{err_msg} {err_text}"
             self.store.append_chat_entries(
                 device_id,
                 agent_id,
-                [{"role": "assistant", "text": final_body, "tools": assistant_tools}],
+                [{"role": "assistant", "text": f"Error: {err_msg}", "tools": assistant_tools}],
                 scope=scope,
             )
+            return err_msg
+        self.store.append_chat_entries(
+            device_id,
+            agent_id,
+            [{"role": "assistant", "text": final_body, "tools": assistant_tools}],
+            scope=scope,
+        )
         return None
 
     async def _cleanup_turn(self, turn: _ChatTurn) -> None:
