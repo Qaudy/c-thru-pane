@@ -1146,23 +1146,26 @@ export class CdpEngine {
         const isTopLevelPdf = document.contentType === "application/pdf";
         function collect(root) {
           for (const element of root.querySelectorAll("*")) {
-            const shadow = element.namespaceURI === "http://www.w3.org/1999/xhtml"
-              ? chrome.dom.openOrClosedShadowRoot(element)
-              : element.shadowRoot;
-            if (shadow && !collect(shadow)) return false;
             const type = element.getAttribute("type") || "";
-            const autocomplete = element.getAttribute("autocomplete") || "";
-            const metadata = ["name", "id", "aria-label", "placeholder"]
-              .map((name) => element.getAttribute(name) || "").join(" ");
-            // Top-level Chrome PDF Viewer wraps the PDF in a single <embed type="application/pdf">;
-            // do not black out the entire PDF document, while still masking any other embeds/frames/inputs.
+            // Top-level Chrome PDF Viewer wraps the PDF in a single <embed type="application/pdf">
+            // whose closed shadow root contains Chrome's internal PDFium <iframe>. Skip BOTH the
+            // <embed> and its closed shadow root so we do not black out the entire PDF document,
+            // while still checking any other elements/embeds/frames/inputs.
             const isPdfViewerEmbed =
               isTopLevelPdf &&
               element.tagName === "EMBED" &&
               type.toLowerCase() === "application/pdf";
+            if (isPdfViewerEmbed) continue;
+            const shadow = element.namespaceURI === "http://www.w3.org/1999/xhtml"
+              ? chrome.dom.openOrClosedShadowRoot(element)
+              : element.shadowRoot;
+            if (shadow && !collect(shadow)) return false;
+            const autocomplete = element.getAttribute("autocomplete") || "";
+            const metadata = ["name", "id", "aria-label", "placeholder"]
+              .map((name) => element.getAttribute(name) || "").join(" ");
             // Mask the entire rendered frame, including inaccessible cross-origin
             // frames. A descendant's rect does not account for iframe transforms.
-            if ((!isPdfViewerEmbed && ["IFRAME", "FRAME", "FENCEDFRAME", "OBJECT", "EMBED"].includes(element.tagName)) ||
+            if (["IFRAME", "FRAME", "FENCEDFRAME", "OBJECT", "EMBED"].includes(element.tagName) ||
                 /^password$/i.test(type) ||
                 /(password|cc-number|cc-csc|cc-exp|one-time-code|otp)/i.test(autocomplete) ||
                 /(password|passcode|credit.?card|card.?number|cvv|cvc|ssn|one.?time|otp|secret.?key|api.?key)/i.test(metadata)) {
