@@ -9,3 +9,7 @@ c-thru-pane-extension.zip
 c-thru-extension.zip
 docs/
 .DS_Store
+
+# AI agent developer guides (kept local, not published)
+AGENTS.md
+CLAUDE.md
