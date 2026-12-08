@@ -1126,7 +1126,8 @@ export class CdpEngine {
         ]);
         const CANDIDATE_TAGS = new Set(['A','BUTTON','INPUT','TEXTAREA','SELECT','H1','H2','H3','H4','LABEL','LI','DIV','SPAN','SUMMARY']);
 
-        const looksLikeCss = /[.#\[\]:>+~=*]/.test(raw);
+        // Inside a template literal: "\\[" reaches the page as "\[" (a single "\[" would arrive as a bare "[").
+        const looksLikeCss = /[.#\\[\\]:>+~=*]/.test(raw);
         function collectCss(root) {
           if (!raw || !looksLikeCss) return;
           try {
@@ -1137,6 +1138,9 @@ export class CdpEngine {
 
         const rawHits = [];
         const hitNodes = new Set();
+        let domOrder = 0;
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 800;
 
         function walk(node) {
           if (rawHits.length >= 250) return;
@@ -1185,10 +1189,14 @@ export class CdpEngine {
                 || (q && Boolean(effectiveRole) && effectiveRole === q);
               if (hit) {
                 hitNodes.add(node);
+                const inViewport = r.right > 0 && r.bottom > 0 && r.left < vw && r.top < vh;
                 rawHits.push({
                   node,
+                  order: domOrder++,
                   isCssHit,
                   isInteractive,
+                  hasLabel: Boolean(label),
+                  inViewport,
                   exact: Boolean(q && (labelLow === q || role === q)),
                   tag: tag.toLowerCase(),
                   role,
@@ -1229,13 +1237,22 @@ export class CdpEngine {
           return true;
         });
 
-        // Rank: interactive + exact first, then interactive, then exact, then smallest bounding box.
+        // Rank: interactive + exact + labelled + in-viewport first, then smallest area, then DOM page order.
         filtered.sort((a, b) => {
-          const score = (x) => (x.isInteractive ? 4 : 0) + (x.exact ? 2 : 0) + (x.isCssHit ? 1 : 0);
+          const score = (x) =>
+            (x.isInteractive ? 8 : 0) +
+            (x.exact ? 4 : 0) +
+            (x.hasLabel ? 2 : 0) +
+            (x.inViewport ? 1 : 0) +
+            (x.isCssHit ? 1 : 0);
           const ds = score(b) - score(a);
           if (ds !== 0) return ds;
-          if (a.area !== b.area) return a.area - b.area;
-          return a.label.length - b.label.length;
+          // For role/CSS queries where items are peers (e.g. treeitems, buttons), preserve DOM order
+          // when sizes are comparable; otherwise prefer smaller, more specific targets.
+          if (Math.abs(a.area - b.area) > Math.min(a.area, b.area) * 0.5) {
+            return a.area - b.area;
+          }
+          return a.order - b.order;
         });
 
         const matches = filtered.slice(0, 25).map((item) => {
