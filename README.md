@@ -12,11 +12,80 @@ Let **Antigravity**, **Codex**, **Claude Code**, **Hermes** (including custom pr
 [![Manifest V3](https://img.shields.io/badge/extension-Manifest%20V3-F59E0B?style=flat-square&labelColor=1A1A18)](extension/manifest.json)
 [![Security](https://img.shields.io/badge/security-zero--trust-EF4444?style=flat-square&labelColor=1A1A18)](SECURITY.md)
 
-[Requirements](#requirements--dependencies) · [Quick Start](#quick-start) · [Hermes Setup](#hermes-transport-cli-stdin-vs-persistent-gateway-api) · [Safety Modes](#safety-modes) · [MCP Tools](#mcp-toolset) · [CLI Reference](#cli-reference) · [Security](SECURITY.md)
+[Requirements](#requirements--dependencies) · [Quick Start](#quick-start) · [Troubleshooting](#first-run-troubleshooting) · [Hermes Setup](#hermes-transport-cli-stdin-vs-persistent-gateway-api) · [Safety Modes](#safety-modes) · [MCP Tools](#mcp-toolset) · [CLI Reference](#cli-reference) · [Security](SECURITY.md)
 
 </div>
 
 ---
+
+## Quick Start
+
+**Start here:** one computer, Chrome, and one agent you already use. No Pi or Tailscale needed. The **Hub** is the C-Thru program that connects your browser extension to your agent.
+
+### 1. Install C-Thru
+
+On the computer where your agent runs, make sure [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Git](https://git-scm.com/install/) are installed. Start your agent once in a terminal to check it is signed in.
+
+Run this **from any folder**:
+
+```sh
+uv tool install --from "git+https://github.com/Qaudy/c-thru-pane.git@2fca53c99970f81ddcad42b5ee96e6183d080531" c-thru-pane
+```
+
+This pins the Hub to the revision that includes the Hermes session-source fix. If `cthru` isn't recognised, run `uv tool update-shell` and open a new terminal. You only need uv for installation; you don't need `uv run` to use C-Thru.
+
+### 2. Start the Hub and connect Chrome
+
+In one terminal, run `cthru serve` and leave it open. In a second terminal, run:
+
+```sh
+cthru pair home-chrome --label "Home Chrome"
+```
+
+1. Download and unzip `c-thru-extension.zip` from [GitHub Releases](https://github.com/Qaudy/c-thru-pane/releases).
+2. At `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and choose the unzipped folder containing `manifest.json`. Open C-Thru from Chrome's Extensions menu.
+3. In C-Thru's settings, click **Use localhost**. Enter `home-chrome` as the **Device Name** and paste the token printed by the pairing command. Keep the token private.
+4. Click **Save & Connect**. Check that the extension says **Connected**.
+
+### 3. Try one message
+
+1. Choose your agent at the top of the C-Thru panel and select **Read-Only** in settings.
+2. Open [example.com](https://example.com/). Click **+** next to the C-Thru message box and attach that tab.
+3. Ask: **What’s the heading on the tab I attached?** You should see “Example Domain.” If the agent can reply but has no browser tools, see [Connect your agent's browser tools](#connect-your-agents-browser-tools).
+
+## First-run troubleshooting
+
+| What you see | What to check |
+| --- | --- |
+| **Offline** or **Disconnected** | On the Hub computer, run `cthru doctor`. Make sure `cthru serve` is still running, the Hub URL is correct, and the device name and pairing token came from the same pairing. Use `cthru status` to see connected browsers. |
+| **Agent missing or not signed in** | Run `cthru agents` on the Hub computer. Sign in to the agent there as the same OS user that runs the Hub. The browser computer may be a different machine. |
+| **Codex says “Not inside a trusted directory”** | If the error also mentions `--skip-git-repo-check`, [see the Codex workspace fix](#codex-workspace-is-not-a-git-repository). Do not enable global trust or disable sandboxing. |
+| **Hermes reports an unavailable session source** | Install the current Hub version using the Quick Start, then restart it. Current C-Thru uses `cli` as the Hermes CLI session source. For a first setup, start the Hub with `cthru serve --hermes-transport cli` rather than adding a Gateway. A per-agent transport in `agents.json` overrides this flag. |
+
+### Codex workspace is not a Git repository
+
+C-Thru runs Codex in a separate folder for each paired browser and agent, not in the folder where you cloned C-Thru. If Codex's message mentions `--skip-git-repo-check`, it's checking for a Git repository. After the failed turn has created its folder, initialise Git **only in that existing C-Thru workspace**, on the Hub as the user who runs it. For the example browser pairing above and the standard Codex agent, run:
+
+```bash
+git -C "$HOME/.config/c-thru-pane/workspaces/home-chrome/codex" init
+```
+
+Replace `home-chrome` and `codex` with the exact device and agent IDs if you used different names. Use the actual config directory if you customised it. This creates local Git metadata only; it does not publish anything or change Codex trust settings. Try the chat again. If it still fails, keep the exact error and `codex --version`: a separate trust or policy message needs a different fix.
+
+### Hermes still fails in CLI mode
+
+Test Hermes directly on the Hub computer as the same OS user, using the same profile as in C-Thru. Check `hermes --version`. If Hermes itself is outdated or cannot start a chat, follow the [Hermes CLI update instructions](https://hermes-agent.nousresearch.com/docs/reference/cli-commands), test it again, then restart the Hub. Updating the browser extension alone doesn't update either the Hub or Hermes.
+
+## Advanced setup
+
+- [Remote browsers and an always-on Pi](#remote-browsers-and-an-always-on-pi)
+- [Agent wiring and config snippets](#connect-your-agents-browser-tools)
+- [Hermes Gateway and profiles](#hermes-transport-cli-stdin-vs-persistent-gateway-api)
+- [Safety modes](#safety-modes) and [MCP tools](#mcp-toolset)
+- [Develop from a checkout](#development--contributing)
+
+<details>
+<summary>How C-Thru works and complete requirements</summary>
 
 ## Why C-Thru?
 
@@ -61,28 +130,9 @@ powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | ie
 
 ---
 
-## Quick Start
-
-### 1. Install & start the Hub
-
-```bash
-git clone https://github.com/Qaudy/c-thru-pane.git
-cd c-thru-pane
-uv sync
-uv run cthru serve
-```
-
-<details>
-<summary>Using standard <code>pip</code> instead of <code>uv</code></summary>
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -e .
-cthru serve
-```
-
 </details>
+
+### Remote browsers and an always-on Pi
 
 Choose how your browser connects to the Hub:
 
@@ -99,16 +149,16 @@ Choose how your browser connects to the Hub:
 <details>
 <summary>Optional: Run 24/7 with <code>systemd --user</code> (headless Pi / Linux) &amp; tune chat timeouts</summary>
 
-Auto-generate and install the user service with your host's actual repo and `uv` paths:
+Generate and install a service for the Hub already installed on your Pi:
 
 ```bash
-uv run cthru install-service              # writes ~/.config/systemd/user/c-thru-pane.service (use --dry-run to preview)
+cthru install-service              # writes ~/.config/systemd/user/c-thru-pane.service (use --dry-run to preview)
 systemctl --user daemon-reload
 systemctl --user enable --now c-thru-pane
 sudo loginctl enable-linger "$USER"       # required on headless Pi / Linux so the Hub starts at boot without login
 ```
 
-**Headless reboot acceptance check:** reboot the Pi without logging in, then confirm your browser extension reconnects automatically (or SSH in and run `uv run cthru doctor`).
+**Headless reboot acceptance check:** reboot the Pi without logging in, then confirm your browser extension reconnects automatically (or SSH in and run `cthru doctor`).
 
 If you prefer copying the template [`deploy/c-thru-pane.service`](deploy/c-thru-pane.service) manually and your checkout or `uv` binary is in a custom path, override it with `systemctl --user edit c-thru-pane`:
 
@@ -116,68 +166,40 @@ If you prefer copying the template [`deploy/c-thru-pane.service`](deploy/c-thru-
 [Service]
 WorkingDirectory=/path/to/c-thru-pane
 ExecStart=
-ExecStart=/path/to/uv run cthru serve
+ExecStart=/path/to/cthru serve
 ```
 
 Side-panel chat turns default to a **180s** idle timeout and **900s** wall-clock timeout. Override with:
 
 ```bash
-uv run cthru serve --chat-idle-timeout 180 --chat-wall-timeout 900
+cthru serve --chat-idle-timeout 180 --chat-wall-timeout 900
 ```
 
 Chat workspaces live under `workspaces/<device_id>/<agent_id>` and Hub-persisted chat transcripts live under `chats/` (`chats/devices/<device_id>/<agent_id>.json` for **This browser only** or `chats/shared/<agent_id>.json` for **Shared across browsers**, created lazily on the first message and capped at 80 messages/agent) inside `~/.config/c-thru-pane` (`0700` dir, `0600` files). Browser-side `chrome.storage.local` stores your Hub URL, device token, safety mode, colors, and an offline cache of the synced chat history.
 
 </details>
 
----
-
-### 2. Pair your browser(s)
-
-Generate a unique, revocable 256-bit token for each machine/browser:
-
-```bash
-uv run cthru pair home-chrome --label "Home Chrome"
-uv run cthru pair work-vivaldi --label "Work Vivaldi"
-```
-
----
-
-### 3. Load the MV3 extension (zero build step)
-
-1. Download **`c-thru-extension.zip`** from [GitHub Releases](https://github.com/Qaudy/c-thru-pane/releases) and unzip it (or use the [`extension/`](extension/) folder from your clone).
-2. Open `chrome://extensions` (or `vivaldi://extensions`), enable **Developer mode**, click **Load unpacked**, and select the unzipped folder.
-3. Click the **C-Thru** toolbar icon (uses native Side Panel in Chrome/Brave/Edge, with an automatic docked popup fallback in Vivaldi).
-4. Open **Settings** (gear icon):
-   - **Hub WebSocket URL:** click **Use localhost** (`ws://127.0.0.1:8765/ws`) or enter your remote `wss://<your-host>/ws` URL
-   - **Device Name:** `home-chrome` (matches `cthru pair`)
-   - **Pairing Token:** paste the one-time token from step 2
-   - **Safety Mode:** pick **Work Strict**, **Home Balanced**, or **Read-Only** *(auto-saves immediately)*
-   - **Chat History:** choose **This browser only** *(default)* or **Shared across browsers**
-5. Click **Save & Connect**, then click **`+`** in the bottom-left of the composer to open the **Tab Picker**—click any open tab to attach/detach it, or click **+ New tab** to open and attach a fresh tab (multiple attached tabs collapse into a single compact stack pill).
-
----
-
-### 4. Auto-discover & wire your agents
+### Connect your agent's browser tools
 
 Inspect all detected CLIs (`agy`, `codex`, `claude`, `hermes`), `~/.hermes/profiles/*` profiles, and custom entries from `~/.config/c-thru-pane/agents.json`:
 
 ```bash
-uv run cthru agents
+cthru agents
 ```
 
 Wire `c-thru-pane` into every detected agent config in one command (creates `.bak` backups first):
 
 ```bash
-uv run cthru wire --dry-run    # preview changes without modifying files
-uv run cthru wire              # wire all detected agents & Hermes profiles (stdio)
-uv run cthru wire --agent ivy  # wire a single agent or profile
-uv run cthru wire --http       # wire localhost Streamable HTTP instead of stdio
+cthru wire --dry-run    # preview changes without modifying files
+cthru wire              # wire all detected agents & Hermes profiles (stdio)
+cthru wire --agent ivy  # wire a single agent or profile
+cthru wire --http       # wire localhost Streamable HTTP instead of stdio
 ```
 
 Need a snippet for any custom MCP client (`cursor`, `goose`, `my-bot`)?
 
 ```bash
-uv run cthru config-snippets --agent my-bot
+cthru config-snippets --agent my-bot
 ```
 
 ---
@@ -205,10 +227,10 @@ You only need to pass the base URL (`http://127.0.0.1:8642`) — C-Thru automati
 
 ```bash
 # Recommended: use persistent Gateway API when running, fall back to CLI if stopped
-uv run cthru serve --hermes-transport auto --hermes-api-url http://127.0.0.1:8642
+cthru serve --hermes-transport auto --hermes-api-url http://127.0.0.1:8642
 
 # If your Hermes API server requires a Bearer token, pass the env var NAME (not the raw key):
-CTHRU_HERMES_API_KEY="sk-..." uv run cthru serve \
+CTHRU_HERMES_API_KEY="sk-..." cthru serve \
   --hermes-transport auto \
   --hermes-api-url http://127.0.0.1:8642 \
   --hermes-api-key-env CTHRU_HERMES_API_KEY
@@ -300,6 +322,8 @@ Every mode enforces hard blocks on browser internals (`chrome://`, `vivaldi://`,
 Contributions, bug reports, and Pull Requests to this repository are welcome! By submitting a PR, you agree to the contributor grant in [LICENSE](LICENSE). See [DESIGN.md](DESIGN.md) for the side panel design system and [SECURITY.md](SECURITY.md) for security invariants (including strict zero `.innerHTML` across all extension JavaScript).
 
 ```bash
+git clone https://github.com/Qaudy/c-thru-pane.git
+cd c-thru-pane
 uv sync --extra dev
 uv run --offline pytest -q
 node tests/test_extension_policy.mjs
