@@ -239,6 +239,19 @@ def test_wire_real_files_with_backups_and_preservation(tmp_path: Path):
     home = tmp_path / "home"
     home.mkdir()
 
+    # 0. Existing Antigravity MCP config with a sibling MCP server
+    agy_cfg = home / ".gemini" / "config" / "mcp_config.json"
+    agy_cfg.parent.mkdir(parents=True)
+    orig_agy = json.dumps(
+        {
+            "mcpServers": {
+                "sqlite": {"command": "sqlite-mcp", "args": ["/tmp/db"], "disabled": False},
+            }
+        },
+        indent=2,
+    ) + "\n"
+    agy_cfg.write_text(orig_agy, encoding="utf-8")
+
     # 1. Existing Claude config with unrelated keys & another MCP server
     claude_cfg = home / ".claude.json"
     orig_claude = json.dumps(
@@ -299,14 +312,24 @@ telemetry: false
         cthru_bin="/opt/cthru/bin/cthru",
     )
     by_id = {r.agent_id: r for r in results}
-    assert set(by_id) == {"claude", "codex", "hermes", "athena", "ivy", "kei"}
+    assert set(by_id) == {"antigravity", "claude", "codex", "hermes", "athena", "ivy", "kei"}
     assert all(r.status == "wired" for r in results)
 
     # Verify .bak backups match exact original contents
+    assert (home / ".gemini" / "config" / "mcp_config.json.bak").read_text(encoding="utf-8") == orig_agy
     assert (home / ".claude.json.bak").read_text(encoding="utf-8") == orig_claude
     assert (home / ".codex" / "config.toml.bak").read_text(encoding="utf-8") == orig_codex
     assert (home / ".hermes" / "config.yaml.bak").read_text(encoding="utf-8") == orig_hermes
     assert (profiles_dir / "ivy" / "config.yaml.bak").read_text(encoding="utf-8") == "# ivy profile\nmodel: test-ivy\n"
+
+    # Verify Antigravity JSON preserved sibling server & added c-thru-pane stdio
+    agy_after = json.loads(agy_cfg.read_text(encoding="utf-8"))
+    assert agy_after["mcpServers"]["sqlite"]["command"] == "sqlite-mcp"
+    assert agy_after["mcpServers"]["c-thru-pane"] == {
+        "command": "/opt/cthru/bin/cthru",
+        "args": ["stdio", "--agent", "antigravity"],
+        "disabled": False,
+    }
 
     # Verify Claude JSON preserved existing keys & added c-thru-pane stdio
     claude_after = json.loads(claude_cfg.read_text(encoding="utf-8"))
@@ -375,6 +398,39 @@ telemetry: false
     auth_header = codex_http["mcp_servers"]["c-thru-pane"]["http_headers"]["Authorization"]
     assert auth_header.startswith("Bearer ctmcp_")
     assert store.resolve_agent_mcp_token(auth_header.removeprefix("Bearer ")) == "codex"
+
+    # Switching Antigravity to --http and back to --stdio updates in-place cleanly
+    agy_http_res = wire_agents(
+        store,
+        agent_filter="antigravity",
+        transport="http",
+        dry_run=False,
+        home_dir=home,
+        hermes_profiles_dir=profiles_dir,
+        which_fn=lambda b: f"/usr/bin/{b}",
+        cthru_bin="/opt/cthru/bin/cthru",
+    )
+    assert agy_http_res[0].status == "wired"
+    agy_http = json.loads(agy_cfg.read_text(encoding="utf-8"))
+    assert agy_http["mcpServers"]["c-thru-pane"]["url"].endswith("/mcp?agent=antigravity")
+    agy_auth = agy_http["mcpServers"]["c-thru-pane"]["headers"]["Authorization"]
+    assert agy_auth.startswith("Bearer ctmcp_")
+    assert store.resolve_agent_mcp_token(agy_auth.removeprefix("Bearer ")) == "antigravity"
+
+    agy_stdio_res = wire_agents(
+        store,
+        agent_filter="antigravity",
+        transport="stdio",
+        dry_run=False,
+        home_dir=home,
+        hermes_profiles_dir=profiles_dir,
+        which_fn=lambda b: f"/usr/bin/{b}",
+        cthru_bin="/opt/cthru/bin/cthru",
+    )
+    assert agy_stdio_res[0].status == "wired"
+    agy_back = json.loads(agy_cfg.read_text(encoding="utf-8"))
+    assert "url" not in agy_back["mcpServers"]["c-thru-pane"]
+    assert agy_back["mcpServers"]["c-thru-pane"]["args"] == ["stdio", "--agent", "antigravity"]
 
     # Back to stdio
     stdio_res = wire_agents(

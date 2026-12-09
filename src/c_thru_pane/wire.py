@@ -143,6 +143,47 @@ def update_claude_json(
     return json.dumps(data, indent=2) + "\n"
 
 
+def update_antigravity_json(
+    existing_text: str | None,
+    *,
+    agent_id: str,
+    transport: str,
+    cthru_bin: str,
+    mcp_port: int,
+    mcp_token: str | None,
+) -> str:
+    """Update mcpServers['c-thru-pane'] in ~/.gemini/config/mcp_config.json while preserving all other keys."""
+    if existing_text and existing_text.strip():
+        data = json.loads(existing_text)
+        if not isinstance(data, dict):
+            raise ValueError("~/.gemini/config/mcp_config.json top-level JSON must be an object")
+    else:
+        data = {}
+
+    servers = data.get("mcpServers")
+    if servers is None:
+        servers = {}
+        data["mcpServers"] = servers
+    elif not isinstance(servers, dict):
+        raise ValueError("~/.gemini/config/mcp_config.json 'mcpServers' must be a JSON object")
+
+    if transport == "http":
+        tok = mcp_token or "<RUN cthru mcp-token>"
+        servers["c-thru-pane"] = {
+            "url": f"http://127.0.0.1:{mcp_port}/mcp?agent={agent_id}",
+            "headers": {"Authorization": f"Bearer {tok}"},
+            "disabled": False,
+        }
+    else:
+        servers["c-thru-pane"] = {
+            "command": cthru_bin,
+            "args": ["stdio", "--agent", agent_id],
+            "disabled": False,
+        }
+
+    return json.dumps(data, indent=2) + "\n"
+
+
 def _parse_toml_header_segments(header_inner: str) -> list[str]:
     """Split a TOML table header like `mcp_servers."c-thru-pane".http_headers` into bare segments."""
     segments: list[str] = []
@@ -592,6 +633,24 @@ def wire_agents(
 
     results: list[WireResult] = []
 
+    def _wire_antigravity() -> WireResult:
+        tok = _token_for_agent("antigravity")
+        return _wire_one_file(
+            agent_id="antigravity",
+            target="Antigravity",
+            path=home / ".gemini" / "config" / "mcp_config.json",
+            updater=lambda txt: update_antigravity_json(
+                txt,
+                agent_id="antigravity",
+                transport=transport,
+                cthru_bin=cmd,
+                mcp_port=mcp_port,
+                mcp_token=tok,
+            ),
+            dry_run=dry_run,
+            sensitive=sensitive,
+        )
+
     def _wire_claude() -> WireResult:
         tok = _token_for_agent("claude")
         return _wire_one_file(
@@ -667,6 +726,8 @@ def wire_agents(
 
     if agent_filter is not None:
         clean = normalize_agent_id(agent_filter)
+        if clean == "antigravity":
+            return [_wire_antigravity()]
         if clean == "claude":
             return [_wire_claude()]
         if clean == "codex":
@@ -679,7 +740,7 @@ def wire_agents(
         candidate_dir = profiles_dir / clean
         if candidate_dir.is_dir():
             return [_wire_hermes_profile(clean, clean)]
-        # Non-file-managed agents (e.g. antigravity or custom MCP slug)
+        # Non-file-managed agents (e.g. custom MCP slug)
         return [
             WireResult(
                 agent_id=clean,
@@ -694,6 +755,14 @@ def wire_agents(
         ]
 
     # Auto-detect all installed / existing configs
+    antigravity_path = home / ".gemini" / "config" / "mcp_config.json"
+    if (
+        antigravity_path.exists()
+        or (home / ".gemini" / "antigravity-cli").is_dir()
+        or resolver("agy")
+    ):
+        results.append(_wire_antigravity())
+
     claude_path = home / ".claude.json"
     if claude_path.exists() or resolver("claude"):
         results.append(_wire_claude())
@@ -735,6 +804,19 @@ def render_config_snippets(
         clean = normalize_agent_id(agent_id)
         spec = resolve_agent_spec(clean, registry)
         token, _ = store.ensure_agent_mcp_token(clean)
+        if clean == "antigravity":
+            stdio_json = update_antigravity_json(
+                None, agent_id="antigravity", transport="stdio", cthru_bin=cmd, mcp_port=port, mcp_token=token
+            ).strip()
+            http_json = update_antigravity_json(
+                None, agent_id="antigravity", transport="http", cthru_bin=cmd, mcp_port=port, mcp_token=token
+            ).strip()
+            return (
+                f"=== Antigravity (~/.gemini/config/mcp_config.json — stdio, recommended) ===\n"
+                f"{stdio_json}\n\n"
+                f"=== Antigravity (~/.gemini/config/mcp_config.json — Streamable HTTP) ===\n"
+                f"{http_json}\n"
+            )
         if clean == "claude":
             stdio_json = update_claude_json(
                 None, agent_id="claude", transport="stdio", cthru_bin=cmd, mcp_port=port, mcp_token=token
@@ -790,7 +872,7 @@ def render_config_snippets(
         f"=== Tailscale Serve (run once on Pi) ===\n"
         f"tailscale serve --bg --https=8765 http://127.0.0.1:{ws_port}",
         f"=== One-Command Auto-Wiring (recommended) ===\n"
-        f"cthru wire            # wires all detected Claude/Codex/Hermes + profiles (stdio)\n"
+        f"cthru wire            # wires all detected Antigravity/Claude/Codex/Hermes + profiles (stdio)\n"
         f"cthru wire --dry-run  # preview changes without writing files",
         f"=== Claude Code (~/.claude.json or project .mcp.json) ===\n"
         + update_claude_json(
@@ -820,11 +902,10 @@ def render_config_snippets(
                 ).strip()
             )
 
-    antigravity_token, _ = store.ensure_agent_mcp_token("antigravity")
     sections.append(
-        f"=== Antigravity (stdio or Streamable HTTP MCP config) ===\n"
-        f"Stdio command: {cmd} stdio --agent antigravity\n"
-        f"HTTP URL:      http://127.0.0.1:{port}/mcp?agent=antigravity\n"
-        f"Header:        Authorization: Bearer {antigravity_token}"
+        f"=== Antigravity (~/.gemini/config/mcp_config.json) ===\n"
+        + update_antigravity_json(
+            None, agent_id="antigravity", transport="stdio", cthru_bin=cmd, mcp_port=port, mcp_token=None
+        ).strip()
     )
     return "\n\n".join(sections) + "\n"
