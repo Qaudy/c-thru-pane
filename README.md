@@ -9,49 +9,55 @@
 </p>
 
 <p align="center">
-  <a href="#quick-install">Quick Install</a> · <a href="#quick-start">Quick Start</a> · <a href="#first-run-troubleshooting">Troubleshooting</a> · <a href="#wake-a-closed-browser-cthru-companion">Companion Wake</a> · <a href="#hermes-transport-cli-stdin-vs-persistent-gateway-api">Hermes Setup</a> · <a href="#safety-modes">Safety Modes</a> · <a href="#mcp-toolset">MCP Tools</a> · <a href="#cli-reference">CLI</a> · <a href="SECURITY.md">Security</a>
+  <a href="#quick-start">Quick Start</a> · <a href="#agents--integrations">Agents</a> · <a href="#running--deployment">Deployment &amp; Windows</a> · <a href="#wake-a-closed-browser-cthru-companion">Companion Wake</a> · <a href="#security--safety">Security</a> · <a href="#troubleshooting">Troubleshooting</a> · <a href="#reference">Reference</a>
 </p>
 
-**A security-first, non-blocking multi-agent browser companion for Chrome, Vivaldi, Brave, Edge, and Arc.** Let **Hermes** (and all custom profiles), **Claude Code**, **Codex**, **Antigravity**, and any **MCP agent** work alongside you inside your real signed-in browser—without ever stealing focus, hijacking your window, or running with all-or-nothing permissions.
+**A security-first, non-blocking multi-agent browser companion for Chrome, Vivaldi, Brave, Edge, and Arc.** Let **Antigravity**, **Claude Code**, **Codex**, **Hermes** (and all custom profiles), and any **MCP agent** work alongside you inside your real signed-in browser—without ever stealing focus, hijacking your window, or running with all-or-nothing permissions.
 
 Run the Hub locally on your laptop or remotely on a Raspberry Pi / VPS over SSH, Tailscale, or any TLS proxy (~35–60 MB RAM, ~0% idle CPU).
 
-<table>
-<tr><td><b>See-through &amp; non-blocking</b></td><td>Every click, keystroke, scroll, DOM read, and screenshot runs over per-tab background CDP (<code>chrome.debugger</code>)—never stealing focus or switching your active tab.</td></tr>
-<tr><td><b>Live per-agent cursors</b></td><td>Each agent gets its own color-coded tab group and a closed Shadow DOM overlay (<code>pointer-events: none</code>) with a gliding cursor, soft tab border, and top-center working notch with a <b>Stop</b> button—while your own clicks pass straight through.</td></tr>
-<tr><td><b>Every agent, one side panel</b></td><td>Auto-discovers <code>hermes</code>, <code>~/.hermes/profiles/*</code>, <code>claude</code>, <code>codex</code>, and <code>agy</code>, plus any external MCP client. Pick page elements to attach to prompts, or let terminal agents message you directly via <code>chat_post</code>.</td></tr>
-<tr><td><b>Native Hermes Gateway &amp; CLI</b></td><td>Streams directly from your running Hermes Gateway API (<code>127.0.0.1:8642/p/&lt;profile&gt;/v1</code> with automatic loopback <code>API_SERVER_KEY</code> discovery) or falls back cleanly to CLI <code>stdin</code> (<code>--query-file -</code>).</td></tr>
-<tr><td><b>Reactive &amp; remote-ready</b></td><td>Auto-connects on browser launch with a 25s keepalive heartbeat, native desktop approval notifications when the panel is closed, and Hub-persisted chat history (per-browser or shared across home &amp; work browsers).</td></tr>
-<tr><td><b>Zero-trust by default</b></td><td>Strict per-agent tab opt-in, CDP isolated-world DOM probes, fail-closed pixel redaction on screenshots (passwords, payment fields, cross-origin iframes), per-agent bound MCP tokens, a Kill Switch, and a 30 actions/min circuit breaker.</td></tr>
-</table>
+```mermaid
+flowchart LR
+  Agents["Agent CLIs & MCP Clients<br/>(Claude · Codex · Antigravity · Hermes)"]
+  Hub["C-Thru Hub<br/>MCP :8766 (localhost) · WS :8765"]
+  Ext["Browser Extension (MV3)<br/>Side Panel · CDP · Tab Groups"]
+  Comp["Desktop Companion (optional)<br/>cthru companion (wake-only)"]
+
+  Agents -- "MCP (stdio / HTTP)" --> Hub
+  Hub -- "WS / WSS (local or Tailscale)" --> Ext
+  Hub -. "Wake signal only" .-> Comp
+```
+
+### Highlights
+
+| Capability | What it does |
+| :--- | :--- |
+| **See-through & non-blocking** | Every click, keystroke, scroll, DOM read, and screenshot runs over per-tab background CDP (`chrome.debugger`)—never stealing focus or switching your active tab. |
+| **Live per-agent overlays** | Each agent gets its own color-coded tab group and a closed Shadow DOM overlay (`pointer-events: none`) with a gliding cursor, soft tab border, and top-center working notch with a **Stop** button—while your own clicks pass straight through. |
+| **Every agent, one side panel** | Auto-discovers `agy`, `claude`, `codex`, `hermes`, and `~/.hermes/profiles/*`, plus any external MCP client. Switch models per agent, pick page elements to attach to prompts, or let terminal agents message you via `chat_post`. |
+| **Local files & PDFs** | Attach local `file://` tabs or PDFs directly—C-Thru extracts full PDF text inside the extension via bundled PDF.js while keeping agent navigation and JS execution blocked on local files. |
+| **Remote & wake-ready** | Auto-connects on browser launch with a 25s heartbeat, native desktop approval notifications when the panel is closed, and an optional zero-trust desktop companion (`cthru companion`) to wake a closed browser. |
+| **Zero-trust by default** | Strict per-agent tab opt-in, CDP isolated-world DOM probes, fail-closed screenshot redaction (passwords, payment fields, cross-origin iframes), per-agent bound MCP tokens, a Kill Switch, and a 30 actions/min circuit breaker. |
 
 ---
 
-## Quick Install
+## Quick Start
 
-Install C-Thru on the computer where your agents run (your laptop, desktop, Raspberry Pi, or VPS). Make sure [Git](https://git-scm.com/install/) is installed and sign in to your agent once in a terminal.
+### 1. Install the Hub
 
-### Linux, macOS, WSL2
+Install C-Thru on the computer where your agents run (your laptop, desktop, Raspberry Pi, or VPS). Make sure [Git](https://git-scm.com/install/) is installed and sign in to your agent CLI(s) once in a terminal.
 
+**Linux, macOS, WSL2:**
 ```bash
 curl -LsSf https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/install.sh | sh
 ```
+Open a new terminal (inside your distro for WSL2), then run `cthru serve` to start the Hub.
 
-Open a new terminal (inside your distro for WSL2), then run `cthru serve` to start the Hub. For Linux background startup, see [the systemd setup](#remote-browsers-and-an-always-on-pi).
-
-### Native Windows (PowerShell)
-
+**Native Windows (PowerShell):**
 ```powershell
 iex (irm https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/install.ps1)
 ```
-
-The installer uses `uv` to install `cthru` and updates your user PATH; it does not start the Hub or configure autostart. Open a new PowerShell window, then run:
-
-```powershell
-cthru serve
-```
-
-Leave that window open while using the Hub, or press Ctrl+C and switch to [Windows logon startup](#start-the-hub-at-logon-on-native-windows).
+The installer uses `uv` to install `cthru` and updates your user PATH; it does not start the Hub or configure autostart. Open a new PowerShell window, then run `cthru serve` (leave that window open, or switch to [Native Windows logon startup](#native-windows-task-scheduler)).
 
 <details>
 <summary>Or install directly with <code>uv</code></summary>
@@ -62,238 +68,66 @@ uv tool install --upgrade --from "git+https://github.com/Qaudy/c-thru-pane.git" 
 
 </details>
 
----
+### 2. Start the Hub & pair your browser
 
-## Quick Start
-
-### 1. Start the Hub and pair your browser
-
-On the Hub machine, start the Hub (`cthru serve` in a terminal, unless it's already running via your platform's startup setup), then generate a pairing token in another terminal (pick any device name you like, e.g. `my-chrome`, `work-brave`, `mac-arc`, or `home-vivaldi`):
+On the Hub machine, start `cthru serve` (unless it is already running as a startup service), then generate a one-time pairing token in another terminal. Pick any device name you like (e.g. `my-browser`, `work-brave`, `mac-arc`, `home-vivaldi`):
 
 ```sh
 cthru pair my-browser --label "My Browser"
 ```
 
-### 2. Load the extension & connect (Local or Remote)
+### 3. Load the extension & connect
 
 1. Download and unzip `c-thru-extension.zip` from [GitHub Releases](https://github.com/Qaudy/c-thru-pane/releases).
 2. Open your browser's extensions page (`chrome://extensions`, `brave://extensions`, `vivaldi://extensions`, `edge://extensions`, or `arc://extensions`), enable **Developer mode**, click **Load unpacked**, and select the unzipped folder containing `manifest.json`.
-3. Open **C-Thru** from your browser's Extensions menu, click **Settings** (gear icon), and enter your **Hub WebSocket URL** based on where the Hub is running:
-
-   **Option A — Local (same computer):**
-   - Click **Use localhost** (`ws://127.0.0.1:8765/ws`).
-
-   **Option B — Remote (Raspberry Pi / VPS / another machine):**
-   - **Tailscale Serve *(recommended)*:** On the Hub machine, expose port `8765`:
-     ```sh
-     tailscale serve --bg --https=8765 http://127.0.0.1:8765
-     ```
-     Then enter `wss://<your-host>.<your-tailnet>.ts.net:8765/ws` in C-Thru's **Hub WebSocket URL**.
-   - **SSH tunnel:** On your browser computer, run:
-     ```sh
-     ssh -N -L 8765:127.0.0.1:8765 user@your-server
-     ```
-     Then click **Use localhost** (`ws://127.0.0.1:8765/ws`).
-   - **Caddy / Nginx / Cloudflare Tunnel:** Proxy `https://your-host.example` → `http://127.0.0.1:8765` (with WebSocket upgrade enabled), then enter `wss://your-host.example/ws`.
-
-4. Enter the same **Device Name** you paired in Step 1 (e.g. `my-browser`), paste the pairing token (keep it private), and click **Save & Connect**. Check that the extension says **Connected**.
+3. Open **C-Thru** from your browser's Extensions menu, click **Settings** (gear icon), and enter your **Hub WebSocket URL**:
+   - **Same computer:** click **Use localhost** (`ws://127.0.0.1:8765/ws`).
+   - **Another machine (Pi / VPS):** expose port `8765` over Tailscale Serve, an SSH tunnel, or a TLS reverse proxy—see [Local vs. Remote Connections](#local-vs-remote-connections).
+4. Enter the same **Device Name** from Step 2 (e.g. `my-browser`), paste the pairing token (keep it private), and click **Save & Connect**. Confirm the status shows **Connected**.
 
 > [!NOTE]
 > `ws://` is allowed **only** on loopback (`127.0.0.1`, `localhost`, `[::1]`). Any remote hostname requires `wss://`. Only port `8765` should ever be exposed; port `8766` stays strictly local.
 
-### 3. Try one message
+### 4. Wire your agents & try one message
 
-1. Choose your agent at the top of the C-Thru panel and select **Read-Only** in settings.
-2. Open [example.com](https://example.com/). Click **+** next to the C-Thru message box and attach that tab.
-3. Ask: **What’s the heading on the tab I attached?** You should see “Example Domain.” If the agent can reply but has no browser tools, see [Connect your agent's browser tools](#connect-your-agents-browser-tools).
+On the Hub machine, wire C-Thru's MCP tools into every detected agent config in one command:
 
-### Common commands at a glance
-
-```bash
-cthru serve              # Start the Hub (WS gateway :8765 + local MCP :8766)
-cthru pair my-browser    # Generate a one-time pairing token for a browser
-cthru doctor             # Diagnose Hub, config, service, tunnel, and Hermes API
-cthru status             # Show live connected browsers and attached tabs
-cthru agents             # List auto-discovered CLIs and Hermes profiles
-cthru wire               # Wire C-Thru MCP tools into detected agent configs
-cthru update             # Update C-Thru Hub (auto-restart applies to the Linux service)
-cthru install-service    # Write a systemd --user unit (Linux / Pi only)
+```sh
+cthru wire
 ```
 
-## First-run troubleshooting
-
-| What you see | What to check |
-| --- | --- |
-| **Offline** or **Disconnected** | On the Hub computer, run `cthru doctor`. Make sure `cthru serve` is still running, the Hub URL is correct, and the device name and pairing token came from the same pairing. Use `cthru status` to see connected browsers. |
-| **Agent missing or not signed in** | Run `cthru agents` on the Hub computer. Sign in to the agent there as the same OS user that runs the Hub. The browser computer may be a different machine. |
-| **Codex says “Not inside a trusted directory”** | If the error also mentions `--skip-git-repo-check`, [see the Codex workspace fix](#codex-workspace-is-not-a-git-repository). Do not enable global trust or disable sandboxing. |
-| **Hermes reports an unavailable session source** | Install the current Hub version using the Quick Install above, then restart it. Current C-Thru uses `cli` as the Hermes CLI session source. For a first setup, start the Hub with `cthru serve --hermes-transport cli` rather than adding a Gateway. A per-agent transport in `agents.json` overrides this flag. |
-
-### Codex workspace is not a Git repository
-
-C-Thru runs Codex in a separate folder for each paired browser and agent, not in the folder where you cloned C-Thru. If Codex's message mentions `--skip-git-repo-check`, it's checking for a Git repository. After the failed turn has created its folder, initialise Git **only in that existing C-Thru workspace**, on the Hub as the user who runs it. For the example browser pairing above and the standard Codex agent, run:
-
-```bash
-git -C "$HOME/.cthru/workspaces/my-browser/codex" init
-```
-
-Replace `my-browser` and `codex` with the exact device and agent IDs if you used different names. Use the actual config directory if you customised it. This creates local Git metadata only; it does not publish anything or change Codex trust settings. Try the chat again. If it still fails, keep the exact error and `codex --version`: a separate trust or policy message needs a different fix.
-
-### Hermes still fails in CLI mode
-
-Test Hermes directly on the Hub computer as the same OS user, using the same profile as in C-Thru. Check `hermes --version`. If Hermes itself is outdated or cannot start a chat, follow the [Hermes CLI update instructions](https://hermes-agent.nousresearch.com/docs/reference/cli-commands), test it again, then restart the Hub. Updating the browser extension alone doesn't update either the Hub or Hermes.
+Then in your browser:
+1. Choose your agent at the top of the C-Thru side panel and select **Read-Only** in Settings.
+2. Open [example.com](https://example.com/), click **+** next to the message box, and attach that tab.
+3. Ask: **What's the heading on the tab I attached?** You should see "Example Domain."
 
 ---
 
-## Advanced setup
+## Agents & Integrations
 
-- [Start the Hub at logon on native Windows](#start-the-hub-at-logon-on-native-windows)
-- [Remote browsers and an always-on Pi](#remote-browsers-and-an-always-on-pi)
-- [Agent wiring and config snippets](#connect-your-agents-browser-tools)
-- [Hermes Gateway and profiles](#hermes-transport-cli-stdin-vs-persistent-gateway-api)
-- [Safety modes](#safety-modes) and [MCP tools](#mcp-toolset)
-- [Develop from a checkout](#development--contributing)
+### Auto-Discovery & Wiring
 
-<details>
-<summary>Complete requirements &amp; port security notes</summary>
-
-> [!IMPORTANT]
-> Only port `8765` (`/ws`) should ever be tunneled or proxied for remote browsers. Port `8766` (`/mcp` and `/internal/*`) is strictly bound to `127.0.0.1`. See [SECURITY.md](SECURITY.md) for the full threat model.
-
-## Requirements & Dependencies
-
-| Component | Requirement | Notes |
-| :--- | :--- | :--- |
-| **Python** | `3.11+` | Managed automatically if you use `uv`. |
-| **Package manager** | [`uv`](https://docs.astral.sh/uv/) *(recommended)* or `pip` | `uv` installs Python + locked deps in seconds (standard `venv` + `pip` also works). |
-| **Runtime Python deps** | `aiohttp>=3.10,<4` | Single runtime dependency — lightweight and fast. |
-| **Browser** | Chrome, Vivaldi, Brave, Edge, or Arc | Zero-build Manifest V3 extension — no Node.js or build step required. |
-| **Agent CLIs** *(optional)* | `claude`, `codex`, `agy`, `hermes`, or any MCP client | Auto-discovered if installed; MCP works with any external client. |
-| **Remote transport** *(optional)* | SSH, Tailscale Serve, Caddy, Nginx, or Cloudflare Tunnel | Only needed if the Hub and browser are on different machines. |
-| **Dev / Tests** *(optional)* | `pytest`, `pytest-asyncio`, Node.js `18+` | Node.js is only needed to run `tests/test_extension_policy.mjs`. |
-
-**Install `uv` (if you don't have it yet):**
-```bash
-# macOS / Linux
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# Windows (PowerShell)
-powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-```
-
----
-
-</details>
-
-### Start the Hub at logon on native Windows
-
-C-Thru does not install a native Windows service. `cthru install-service` writes a Linux `systemd --user` unit; `cthru companion install-startup` starts the browser wake helper, not the Hub. On native Windows, use [Task Scheduler](https://learn.microsoft.com/en-us/powershell/module/scheduledtasks/register-scheduledtask) to run `cthru serve` **when you sign in**, not at boot before anyone signs in.
-
-After [installing C-Thru](#native-windows-powershell), open a fresh, **non-elevated Windows PowerShell** window as the same Windows user who installed `cthru` and signed in to the agent CLIs. Stop any foreground `cthru serve` with Ctrl+C before starting the task so the two Hub instances don't compete for the same ports.
-
-```powershell
-& {
-    $ErrorActionPreference = 'Stop'
-    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $cthru = (Get-Command cthru.exe -CommandType Application).Path
-    $action = New-ScheduledTaskAction -Execute $cthru -Argument 'serve' -WorkingDirectory $env:USERPROFILE
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
-        -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    Register-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\' -Action $action `
-        -Trigger $trigger -Principal $principal -Settings $settings
-}
-```
-
-The task runs at standard privileges as your signed-in user, not as `SYSTEM`, and stores no password. It uses the same user config (`%USERPROFILE%\.cthru`, or the existing legacy config) and can use the agent sign-ins saved under that account. It launches `cthru.exe` directly, so it does not load your PowerShell profile or inherit variables set only in your terminal. If your setup needs a custom `CTHRU_HOME` or agent PATH entries, make them available in your Windows user environment and sign out and back in. Don't put tokens or passwords in task arguments.
-
-**Start now and verify:** Run the first line to start the task without signing out. Give it a moment, then run the remaining lines:
-
-```powershell
-Start-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\'
-Get-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\' | Select-Object TaskName, State
-Get-ScheduledTaskInfo -TaskName 'C-Thru Hub' -TaskPath '\' | Select-Object LastRunTime, LastTaskResult
-cthru doctor
-cthru status
-```
-
-Look for task state `Running` and `PASS` for `hub_ws` and `hub_internal` in `cthru doctor`. If your extension is paired and open, it should show **Connected** and appear in `cthru status`. To test autostart, sign out and back in, then repeat the checks **without** `Start-ScheduledTask`. If the task exits, check `LastTaskResult` and try `cthru serve` in the foreground to see the startup error.
-
-The default listeners stay on loopback: `ws://127.0.0.1:8765/ws` for the extension and `http://127.0.0.1:8766/mcp` for local agent tools. No inbound firewall rule is needed; never expose port `8766`.
-
-**Stop or remove:** The first command stops the current run but leaves autostart enabled for your next sign-in. Run the second as well to remove autostart (confirm when prompted). Neither command deletes Hub config, pairing tokens, or agent credentials.
-
-```powershell
-Stop-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\'
-Unregister-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\'
-```
-
-**Using WSL2 instead?** If `cthru` and your agents live inside a WSL2 distro, install and run the Hub there using the Linux commands and the Linux user's config. Use the systemd unit only if [systemd is enabled in that distro](https://learn.microsoft.com/en-us/windows/wsl/systemd). The unit does not start WSL at Windows boot or keep the distro alive; the native Windows task above is for a Windows `cthru.exe` install.
-
-### Remote browsers and an always-on Pi
-
-Choose how your browser connects to the Hub:
-
-| Setup | How to connect | Hub WebSocket URL |
-| :--- | :--- | :--- |
-| **Local (same machine)** | No tunnel or TLS needed—connect directly on loopback. | `ws://127.0.0.1:8765/ws` |
-| **Remote via SSH tunnel** | Run `ssh -N -L 8765:127.0.0.1:8765 user@your-server` on your browser machine. | `ws://127.0.0.1:8765/ws` |
-| **Remote via Tailscale Serve** | Run `tailscale serve --bg --https=8765 http://127.0.0.1:8765` on the hub host. | `wss://<host>.<tailnet>.ts.net:8765/ws` |
-| **Remote via Caddy / Nginx / Cloudflare Tunnel** | Proxy `https://your-host.example` → `http://127.0.0.1:8765` with WebSocket upgrade enabled. | `wss://your-host.example/ws` |
-
-> [!NOTE]
-> The extension allows `ws://` **only** on loopback (`127.0.0.1`, `localhost`, `[::1]`). Any remote hostname requires `wss://` so tokens and page data never travel unencrypted.
-
-<details>
-<summary>Optional: Run 24/7 with <code>systemd --user</code> (headless Pi / Linux) &amp; tune chat timeouts</summary>
-
-Generate and install a service for the Hub already installed on your Pi:
-
-```bash
-cthru install-service              # writes ~/.config/systemd/user/c-thru-pane.service (use --dry-run to preview)
-systemctl --user daemon-reload
-systemctl --user enable --now c-thru-pane
-sudo loginctl enable-linger "$USER"       # required on headless Pi / Linux so the Hub starts at boot without login
-```
-
-**Headless reboot acceptance check:** reboot the Pi without logging in, then confirm your browser extension reconnects automatically (or SSH in and run `cthru doctor`).
-
-If you prefer copying the template [`deploy/c-thru-pane.service`](deploy/c-thru-pane.service) manually and your checkout or `uv` binary is in a custom path, override it with `systemctl --user edit c-thru-pane`:
-
-```ini
-[Service]
-WorkingDirectory=/path/to/c-thru-pane
-ExecStart=
-ExecStart=/path/to/cthru serve
-```
-
-Side-panel chat turns default to a **180s** idle timeout and **900s** wall-clock timeout. Override with:
-
-```bash
-cthru serve --chat-idle-timeout 180 --chat-wall-timeout 900
-```
-
-Chat workspaces live under `workspaces/<device_id>/<agent_id>` and Hub-persisted chat transcripts live under `chats/` (`chats/devices/<device_id>/<agent_id>.json` for **This browser only** or `chats/shared/<agent_id>.json` for **Shared across browsers**, created lazily on the first message and capped at 80 messages/agent) inside `~/.cthru` (`0700` dir, `0600` files; existing `~/.config/c-thru-pane` installs remain supported automatically). Browser-side `chrome.storage.local` stores your Hub URL, device token, safety mode, colors, and an offline cache of the synced chat history.
-
-</details>
-
-### Connect your agent's browser tools
-
-Inspect all detected CLIs (`agy`, `codex`, `claude`, `hermes`), `~/.hermes/profiles/*` profiles, and custom entries from `~/.cthru/agents.json`:
+Inspect all detected CLIs (`agy`, `claude`, `codex`, `hermes`), `~/.hermes/profiles/*` profiles, and custom entries from `~/.cthru/agents.json`:
 
 ```bash
 cthru agents
 ```
 
-Wire `c-thru-pane` into every detected agent config in one command (creates `.bak` backups first):
+Wire `c-thru-pane` into detected configs (creates `.bak` backups before editing):
 
 ```bash
-cthru wire --dry-run    # preview changes without modifying files
-cthru wire              # wire all detected agents & Hermes profiles (stdio)
-cthru wire --agent ivy  # wire a single agent or profile
-cthru wire --http       # wire localhost Streamable HTTP instead of stdio
+cthru wire --dry-run            # preview changes without modifying files
+cthru wire                      # wire Antigravity, Claude, Codex, Hermes & profiles (stdio)
+cthru wire --agent antigravity  # wire a single agent or Hermes profile
+cthru wire --http               # wire localhost Streamable HTTP instead of stdio
 ```
+
+| Agent | Config file managed by `cthru wire` |
+| :--- | :--- |
+| **Antigravity (`agy`)** | `~/.gemini/config/mcp_config.json` |
+| **Claude Code (`claude`)** | `~/.claude.json` |
+| **Codex (`codex`)** | `~/.codex/config.toml` |
+| **Hermes (`hermes`)** | `~/.hermes/config.yaml` and `~/.hermes/profiles/<profile>/config.yaml` |
 
 Need a snippet for any custom MCP client (`cursor`, `goose`, `my-bot`)?
 
@@ -301,34 +135,39 @@ Need a snippet for any custom MCP client (`cursor`, `goose`, `my-bot`)?
 cthru config-snippets --agent my-bot
 ```
 
----
+### Side Panel Features
 
-## Hermes Transport: CLI (stdin) vs. Persistent Gateway API
+- **Per-agent tab groups:** Clicking **+** attaches the active tab to the selected agent's colored tab group. Agents can only see and act on tabs in their own group.
+- **Element picker:** Click the crosshair icon in the composer to point at a specific element on the page and attach its DOM context to your next message.
+- **Per-agent model selector:** Pick a model directly from the composer bar for supported adapters without editing config files.
+- **Local files & PDFs:** You can attach local `file://` tabs and PDFs (local or web). C-Thru extracts full PDF text via bundled PDF.js so agents can read estimates, reports, and docs directly. *(Enable "Allow access to file URLs" on the C-Thru card in `chrome://extensions` for local `file://` tabs.)*
+- **Terminal-to-browser messaging (`chat_post`):** Agents running in your terminal can post updates directly into the C-Thru side panel and trigger native desktop notifications when the panel is closed.
+- **Persistent sessions:** Chat transcripts and CLI/API session IDs persist on the Hub across browser reloads and Hub restarts.
+
+### Hermes Setup (CLI vs. Persistent Gateway API)
 
 Side-panel chat with **Hermes** and all `~/.hermes/profiles/*` agents supports three transport modes:
 
 | Mode | How it works | Speed | Best for |
 | :--- | :--- | :--- | :--- |
 | **`cli`** *(default)* | Spawns `hermes [-p <profile>] chat --format stream-json --source cli --oneshot --query-file -` and pipes your prompt over **`stdin`** (never on `argv`). | ~2–5s cold start per turn | Zero-config setups with no gateway running |
-| **`auto`** *(recommended if using Hermes Gateway)* | Streams directly from your running Hermes Gateway API; if the API isn't running or refuses connections before output starts, automatically falls back to `cli`. | Instant first token (~50ms) | Best of both worlds — fast when gateway is up, resilient when it's not |
-| **`api`** | Always streams from the Hermes Gateway HTTP API (fails fast if unreachable instead of spawning CLI). | Instant first token (~50ms) | Always-on Hermes Gateway setups |
+| **`auto`** *(recommended with Gateway)* | Streams directly from your running Hermes Gateway API; falls back cleanly to `cli` if the API is unreachable before output starts. | Instant first token (~50ms) | Best of both worlds — fast when gateway is up, resilient when stopped |
+| **`api`** | Always streams from the Hermes Gateway HTTP API (fails fast if unreachable). | Instant first token (~50ms) | Always-on Hermes Gateway setups |
 
-### How Hermes Gateway routing works (one shared port `8642`)
+#### Shared Gateway port (`8642`) routing
 
-Modern Hermes runs a single shared local API server on **`http://127.0.0.1:8642`** and routes each profile by path prefix (check yours with `hermes gateway status`):
+Modern Hermes runs a single local API server on `http://127.0.0.1:8642` and routes each profile by path prefix (check with `hermes gateway status`):
 
 - Default Hermes → `http://127.0.0.1:8642/v1/chat/completions`
-- Named profiles → `http://127.0.0.1:8642/p/<profile>/v1/chat/completions` (e.g. `/p/ivy/v1`, `/p/athena/v1`, `/p/kei/v1`)
+- Named profiles → `http://127.0.0.1:8642/p/<profile>/v1/chat/completions` (e.g. `/p/ivy/v1`, `/p/athena/v1`)
 
-You only need to pass the base URL (`http://127.0.0.1:8642`) — C-Thru automatically appends `/p/<profile>/v1/chat/completions` for each profile and maintains per-device conversation continuity via `X-Session-Id`.
-
-#### Option 1: Enable globally via `cthru serve` flags or env vars
+Pass only the base URL (`http://127.0.0.1:8642`) — C-Thru appends `/p/<profile>/v1/chat/completions` automatically and preserves per-device conversation continuity via `X-Session-Id`.
 
 ```bash
-# Recommended: use persistent Gateway API when running, fall back to CLI if stopped
+# Use persistent Gateway API when running, fall back to CLI if stopped
 cthru serve --hermes-transport auto --hermes-api-url http://127.0.0.1:8642
 
-# If your Hermes API server requires a Bearer token, pass the env var NAME (not the raw key):
+# If your Gateway requires a Bearer token, pass the env var NAME (not the raw key)
 CTHRU_HERMES_API_KEY="sk-..." cthru serve \
   --hermes-transport auto \
   --hermes-api-url http://127.0.0.1:8642 \
@@ -337,9 +176,10 @@ CTHRU_HERMES_API_KEY="sk-..." cthru serve \
 
 Supported environment variables: `CTHRU_HERMES_TRANSPORT` (`cli` | `auto` | `api`), `CTHRU_HERMES_API_URL` (default `http://127.0.0.1:8642`), `CTHRU_HERMES_API_KEY_ENV`, and `CTHRU_HERMES_API_KEY`.
 
-#### Option 2: Per-agent / custom-port / display-name overrides in `~/.cthru/agents.json`
+<details>
+<summary>Per-agent overrides &amp; display names in <code>~/.cthru/agents.json</code></summary>
 
-Per-agent entries override global `cthru serve` flags — useful if you want to **rename your default Hermes profile** (which lives in `~/.hermes/` rather than `~/.hermes/profiles/` and shows up as `Hermes` by default), configure only specific profiles to use the API, or point a standalone profile at its own port (e.g. `8643`):
+Per-agent entries override global `cthru serve` flags — useful to rename your default Hermes profile, enable API mode for specific profiles only, or point a standalone profile at its own port:
 
 ```json
 {
@@ -361,22 +201,121 @@ Per-agent entries override global `cthru serve` flags — useful if you want to 
 ```
 
 > [!NOTE]
-> **Security & Auth:** Hermes API URLs are restricted to loopback (`127.0.0.1`, `localhost`, `::1`) by default and reject embedded credentials (`user:pass@host`). For **loopback** URLs, C-Thru automatically reads `API_SERVER_KEY` from `~/.hermes/profiles/<profile>/.env` (falling back to `~/.hermes/.env`) if no explicit key env var is set, so `cthru serve --hermes-transport auto` works out of the box with Hermes Gateway (if a profile doesn't have a profile-scoped `API_SERVER_KEY` yet, `auto` mode cleanly falls back to CLI). Passing `--allow-remote-hermes-api` (or `"allow_remote_api": true` per agent) allows remote hosts **only over `https://`** and never auto-reads local `.env` files. Plaintext secrets are never accepted in `agents.json`.
+> **Auth & loopback safety:** Hermes API URLs are restricted to loopback (`127.0.0.1`, `localhost`, `::1`) by default and reject embedded credentials. For loopback URLs, C-Thru automatically reads `API_SERVER_KEY` from `~/.hermes/profiles/<profile>/.env` (falling back to `~/.hermes/.env`) when no explicit key env var is set. Passing `--allow-remote-hermes-api` (or `"allow_remote_api": true` per agent) allows remote hosts **only over `https://`** and never auto-reads local `.env` files. Plaintext secrets are never accepted in `agents.json`.
+
+</details>
 
 ---
 
-## Wake a Closed Browser (`cthru companion`)
+## Running & Deployment
 
-By default, an agent can only interact with a browser that is already open. If you want agents to **wake a closed browser** (locally or remotely over Tailscale — with zero open ports, zero SSH, and no admin rights), run `cthru companion` inside your desktop login session on the browser machine.
+### Local vs. Remote Connections
+
+Choose how your browser connects to the Hub:
+
+| Setup | How to connect | Hub WebSocket URL |
+| :--- | :--- | :--- |
+| **Local (same machine)** | No tunnel or TLS needed—connect directly on loopback. | `ws://127.0.0.1:8765/ws` |
+| **Remote via Tailscale Serve *(recommended)*** | On the Hub host, run `tailscale serve --bg --https=8765 http://127.0.0.1:8765`. | `wss://<host>.<tailnet>.ts.net:8765/ws` |
+| **Remote via SSH tunnel** | On your browser machine, run `ssh -N -L 8765:127.0.0.1:8765 user@your-server`. | `ws://127.0.0.1:8765/ws` |
+| **Remote via Caddy / Nginx / Cloudflare Tunnel** | Proxy `https://your-host.example` → `http://127.0.0.1:8765` with WebSocket upgrade enabled. | `wss://your-host.example/ws` |
+
+> [!IMPORTANT]
+> Only port `8765` (`/ws` and `/companion`) should ever be tunneled or proxied. Port `8766` (`/mcp` and `/internal/*`) is strictly bound to `127.0.0.1`.
+
+### Always-On Startup
+
+#### Linux & Raspberry Pi (`systemd --user`)
+
+Generate and enable a user service for your installed Hub:
+
+```bash
+cthru install-service              # writes ~/.config/systemd/user/c-thru-pane.service (use --dry-run to preview)
+systemctl --user daemon-reload
+systemctl --user enable --now c-thru-pane
+sudo loginctl enable-linger "$USER" # required on headless Pi / Linux so the Hub starts at boot without login
+```
+
+**Reboot verification:** reboot without logging in, then confirm your browser extension reconnects automatically (or SSH in and run `cthru doctor`).
+
+<details>
+<summary>Customizing paths, timeouts &amp; storage locations</summary>
+
+If you use a custom checkout or `uv` path, override it with `systemctl --user edit c-thru-pane`:
+
+```ini
+[Service]
+WorkingDirectory=/path/to/c-thru-pane
+ExecStart=
+ExecStart=/path/to/cthru serve
+```
+
+Side-panel chat turns default to a **180s** idle timeout and **900s** wall-clock timeout:
+
+```bash
+cthru serve --chat-idle-timeout 180 --chat-wall-timeout 900
+```
+
+Hub state lives in `~/.cthru` (`0700` dir, `0600` files; legacy `~/.config/c-thru-pane` installs remain supported automatically), including `workspaces/<device_id>/<agent_id>` and Hub-persisted transcripts under `chats/`.
+
+</details>
+
+#### Native Windows (Task Scheduler)
+
+C-Thru does not install a native Windows service. `cthru install-service` writes a Linux `systemd --user` unit; `cthru companion install-startup` starts the browser wake helper, not the Hub. On native Windows, use [Task Scheduler](https://learn.microsoft.com/en-us/powershell/module/scheduledtasks/register-scheduledtask) to run `cthru serve` **when you sign in**, not at boot before anyone signs in.
+
+After [installing C-Thru](#1-install-the-hub), open a fresh, **non-elevated Windows PowerShell** window as the same Windows user who installed `cthru` and signed in to the agent CLIs. Stop any foreground `cthru serve` with Ctrl+C before starting the task so the two Hub instances don't compete for the same ports.
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $cthru = (Get-Command cthru.exe -CommandType Application).Path
+    $action = New-ScheduledTaskAction -Execute $cthru -Argument 'serve' -WorkingDirectory $env:USERPROFILE
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\' -Action $action `
+        -Trigger $trigger -Principal $principal -Settings $settings
+}
+```
+
+The task runs at standard privileges as your signed-in user, not as `SYSTEM`, and stores no password. It uses the same user config (`%USERPROFILE%\.cthru`, or an existing legacy config) and can use the agent sign-ins saved under that account. It launches `cthru.exe` directly, so it does not load your PowerShell profile or inherit variables set only in your terminal. If your setup needs a custom `CTHRU_HOME` or agent PATH entries, make them available in your Windows user environment and sign out and back in. Don't put tokens or passwords in task arguments.
+
+**Start now and verify:** Run the first line to start the task without signing out, give it a moment, then run the remaining checks:
+
+```powershell
+Start-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\'
+Get-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\' | Select-Object TaskName, State
+Get-ScheduledTaskInfo -TaskName 'C-Thru Hub' -TaskPath '\' | Select-Object LastRunTime, LastTaskResult
+cthru doctor
+cthru status
+```
+
+Look for task state `Running` and `PASS` for `hub_ws` and `hub_internal` in `cthru doctor`. If your extension is paired and open, it should show **Connected** and appear in `cthru status`. To test autostart, sign out and back in, then repeat the checks **without** `Start-ScheduledTask`. If the task exits, check `LastTaskResult` and run `cthru serve` in the foreground to see the startup error.
+
+The default listeners stay on loopback (`ws://127.0.0.1:8765/ws` and `http://127.0.0.1:8766/mcp`). No inbound firewall rule is needed; never expose port `8766`.
+
+**Stop or remove:** The first command stops the current run while leaving autostart enabled; run the second as well to remove autostart (confirm when prompted). Neither deletes Hub config, pairing tokens, or agent credentials.
+
+```powershell
+Stop-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\'
+Unregister-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\'
+```
+
+**Using WSL2 instead?** If `cthru` and your agents live inside a WSL2 distro, install and run the Hub there using the Linux commands and Linux user config. Use the systemd unit only if [systemd is enabled in that distro](https://learn.microsoft.com/en-us/windows/wsl/systemd). The unit does not start WSL at Windows boot or keep the distro alive; the Task Scheduler setup above is for a native Windows `cthru.exe` install.
+
+### Wake a Closed Browser (`cthru companion`)
+
+By default, an agent can only interact with a browser that is already open. To let agents **wake a closed browser** (locally or remotely over Tailscale—with zero open ports, zero SSH, and no admin rights), run `cthru companion` inside your desktop login session on the browser machine.
 
 **1. Pair a companion on the Hub** (binds a wake-only `ctc_` token to an existing paired browser device):
-
 ```bash
 cthru companion pair home-pc --device my-browser
 ```
 
 **2. Run the companion on the browser machine** (Windows, macOS, or Linux):
-
 ```bash
 cthru companion run \
   --hub-url wss://<your-hub>/companion \
@@ -386,29 +325,29 @@ cthru companion run \
   --mode auto \
   --save
 ```
-
 - Supported `--browser` values: `chrome`, `vivaldi`, `brave`, `edge`, `chromium` (auto-detected locally).
-- **Consent modes:** `--mode ask` *(default)* pops a native OS prompt before launching; `--mode auto` opens the browser immediately (useful when you're away from home).
-- Use `ws://127.0.0.1:8765/companion` if the Hub and browser are on the same machine; remote hosts require `wss://`.
-- With `--save`, settings are stored privately (`0600`) in `~/.cthru/companion.json`, so subsequent runs are just `cthru companion run`.
+- **Consent modes:** `--mode ask` *(default)* shows a native OS prompt before launching; `--mode auto` opens the browser immediately (handy when you're away from home).
+- Use `ws://127.0.0.1:8765/companion` on the same machine; remote hosts require `wss://`.
+- With `--save`, settings are stored privately (`0600`) in `~/.cthru/companion.json`, so later runs are just `cthru companion run`.
 
 **3. Auto-start at login** (Windows Registry Run key, macOS LaunchAgent, or Linux `systemd --user`):
-
 ```bash
 cthru companion install-startup --dry-run   # preview
 cthru companion install-startup             # install
 ```
 
-Once connected, `browsers_list` reports online companions and agents can call `browser_wake` to launch your browser. After launch, the C-Thru extension auto-connects and all normal tab opt-in, blocklist, and approval rules still apply.
+Once connected, `browsers_list` reports online companions and agents can call `browser_wake` to launch your browser. After launch, the extension auto-connects and all normal tab opt-in, blocklist, and approval rules still apply.
 
 > [!NOTE]
-> **Zero-trust wake boundary:** Companion tokens (`ctc_`) are rejected on `/ws` and `/mcp`. The Hub can only send `{"type": "wake", "browser": "<allowlisted-id>"}` — never a command line, executable path, URL, or flags. Launches are deduplicated and rate-limited on both the Hub and desktop.
+> **Zero-trust wake boundary:** Companion tokens (`ctc_`) are rejected on `/ws` and `/mcp`. The Hub can only send `{"type": "wake", "browser": "<allowlisted-id>"}`—never a command line, executable path, URL, or flags. Launches are deduplicated and rate-limited on both the Hub and desktop.
 
 ---
 
-## Safety Modes
+## Security & Safety
 
-Every mode enforces hard blocks on browser internals (`chrome://`, `vivaldi://`, `file://`), password managers, and fail-closed pixel redaction on screenshots.
+### Safety Modes
+
+Every mode enforces hard blocks on browser internals (`chrome://`, `vivaldi://`, `edge://`, `brave://`), password managers, and fail-closed pixel redaction on screenshots.
 
 | Mode | Reads & Scrolls | Clicks, Typing & Forms | Navigation | `javascript_eval` | Best for |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -416,52 +355,116 @@ Every mode enforces hard blocks on browser internals (`chrome://`, `vivaldi://`,
 | **Home Balanced** | Auto | Prompt once per domain/session | Cross-origin prompts | Always prompts | Daily personal browsing |
 | **Read-Only** | Auto | Blocked | Blocked | Blocked | Safe inspection & summarization |
 
-> [!TIP]
-> Sensitive password/payment/OTP fields **always** require explicit confirmation (or are blocked) regardless of domain allowlists, and `type_text` approval cards explicitly call out `[clears field]` and `[submits via Enter]`.
+### Built-in Guardrails
+
+- **Strict tab opt-in:** Agents can only read or act on tabs you explicitly attach to their tab group. Your unattached tabs (banking, email, work sessions) are invisible to them.
+- **Local `file://` safety:** You can manually attach local `file://` tabs or PDFs for reading, while agent-initiated `navigate`, `tabs_create`, and `javascript_eval` remain hard-blocked on `file://`.
+- **Sensitive fields & fail-closed redaction:** Password, payment, and OTP fields always require explicit confirmation (or are blocked) regardless of domain allowlists, and `type_text` approval cards explicitly call out `[clears field]` and `[submits via Enter]`. Screenshots black out password/payment inputs and cross-origin iframes—and fail closed if redaction cannot be computed.
+- **Scoped auth & emergency controls:** Per-agent bound MCP tokens (`ctmcp_`), untrusted-content framing on all page data, a one-click Kill Switch, and a 30 actions/min circuit breaker.
+
+See [SECURITY.md](SECURITY.md) for the full threat model and security architecture.
 
 ---
 
-## MCP Toolset
+## Troubleshooting
 
-<details>
-<summary>View all 23 browser automation tools exposed over MCP</summary>
-
-| Category | Tools |
+| What you see | What to check |
 | :--- | :--- |
-| **Discovery, Wake & Chat** | `browsers_list`, `browser_wake` *(launch a closed browser via an online `cthru companion`)*, `chat_post` *(post a message from a terminal/MCP agent into the browser side-panel chat + desktop notification)* |
-| **Tabs** | `tabs_context` *(supports `create_if_empty=true`)*, `tabs_create`, `tabs_close` |
-| **Reading & Vision** | `read_page` *(open Shadow DOM + `ref` drill-down + `viewport_only`)*, `get_page_text`, `find_elements`, `screenshot`, `zoom_screenshot` |
-| **Interaction** | `click`, `hover`, `drag`, `type_text`, `press_key`, `scroll`, `form_input`, `navigate`, `wait` |
-| **Diagnostics & Scripting** | `read_console_messages`, `read_network_requests`, `javascript_eval` *(opt-in)* |
-
-</details>
+| **Offline** or **Disconnected** | Run `cthru doctor` on the Hub machine. Verify `cthru serve` is running, the Hub URL is right, and the device name and token came from the same `cthru pair`. Run `cthru status` to see connected browsers. |
+| **Agent missing or not signed in** | Run `cthru agents` on the Hub machine. Sign in to the agent CLI there as the same OS user running the Hub. |
+| **Agent replies without browser tools** | Run `cthru wire` on the Hub machine (or `cthru wire --agent <name>`), then start a fresh chat turn. |
+| **Codex says "Not inside a trusted directory"** | If the error mentions `--skip-git-repo-check`, initialise Git **only inside that agent's C-Thru workspace** after the first turn creates it: `git -C "$HOME/.cthru/workspaces/my-browser/codex" init` (replace `my-browser` with your device ID). Do not enable global trust or disable sandboxing. |
+| **Hermes fails in CLI mode / unavailable session source** | Update the Hub (`cthru update`) and restart it; current C-Thru uses `--source cli`. Test `hermes --version` and a direct `hermes chat` as the same OS user on the Hub machine. For a first setup, start with `cthru serve --hermes-transport cli`. |
+| **Local `file://` tab won't read** | Open `chrome://extensions`, click **Details** on **C-Thru**, and enable **Allow access to file URLs**, then reload the tab. |
 
 ---
 
-## CLI Reference
+## Reference
+
+### CLI Reference
 
 | Command | Description |
 | :--- | :--- |
 | `cthru serve` | Run the WS Gateway (`:8765`) + localhost MCP Server (`:8766`) |
 | `cthru pair <device>` | Pair a new browser device and print its one-time 256-bit token |
 | `cthru devices` | List paired devices, permissions, and persisted `last_seen` timestamps |
-| `cthru status` | Show live connected devices, attached tabs, and active hub state |
+| `cthru status` | Show live connected devices, attached tabs, and active Hub state |
 | `cthru doctor [--json]` | Run non-destructive config, Hub, paired-device, systemd linger, Tailscale, and Hermes API diagnostics |
 | `cthru update [--dry-run]` | Update C-Thru Hub to the latest version and restart `c-thru-pane.service` if active |
-| `cthru install-service` | Write a Linux `systemd --user` unit with auto-detected host paths (`--dry-run` to preview); for native Windows, see [logon startup](#start-the-hub-at-logon-on-native-windows) |
+| `cthru install-service` | Write a Linux `systemd --user` unit (`--dry-run` to preview); for Windows, see [Native Windows (Task Scheduler)](#native-windows-task-scheduler) |
 | `cthru revoke <device>` | Immediately revoke a device token and disconnect its live socket |
 | `cthru companion pair <id> --device <dev>` | Pair a wake-only desktop companion (`ctc_` token) for a browser device (`list`, `revoke`, `run`, `install-startup`) |
 | `cthru agents` | List auto-discovered CLIs, Hermes profiles, and custom agents |
-| `cthru wire [--dry-run]` | Safely wire `c-thru-pane` into detected agent MCP configs (with per-agent `ctmcp_` tokens) |
+| `cthru wire [--dry-run]` | Wire `c-thru-pane` into detected Antigravity/Claude/Codex/Hermes MCP configs (with per-agent `ctmcp_` tokens) |
 | `cthru mcp-token [agent]` | Inspect, rotate (`--rotate`), revoke (`--revoke`), or list (`--list`) per-agent MCP tokens |
 | `cthru config-snippets` | Print ready-to-paste MCP configs for any agent slug |
 | `cthru stdio --agent <id>` | Bridge an MCP `stdio` client to the local Hub |
 
----
+### MCP Toolset
 
-## Development & Contributing
+<details>
+<summary>View all 23 browser automation tools exposed over MCP</summary>
 
-Contributions, bug reports, and Pull Requests to this repository are welcome! By submitting a PR, you agree to the contributor grant in [LICENSE](LICENSE). See [DESIGN.md](DESIGN.md) for the side panel design system and [SECURITY.md](SECURITY.md) for security invariants (including strict zero `.innerHTML` across all extension JavaScript).
+| Category | Tools |
+| :--- | :--- |
+| **Discovery, Wake & Chat** | `browsers_list`, `browser_wake` *(wake a closed browser via `cthru companion`)*, `chat_post` *(post to the side panel + desktop notification)* |
+| **Tabs** | `tabs_context` *(supports `create_if_empty=true`)*, `tabs_create`, `tabs_close` |
+| **Reading & Vision** | `read_page` *(open Shadow DOM + `ref` drill-down + `viewport_only`)*, `get_page_text` *(supports PDFs via bundled PDF.js)*, `find_elements`, `screenshot`, `zoom_screenshot` |
+| **Interaction** | `click`, `hover`, `drag`, `type_text`, `press_key`, `scroll`, `form_input`, `navigate`, `wait` |
+| **Diagnostics & Scripting** | `read_console_messages`, `read_network_requests`, `javascript_eval` *(opt-in)* |
+
+</details>
+
+### Requirements & Dependencies
+
+<details>
+<summary>View full requirements &amp; <code>uv</code> install commands</summary>
+
+| Component | Requirement | Notes |
+| :--- | :--- | :--- |
+| **Python** | `3.11+` | Managed automatically if you use `uv`. |
+| **Package manager** | [`uv`](https://docs.astral.sh/uv/) *(recommended)* or `pip` | `uv` installs Python + locked deps in seconds (standard `venv` + `pip` also works). |
+| **Runtime Python deps** | `aiohttp>=3.10,<4` | Single runtime dependency — lightweight and fast. |
+| **Browser** | Chrome, Vivaldi, Brave, Edge, or Arc | Zero-build Manifest V3 extension — no Node.js or build step required. |
+| **Agent CLIs** *(optional)* | `agy`, `claude`, `codex`, `hermes`, or any MCP client | Auto-discovered if installed; MCP works with any external client. |
+| **Remote transport** *(optional)* | Tailscale Serve, SSH, Caddy, Nginx, or Cloudflare Tunnel | Only needed if the Hub and browser are on different machines. |
+| **Dev / Tests** *(optional)* | `pytest`, `pytest-asyncio`, Node.js `22+` | Node.js is only needed to run `tests/test_extension_policy.mjs`. |
+
+**Install `uv` (if needed):**
+```bash
+# macOS / Linux
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Windows (PowerShell)
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+</details>
+
+### Updating & Uninstalling
+
+**Update the Hub:**
+```bash
+cthru update
+```
+`cthru update` pulls/upgrades the Hub, restarts `c-thru-pane.service` on Linux if active, and only prompts you to reload the browser extension when extension files actually changed.
+
+**Uninstall (Linux, macOS, WSL2):**
+```bash
+curl -LsSf https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/uninstall.sh | sh
+```
+
+**Uninstall (Windows PowerShell):**
+If you set up the [Hub logon task](#native-windows-task-scheduler), stop and unregister it first; the uninstaller does not remove the scheduled task.
+```powershell
+iex (irm https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/uninstall.ps1)
+```
+
+The uninstaller stops and removes the `systemd --user` service (Linux), removes the `c-thru-pane` / `c_thru_pane` MCP entries from Claude, Codex, and Hermes configs (leaving all other settings untouched), uninstalls `cthru`, and deletes `~/.cthru` (and legacy `~/.config/c-thru-pane`). If you wired Antigravity, also run `agy mcp remove c-thru-pane`. Finally, click **Remove** on **C-Thru** in `chrome://extensions`.
+
+### Development & Contributing
+
+Contributions, bug reports, and Pull Requests are welcome! By submitting a PR, you agree to the contributor grant in [LICENSE](LICENSE). See [DESIGN.md](DESIGN.md) for the side panel design system and [SECURITY.md](SECURITY.md) for security invariants (including strict zero `.innerHTML` across all extension JavaScript).
 
 ```bash
 git clone https://github.com/Qaudy/c-thru-pane.git
@@ -471,28 +474,6 @@ uv run --offline pytest -q
 node tests/test_extension_policy.mjs
 ```
 
----
-
-## Uninstall
-
-**Linux, macOS, WSL2:**
-
-```bash
-curl -LsSf https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/uninstall.sh | sh
-```
-
-**Windows (PowerShell):**
-
-If you set up the [Hub logon task](#start-the-hub-at-logon-on-native-windows), stop and unregister it first; the uninstaller does not remove the scheduled task.
-
-```powershell
-iex (irm https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/uninstall.ps1)
-```
-
-This stops and removes the `systemd --user` service (Linux), surgically removes only the `c-thru-pane` / `c_thru_pane` MCP entries from Claude/Codex/Hermes configs (leaving all other agent settings untouched), uninstalls `cthru`, and deletes `~/.cthru` (and legacy `~/.config/c-thru-pane`). Finally, click **Remove** on **C-Thru** in `chrome://extensions` (and delete any cloned repo folder if you cloned it manually).
-
----
-
-## License
+### License
 
 **Source-Available — All Rights Reserved** © 2026 Qaudy. Free for **personal, non-commercial use** and Pull Requests back to this repository. Commercial use, redistribution, and competing forks/republishing are prohibited without a commercial license. See [LICENSE](LICENSE) for full terms.
