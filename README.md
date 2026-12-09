@@ -37,18 +37,21 @@ Install C-Thru on the computer where your agents run (your laptop, desktop, Rasp
 curl -LsSf https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/install.sh | sh
 ```
 
-### Windows (PowerShell)
+Open a new terminal (inside your distro for WSL2), then run `cthru serve` to start the Hub. For Linux background startup, see [the systemd setup](#remote-browsers-and-an-always-on-pi).
+
+### Native Windows (PowerShell)
 
 ```powershell
 iex (irm https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/install.ps1)
 ```
 
-After installation:
+The installer uses `uv` to install `cthru` and updates your user PATH; it does not start the Hub or configure autostart. Open a new PowerShell window, then run:
 
-```bash
-source ~/.bashrc    # reload shell (or: source ~/.zshrc, or open a new terminal)
-cthru serve         # start the Hub
+```powershell
+cthru serve
 ```
+
+Leave that window open while using the Hub, or press Ctrl+C and switch to [Windows logon startup](#start-the-hub-at-logon-on-native-windows).
 
 <details>
 <summary>Or install directly with <code>uv</code></summary>
@@ -65,7 +68,7 @@ uv tool install --upgrade --from "git+https://github.com/Qaudy/c-thru-pane.git" 
 
 ### 1. Start the Hub and pair your browser
 
-On the Hub machine, start the Hub in one terminal (`cthru serve`), then generate a pairing token in a second terminal (pick any device name you like, e.g. `my-chrome`, `work-brave`, `mac-arc`, or `home-vivaldi`):
+On the Hub machine, start the Hub (`cthru serve` in a terminal, unless it's already running via your platform's startup setup), then generate a pairing token in another terminal (pick any device name you like, e.g. `my-chrome`, `work-brave`, `mac-arc`, or `home-vivaldi`):
 
 ```sh
 cthru pair my-browser --label "My Browser"
@@ -113,8 +116,8 @@ cthru doctor             # Diagnose Hub, config, service, tunnel, and Hermes API
 cthru status             # Show live connected browsers and attached tabs
 cthru agents             # List auto-discovered CLIs and Hermes profiles
 cthru wire               # Wire C-Thru MCP tools into detected agent configs
-cthru update             # Update C-Thru Hub to the latest version (and restart service)
-cthru install-service    # Install a 24/7 systemd --user service on Linux / Pi
+cthru update             # Update C-Thru Hub (auto-restart applies to the Linux service)
+cthru install-service    # Write a systemd --user unit (Linux / Pi only)
 ```
 
 ## First-run troubleshooting
@@ -144,6 +147,7 @@ Test Hermes directly on the Hub computer as the same OS user, using the same pro
 
 ## Advanced setup
 
+- [Start the Hub at logon on native Windows](#start-the-hub-at-logon-on-native-windows)
 - [Remote browsers and an always-on Pi](#remote-browsers-and-an-always-on-pi)
 - [Agent wiring and config snippets](#connect-your-agents-browser-tools)
 - [Hermes Gateway and profiles](#hermes-transport-cli-stdin-vs-persistent-gateway-api)
@@ -180,6 +184,52 @@ powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | ie
 ---
 
 </details>
+
+### Start the Hub at logon on native Windows
+
+C-Thru does not install a native Windows service. `cthru install-service` writes a Linux `systemd --user` unit; `cthru companion install-startup` starts the browser wake helper, not the Hub. On native Windows, use [Task Scheduler](https://learn.microsoft.com/en-us/powershell/module/scheduledtasks/register-scheduledtask) to run `cthru serve` **when you sign in**, not at boot before anyone signs in.
+
+After [installing C-Thru](#native-windows-powershell), open a fresh, **non-elevated Windows PowerShell** window as the same Windows user who installed `cthru` and signed in to the agent CLIs. Stop any foreground `cthru serve` with Ctrl+C before starting the task so the two Hub instances don't compete for the same ports.
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $cthru = (Get-Command cthru.exe -CommandType Application).Path
+    $action = New-ScheduledTaskAction -Execute $cthru -Argument 'serve' -WorkingDirectory $env:USERPROFILE
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\' -Action $action `
+        -Trigger $trigger -Principal $principal -Settings $settings
+}
+```
+
+The task runs at standard privileges as your signed-in user, not as `SYSTEM`, and stores no password. It uses the same user config (`%USERPROFILE%\.cthru`, or the existing legacy config) and can use the agent sign-ins saved under that account. It launches `cthru.exe` directly, so it does not load your PowerShell profile or inherit variables set only in your terminal. If your setup needs a custom `CTHRU_HOME` or agent PATH entries, make them available in your Windows user environment and sign out and back in. Don't put tokens or passwords in task arguments.
+
+**Start now and verify:** Run the first line to start the task without signing out. Give it a moment, then run the remaining lines:
+
+```powershell
+Start-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\'
+Get-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\' | Select-Object TaskName, State
+Get-ScheduledTaskInfo -TaskName 'C-Thru Hub' -TaskPath '\' | Select-Object LastRunTime, LastTaskResult
+cthru doctor
+cthru status
+```
+
+Look for task state `Running` and `PASS` for `hub_ws` and `hub_internal` in `cthru doctor`. If your extension is paired and open, it should show **Connected** and appear in `cthru status`. To test autostart, sign out and back in, then repeat the checks **without** `Start-ScheduledTask`. If the task exits, check `LastTaskResult` and try `cthru serve` in the foreground to see the startup error.
+
+The default listeners stay on loopback: `ws://127.0.0.1:8765/ws` for the extension and `http://127.0.0.1:8766/mcp` for local agent tools. No inbound firewall rule is needed; never expose port `8766`.
+
+**Stop or remove:** The first command stops the current run but leaves autostart enabled for your next sign-in. Run the second as well to remove autostart (confirm when prompted). Neither command deletes Hub config, pairing tokens, or agent credentials.
+
+```powershell
+Stop-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\'
+Unregister-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\'
+```
+
+**Using WSL2 instead?** If `cthru` and your agents live inside a WSL2 distro, install and run the Hub there using the Linux commands and the Linux user's config. Use the systemd unit only if [systemd is enabled in that distro](https://learn.microsoft.com/en-us/windows/wsl/systemd). The unit does not start WSL at Windows boot or keep the distro alive; the native Windows task above is for a Windows `cthru.exe` install.
 
 ### Remote browsers and an always-on Pi
 
@@ -398,7 +448,7 @@ Every mode enforces hard blocks on browser internals (`chrome://`, `vivaldi://`,
 | `cthru status` | Show live connected devices, attached tabs, and active hub state |
 | `cthru doctor [--json]` | Run non-destructive config, Hub, paired-device, systemd linger, Tailscale, and Hermes API diagnostics |
 | `cthru update [--dry-run]` | Update C-Thru Hub to the latest version and restart `c-thru-pane.service` if active |
-| `cthru install-service` | Generate and install a `systemd --user` service unit with auto-detected host paths (`--dry-run` to preview) |
+| `cthru install-service` | Write a Linux `systemd --user` unit with auto-detected host paths (`--dry-run` to preview); for native Windows, see [logon startup](#start-the-hub-at-logon-on-native-windows) |
 | `cthru revoke <device>` | Immediately revoke a device token and disconnect its live socket |
 | `cthru companion pair <id> --device <dev>` | Pair a wake-only desktop companion (`ctc_` token) for a browser device (`list`, `revoke`, `run`, `install-startup`) |
 | `cthru agents` | List auto-discovered CLIs, Hermes profiles, and custom agents |
@@ -432,6 +482,8 @@ curl -LsSf https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/uninstall.sh
 ```
 
 **Windows (PowerShell):**
+
+If you set up the [Hub logon task](#start-the-hub-at-logon-on-native-windows), stop and unregister it first; the uninstaller does not remove the scheduled task.
 
 ```powershell
 iex (irm https://raw.githubusercontent.com/Qaudy/c-thru-pane/main/uninstall.ps1)
