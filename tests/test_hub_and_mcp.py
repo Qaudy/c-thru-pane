@@ -1192,3 +1192,78 @@ async def test_mcp_per_agent_bound_tokens_and_strict_mode(tmp_path: Path):
         finally:
             task.cancel()
             await ws.close()
+
+
+async def test_config_reload_fails_closed_and_preserves_unknown_fields(tmp_path: Path):
+    store = ConfigStore(tmp_path / "cfg")
+    _, dev_tok = store.pair_device("home")
+    agent_tok, _ = store.ensure_agent_mcp_token("claude")
+
+    # Inject future/unknown fields at top level and inside device record
+    raw = json.loads(store.state_path.read_text(encoding="utf-8"))
+    raw["future_top_key"] = {"v": 2}
+    raw["devices"]["home"]["future_dev_flag"] = True
+    store.state_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+
+    # Reload succeeds and subsequent save preserves unknown keys
+    store.reload_if_changed()
+    assert store.config_unreadable is False
+    store.save()
+    saved = json.loads(store.state_path.read_text(encoding="utf-8"))
+    assert saved["future_top_key"] == {"v": 2}
+    assert saved["devices"]["home"]["future_dev_flag"] is True
+
+    # Corrupt state.json: reload does not crash, auth fails closed, and saving refuses to overwrite
+    store.state_path.write_text("{corrupt json", encoding="utf-8")
+    store.reload_if_changed()
+    assert store.config_unreadable is True
+    assert store.verify_device("home", dev_tok) is None
+    assert store.resolve_agent_mcp_token(agent_tok) is None
+    with pytest.raises(ValueError, match="unreadable"):
+        store.save()
+
+    # Fixing state.json recovers automatically on next reload
+    store.state_path.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+    store.reload_if_changed()
+    assert store.config_unreadable is False
+    assert store.resolve_agent_mcp_token(agent_tok) == "claude"
+
+
+async def test_default_untrusted_framing_and_chat_reset_validation(tmp_path: Path):
+    from unittest.mock import AsyncMock, MagicMock
+
+    store = ConfigStore(tmp_path / "cfg")
+    _, dev_tok = store.pair_device("home")
+    hub = BridgeHub(store)
+
+    # chat_reset with missing or invalid agent_id returns an error instead of wiping antigravity
+    handler = MagicMock()
+    handler.handle_chat_reset = AsyncMock()
+    ws_app = build_ws_gateway_app(store, hub, chat_handler=handler)
+    async with TestClient(TestServer(ws_app)) as client:
+        ws = await client.ws_connect("/ws")
+        await ws.send_json({"type": "auth", "device_id": "home", "token": dev_tok})
+        assert (await ws.receive_json())["type"] == "auth_ok"
+
+        # Browser-dispatched tools like form_input are framed by default; Hub-local browsers_list stays raw JSON
+        raw_list = await hub.execute_mcp_tool("claude", "browsers_list", {})
+        assert "browsers" in json.loads(raw_list[0]["text"])
+
+        call_task = asyncio.create_task(
+            hub.execute_mcp_tool("claude", "form_input", {"tab_id": 1, "ref": "e1", "value": "hi"})
+        )
+        rpc = await ws.receive_json(timeout=2)
+        await ws.send_json({"type": "rpc_result", "id": rpc["id"], "ok": True, "result": {"ok": True, "tag": "INPUT"}})
+        framed = await call_task
+        assert "[BEGIN UNTRUSTED BROWSER DATA (source=form_input" in framed[0]["text"]
+
+        await ws.send_json({"type": "chat_reset"})
+        err1 = await ws.receive_json(timeout=2)
+        assert err1["event"] == "error" and "Missing agent_id" in err1["error"]
+        handler.handle_chat_reset.assert_not_called()
+
+        await ws.send_json({"type": "chat_reset", "agent_id": "../evil"})
+        err2 = await ws.receive_json(timeout=2)
+        assert err2["event"] == "error" and "Invalid agent_id" in err2["error"]
+        handler.handle_chat_reset.assert_not_called()
+        await ws.close()

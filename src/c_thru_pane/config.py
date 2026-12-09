@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import os
 import shutil
 import time
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
+
+logger = logging.getLogger("c_thru_pane.config")
 
 try:
     import fcntl
@@ -176,6 +179,10 @@ class ConfigStore:
         self.chats_dir = self.config_dir / "chats"
         self.runtime_dir = self.config_dir / "runtime"
         self._state_sig: tuple[int, int] | None = None
+        self.config_unreadable: bool = False
+        self._unknown_top_fields: dict[str, Any] = {}
+        self._unknown_device_fields: dict[str, dict[str, Any]] = {}
+        self._unknown_companion_fields: dict[str, dict[str, Any]] = {}
         self.config = self._load_unlocked()
 
     @contextmanager
@@ -212,21 +219,63 @@ class ConfigStore:
 
     def _load_unlocked(self) -> BridgeConfig:
         sig = self._file_sig()
-        self._state_sig = sig
         if sig is None:
+            self._state_sig = None
+            self.config_unreadable = False
+            self._unknown_top_fields = {}
+            self._unknown_device_fields = {}
+            self._unknown_companion_fields = {}
             return BridgeConfig()
         raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("state.json top-level value must be a JSON object")
+
+        known_top = {
+            "ws_host", "ws_port", "mcp_host", "mcp_port", "mcp_token_hash",
+            "admin_token_hash", "require_mcp_auth", "extra_blocked_domains",
+            "devices", "companions", "agent_tokens",
+        }
+        device_fields = {f.name for f in fields(DeviceRecord)}
+        companion_fields = {f.name for f in fields(CompanionRecord)}
+
+        unknown_top = {k: v for k, v in raw.items() if k not in known_top}
+        unknown_dev: dict[str, dict[str, Any]] = {}
+        unknown_comp: dict[str, dict[str, Any]] = {}
+
         devices: dict[str, DeviceRecord] = {}
-        for dev_id, d in raw.get("devices", {}).items():
-            rec = DeviceRecord(**d)
-            devices[dev_id] = rec
+        raw_devices = raw.get("devices", {})
+        if not isinstance(raw_devices, dict):
+            raise ValueError("state.json 'devices' must be a JSON object")
+        for dev_id, d in raw_devices.items():
+            if not isinstance(d, dict):
+                raise ValueError(f"state.json device '{dev_id}' must be a JSON object")
+            known_d = {k: v for k, v in d.items() if k in device_fields}
+            extra_d = {k: v for k, v in d.items() if k not in device_fields}
+            if extra_d:
+                unknown_dev[dev_id] = extra_d
+            devices[dev_id] = DeviceRecord(**known_d)
+
+        companions: dict[str, CompanionRecord] = {}
+        raw_companions = raw.get("companions", {})
+        if not isinstance(raw_companions, dict):
+            raise ValueError("state.json 'companions' must be a JSON object")
+        for cid, v in raw_companions.items():
+            if not isinstance(v, dict):
+                raise ValueError(f"state.json companion '{cid}' must be a JSON object")
+            known_c = {k: val for k, val in v.items() if k in companion_fields}
+            extra_c = {k: val for k, val in v.items() if k not in companion_fields}
+            if extra_c:
+                unknown_comp[cid] = extra_c
+            companions[cid] = CompanionRecord(**known_c)
+
         raw_agent_tokens = raw.get("agent_tokens", {})
         agent_tokens: dict[str, str] = {}
         if isinstance(raw_agent_tokens, dict):
             for k, v in raw_agent_tokens.items():
                 if isinstance(k, str) and isinstance(v, str) and k and v:
                     agent_tokens[k] = v
-        return BridgeConfig(
+
+        cfg = BridgeConfig(
             ws_host=raw.get("ws_host", "127.0.0.1"),
             ws_port=int(raw.get("ws_port", 8765)),
             mcp_host=raw.get("mcp_host", "127.0.0.1"),
@@ -236,31 +285,57 @@ class ConfigStore:
             require_mcp_auth=bool(raw.get("require_mcp_auth", True)),
             extra_blocked_domains=list(raw.get("extra_blocked_domains", [])),
             devices=devices,
-            companions={k: CompanionRecord(**v) for k, v in raw.get("companions", {}).items()},
+            companions=companions,
             agent_tokens=agent_tokens,
         )
+        # Commit signature, parsed snapshot, and unknown fields together only after validation succeeds.
+        self._state_sig = sig
+        self.config_unreadable = False
+        self._unknown_top_fields = unknown_top
+        self._unknown_device_fields = unknown_dev
+        self._unknown_companion_fields = unknown_comp
+        return cfg
 
     def reload_if_changed(self) -> None:
-        """Reload state.json if modified externally (e.g. live `cthru pair` or `mcp-token --rotate`)."""
+        """Reload state.json if modified externally. Fails auth/dispatch closed if state.json is malformed."""
         sig = self._file_sig()
-        if sig != self._state_sig:
-            with self._locked(exclusive=False):
-                self.config = self._load_unlocked()
+        if sig != self._state_sig or self.config_unreadable:
+            try:
+                with self._locked(exclusive=False):
+                    self.config = self._load_unlocked()
+            except (json.JSONDecodeError, OSError, TypeError, ValueError) as exc:
+                self.config_unreadable = True
+                logger.error("Failed to reload %s (%s); failing auth closed until fixed", self.state_path, exc)
 
     def _save_unlocked(self) -> None:
-        payload = {
-            "ws_host": self.config.ws_host,
-            "ws_port": self.config.ws_port,
-            "mcp_host": self.config.mcp_host,
-            "mcp_port": self.config.mcp_port,
-            "mcp_token_hash": self.config.mcp_token_hash,
-            "admin_token_hash": self.config.admin_token_hash,
-            "require_mcp_auth": self.config.require_mcp_auth,
-            "extra_blocked_domains": self.config.extra_blocked_domains,
-            "companions": {k: asdict(v) for k, v in self.config.companions.items()},
-            "devices": {k: asdict(v) for k, v in self.config.devices.items()},
-            "agent_tokens": dict(self.config.agent_tokens),
-        }
+        if self.config_unreadable:
+            raise ValueError(f"Refusing to overwrite unreadable {self.state_path}")
+        devices_out: dict[str, dict[str, Any]] = {}
+        for k, v in self.config.devices.items():
+            entry = dict(self._unknown_device_fields.get(k, {}))
+            entry.update(asdict(v))
+            devices_out[k] = entry
+        companions_out: dict[str, dict[str, Any]] = {}
+        for k, v in self.config.companions.items():
+            entry = dict(self._unknown_companion_fields.get(k, {}))
+            entry.update(asdict(v))
+            companions_out[k] = entry
+        payload: dict[str, Any] = dict(self._unknown_top_fields)
+        payload.update(
+            {
+                "ws_host": self.config.ws_host,
+                "ws_port": self.config.ws_port,
+                "mcp_host": self.config.mcp_host,
+                "mcp_port": self.config.mcp_port,
+                "mcp_token_hash": self.config.mcp_token_hash,
+                "admin_token_hash": self.config.admin_token_hash,
+                "require_mcp_auth": self.config.require_mcp_auth,
+                "extra_blocked_domains": self.config.extra_blocked_domains,
+                "companions": companions_out,
+                "devices": devices_out,
+                "agent_tokens": dict(self.config.agent_tokens),
+            }
+        )
         _write_private_json(self.state_path, payload)
         self._state_sig = self._file_sig()
 
@@ -304,6 +379,8 @@ class ConfigStore:
 
     def verify_mcp_token(self, token: str | None) -> bool:
         self.reload_if_changed()
+        if self.config_unreadable:
+            return False
         if isinstance(token, str) and token.startswith("ctc_"):
             return False
         if not self.config.require_mcp_auth:
@@ -313,7 +390,7 @@ class ConfigStore:
     def verify_admin_token(self, token: str | None) -> bool:
         """Admin /internal/* endpoints ALWAYS require admin_token_hash (never bypassed by require_mcp_auth)."""
         self.reload_if_changed()
-        if not self.config.admin_token_hash:
+        if self.config_unreadable or not self.config.admin_token_hash:
             return False
         return verify_token(token, self.config.admin_token_hash)
 
@@ -394,7 +471,7 @@ class ConfigStore:
         if not token or not isinstance(token, str):
             return None
         self.reload_if_changed()
-        if not self.config.agent_tokens:
+        if self.config_unreadable or not self.config.agent_tokens:
             return None
         digest = hash_token(token)
         matched_agent: str | None = None
@@ -421,6 +498,8 @@ class ConfigStore:
 
     def verify_companion(self, companion_id: str, token: str) -> CompanionRecord | None:
         self.reload_if_changed()
+        if self.config_unreadable:
+            return None
         rec = self.config.companions.get(companion_id)
         if not rec or rec.revoked or not isinstance(token, str) or not token.startswith("ctc_"):
             return None
@@ -475,6 +554,8 @@ class ConfigStore:
     def verify_device(self, device_id: str, token: str) -> DeviceRecord | None:
         """Verify a device against fresh disk state and record authenticated activity."""
         self.reload_if_changed()
+        if self.config_unreadable:
+            return None
         rec = self.config.devices.get(device_id)
         if not rec or rec.revoked:
             return None
@@ -489,6 +570,8 @@ class ConfigStore:
         """Persist activity at most once per interval for the current pairing."""
         now = time.time()
         self.reload_if_changed()
+        if self.config_unreadable:
+            return None
         rec = getattr(self.config, collection).get(key)
         if rec is None or rec.revoked or rec.token_hash != record.token_hash:
             return None

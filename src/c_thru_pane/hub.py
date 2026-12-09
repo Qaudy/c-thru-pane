@@ -15,7 +15,7 @@ from aiohttp import web
 
 from .agents import AgentSpec, discover_agents, resolve_agent_spec
 from .config import CompanionRecord, ConfigStore, DeviceRecord
-from .protocol import BROWSER_NAMES, MUTATING_TOOLS, UNTRUSTED_OUTPUT_TOOLS
+from .protocol import BROWSER_NAMES, MUTATING_TOOLS, RAW_OUTPUT_TOOLS, UNTRUSTED_OUTPUT_TOOLS
 from .security import (
     ActionRateLimiter,
     check_url_allowed,
@@ -136,6 +136,8 @@ class BridgeHub:
         self._scoped_tokens: dict[str, ScopedMcpToken] = {}  # hash -> ScopedMcpToken
         self._device_reset_hooks: list[Callable[[str], None]] = []
         self._tool_event_hooks: list[Callable[[str, str, str], None]] = []
+        self._chat_cancel_hooks: dict[tuple[str, web.WebSocketResponse], Callable[[], None]] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.action_limiter = ActionRateLimiter(max_actions_per_minute=40)
         self.chat_post_limiter = ActionRateLimiter(max_actions_per_minute=CHAT_POST_RATE_LIMIT_PER_MIN)
         self.audit_log: deque[dict[str, Any]] = deque(maxlen=250)
@@ -193,11 +195,22 @@ class BridgeHub:
     def _audit(self, event: str, **fields: Any) -> None:
         self.audit_log.append({"ts": time.time(), "event": event, **fields})
 
+    def register_chat_cancel_hook(
+        self, device_id: str, ws: web.WebSocketResponse, callback: Callable[[], None]
+    ) -> None:
+        self._chat_cancel_hooks[(device_id, ws)] = callback
+
+    def unregister_chat_cancel_hook(self, device_id: str, ws: web.WebSocketResponse) -> None:
+        self._chat_cancel_hooks.pop((device_id, ws), None)
+
     async def enforce_live_device_validity(self, device_id: str) -> bool:
         """Re-check disk state so offline revokes/re-pairs disconnect and permission changes apply live."""
         self.store.reload_if_changed()
         conn = self.devices.get(device_id)
         if not conn:
+            return False
+        if self.store.config_unreadable:
+            self._fail_rpcs_for_socket(conn.ws, "Hub configuration is unreadable; failing closed")
             return False
         disk_rec = self.store.config.devices.get(device_id)
         if (
@@ -213,10 +226,9 @@ class BridgeHub:
                 clear_sessions=True,
             )
             return False
-        if (
-            disk_rec.allow_chat != conn.record.allow_chat
-            or disk_rec.allow_mcp != conn.record.allow_mcp
-        ):
+        prev_chat = conn.record.allow_chat
+        prev_mcp = conn.record.allow_mcp
+        if disk_rec.allow_chat != prev_chat or disk_rec.allow_mcp != prev_mcp:
             self._audit(
                 "device_permissions_updated",
                 device_id=device_id,
@@ -224,6 +236,12 @@ class BridgeHub:
                 allow_mcp=disk_rec.allow_mcp,
             )
         conn.record = disk_rec
+        if prev_chat and not disk_rec.allow_chat:
+            hook = self._chat_cancel_hooks.get((device_id, conn.ws))
+            if hook is not None:
+                hook()
+        if prev_mcp and not disk_rec.allow_mcp:
+            self._fail_rpcs_for_socket(conn.ws, f"MCP control disabled for device '{device_id}'")
         return True
 
     async def sweep_live_devices(self) -> None:
@@ -447,6 +465,7 @@ class BridgeHub:
         safety_mode: str = "work_strict",
         paused: bool = False,
         extension_version: str = "0.1.0",
+        publish: bool = True,
     ) -> ConnectedDevice:
         """Atomically register a device socket, superseding and closing ALL prior sockets for that ID."""
         to_close: list[web.WebSocketResponse] = []
@@ -457,6 +476,9 @@ class BridgeHub:
                     to_close.append(old_ws)
                     sockets.discard(old_ws)
                     self._fail_rpcs_for_socket(old_ws, f"Device '{record.device_id}' replaced by newer connection")
+                    existing = self.devices.get(record.device_id)
+                    if existing is not None and existing.ws is old_ws:
+                        self.devices.pop(record.device_id, None)
             sockets.add(ws)
             conn = ConnectedDevice(
                 device_id=record.device_id,
@@ -466,18 +488,36 @@ class BridgeHub:
                 safety_mode=safety_mode,
                 extension_version=extension_version,
             )
-            self.devices[record.device_id] = conn
-            for event in self._online_waiters.get(record.device_id, ()):
-                event.set()
-            self._audit("device_connected", device_id=record.device_id, safety_mode=safety_mode)
+            if publish:
+                self.devices[record.device_id] = conn
+                for event in self._online_waiters.get(record.device_id, ()):
+                    event.set()
+                self._audit("device_connected", device_id=record.device_id, safety_mode=safety_mode)
 
-        for old_ws in to_close:
-            if not old_ws.closed:
+        async def _close_superseded(stale_ws: web.WebSocketResponse) -> None:
+            if not stale_ws.closed:
                 try:
-                    await old_ws.close(code=4009, message=b"Replaced by newer connection")
+                    await stale_ws.close(code=4009, message=b"Replaced by newer connection")
                 except Exception:
                     pass
+
+        for old_ws in to_close:
+            t = asyncio.create_task(_close_superseded(old_ws))
+            self._bg_tasks.add(t)
+            t.add_done_callback(self._bg_tasks.discard)
         return conn
+
+    async def publish_device(self, conn: ConnectedDevice) -> bool:
+        """Publish a registered device socket after auth_ok has been sent, waking any browser_wake waiters."""
+        async with self._lock_for(conn.device_id):
+            sockets = self._active_sockets.get(conn.device_id)
+            if not sockets or conn.ws not in sockets:
+                return False
+            self.devices[conn.device_id] = conn
+            for event in self._online_waiters.get(conn.device_id, ()):
+                event.set()
+            self._audit("device_connected", device_id=conn.device_id, safety_mode=conn.safety_mode)
+            return True
 
     def unregister_device(self, device_id: str, ws: web.WebSocketResponse | None = None) -> None:
         sockets = self._active_sockets.get(device_id)
@@ -884,8 +924,9 @@ class BridgeHub:
                 if isinstance(t, dict) and "url" in t:
                     t["url"] = scrub_url_secrets(t.get("url"))
 
-        # Wrap all webpage-derived outputs (including title/url metadata!) inside untrusted boundaries
-        if tool_name in UNTRUSTED_OUTPUT_TOOLS:
+        # Wrap all browser-dispatched outputs inside untrusted boundaries by default
+        # (only explicit Hub-local RAW_OUTPUT_TOOLS return raw JSON).
+        if tool_name not in RAW_OUTPUT_TOOLS:
             page_url = result.get("url") if isinstance(result, dict) else None
             if isinstance(result.get("text"), str) and tool_name in {"read_page", "get_page_text"}:
                 meta = {k: v for k, v in result.items() if k != "text"}

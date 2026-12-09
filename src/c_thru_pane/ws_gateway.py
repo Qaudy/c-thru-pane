@@ -240,33 +240,43 @@ def build_ws_gateway_app(
             safety_mode=str(auth.get("safety_mode") or "work_strict")[:32],
             paused=bool(auth.get("paused", False)),
             extension_version=str(auth.get("extension_version") or "0.1.0")[:32],
+            publish=False,
         )
-        chat_scope = store.get_device_chat_scope(conn.device_id)
-        chat_history = (
-            store.load_chat_history(conn.device_id, scope=chat_scope)
-            if conn.record.allow_chat
-            else {}
-        )
-        await ws.send_str(
-            json.dumps(
-                {
-                    "type": "auth_ok",
-                    "device_id": conn.device_id,
-                    "label": conn.record.label,
-                    "allow_chat": conn.record.allow_chat,
-                    "allow_mcp": conn.record.allow_mcp,
-                    "protocol_version": PROTOCOL_VERSION,
-                    "agents": hub.list_agents(),
-                    "chat_history_scope": chat_scope,
-                    "chat_history": chat_history,
-                }
-            )
-        )
-        logger.info("Browser device connected: %s (mode=%s)", conn.device_id, conn.safety_mode)
-
         # At most 1 active chat task per agent on this device socket
         chat_tasks_by_agent: dict[str, asyncio.Task[Any]] = {}
+
+        def _cancel_all_chat_tasks() -> None:
+            for t in list(chat_tasks_by_agent.values()):
+                if not t.done():
+                    t.cancel()
+
+        hub.register_chat_cancel_hook(conn.device_id, ws, _cancel_all_chat_tasks)
         try:
+            chat_scope = store.get_device_chat_scope(conn.device_id)
+            chat_history = (
+                store.load_chat_history(conn.device_id, scope=chat_scope)
+                if conn.record.allow_chat
+                else {}
+            )
+            await ws.send_str(
+                json.dumps(
+                    {
+                        "type": "auth_ok",
+                        "device_id": conn.device_id,
+                        "label": conn.record.label,
+                        "allow_chat": conn.record.allow_chat,
+                        "allow_mcp": conn.record.allow_mcp,
+                        "protocol_version": PROTOCOL_VERSION,
+                        "agents": hub.list_agents(),
+                        "chat_history_scope": chat_scope,
+                        "chat_history": chat_history,
+                    }
+                )
+            )
+            if not await hub.publish_device(conn):
+                return ws
+            logger.info("Browser device connected: %s (mode=%s)", conn.device_id, conn.safety_mode)
+
             async for msg in ws:
                 if not hub.is_current_socket(conn.device_id, ws):
                     break
@@ -287,7 +297,16 @@ def build_ws_gateway_app(
                             break
                         conn.last_heartbeat = time.time()
                         store.record_device_seen(conn.record)
-                        await ws.send_str(json.dumps({"type": "pong", "ts": data.get("ts")}))
+                        await ws.send_str(
+                            json.dumps(
+                                {
+                                    "type": "pong",
+                                    "ts": data.get("ts"),
+                                    "allow_chat": conn.record.allow_chat,
+                                    "allow_mcp": conn.record.allow_mcp,
+                                }
+                            )
+                        )
                     elif mtype == "set_chat_scope":
                         if not await hub.enforce_live_device_validity(conn.device_id):
                             break
@@ -353,7 +372,8 @@ def build_ws_gateway_app(
                     elif mtype == "chat_cancel":
                         if not await hub.enforce_live_device_validity(conn.device_id):
                             break
-                        if not conn.record.allow_chat:
+                        has_active_chat = any(not t.done() for t in chat_tasks_by_agent.values())
+                        if not conn.record.allow_chat and not has_active_chat:
                             await ws.send_json(
                                 {
                                     "type": "chat_event",
@@ -363,8 +383,14 @@ def build_ws_gateway_app(
                             )
                             continue
                         if chat_handler is not None:
+                            raw_target = str(data.get("request_id") or data.get("session_id") or "")
+                            raw_aid = data.get("agent_id")
+                            try:
+                                target_aid = normalize_agent_id(raw_aid) if raw_aid else None
+                            except ValueError:
+                                target_aid = None
                             await chat_handler.handle_chat_cancel(
-                                conn.device_id, str(data.get("session_id") or "")
+                                conn.device_id, raw_target, agent_id=target_aid
                             )
                     elif mtype == "chat_reset":
                         if not await hub.enforce_live_device_validity(conn.device_id):
@@ -379,17 +405,33 @@ def build_ws_gateway_app(
                             )
                             continue
                         if chat_handler is not None:
+                            raw_aid = data.get("agent_id")
+                            if not isinstance(raw_aid, str) or not raw_aid.strip():
+                                await ws.send_json(
+                                    {
+                                        "type": "chat_event",
+                                        "event": "error",
+                                        "error": "Missing agent_id for chat_reset.",
+                                    }
+                                )
+                                continue
                             try:
-                                aid = normalize_agent_id(data.get("agent_id"))
+                                aid = normalize_agent_id(raw_aid)
                             except ValueError:
-                                aid = "antigravity"
+                                await ws.send_json(
+                                    {
+                                        "type": "chat_event",
+                                        "event": "error",
+                                        "error": "Invalid agent_id for chat_reset.",
+                                    }
+                                )
+                                continue
                             await chat_handler.handle_chat_reset(conn.device_id, aid)
                 elif msg.type in {WSMsgType.ERROR, WSMsgType.CLOSE}:
                     break
         finally:
-            for t in list(chat_tasks_by_agent.values()):
-                if not t.done():
-                    t.cancel()
+            hub.unregister_chat_cancel_hook(conn.device_id, ws)
+            _cancel_all_chat_tasks()
             if chat_tasks_by_agent:
                 await asyncio.gather(*chat_tasks_by_agent.values(), return_exceptions=True)
             hub.unregister_device(conn.device_id, ws)

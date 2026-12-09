@@ -772,14 +772,17 @@ async function connectToHub({ reconnect = false } = {}) {
   await broadcastUiState().catch(() => {});
 
   if (attempt !== connectionAttempt) return;
+  const boundDeviceId = (state.settings.deviceId || "").trim();
+  const boundToken = (state.settings.token || "").trim();
+  const boundHubUrl = state.settings.hubUrl;
   let socket;
   try {
     socket = new WebSocket(urlCheck.url);
   } catch (err) {
     state.wsStatus = "error";
     state.wsError = formatConnectionDiagnostic({
-      hubUrl: state.settings.hubUrl,
-      hasToken: Boolean(state.settings.token.trim()),
+      hubUrl: boundHubUrl,
+      hasToken: Boolean(boundToken),
       hadOpened: false,
       reason: String(err?.message || err),
     });
@@ -799,8 +802,8 @@ async function connectToHub({ reconnect = false } = {}) {
     socket.send(
       JSON.stringify({
         type: "auth",
-        device_id: state.settings.deviceId.trim(),
-        token: state.settings.token.trim(),
+        device_id: boundDeviceId,
+        token: boundToken,
         protocol_version: PROTOCOL_VERSION,
         extension_version: EXTENSION_VERSION,
         safety_mode: state.settings.safetyMode,
@@ -833,6 +836,11 @@ async function connectToHub({ reconnect = false } = {}) {
       await pushStateToHub();
       addAudit({ agent: "system", tool: "connect", status: "ok", detail: `Connected as ${msg.device_id}` });
       await broadcastUiState();
+    } else if (msg.type === "pong") {
+      if (typeof msg.allow_chat === "boolean" && state.allowChat !== msg.allow_chat) {
+        state.allowChat = msg.allow_chat;
+        await broadcastUiState();
+      }
     } else if (msg.type === "chat_history_sync") {
       applyHubChatHistory(msg.history, msg.scope);
       await broadcastUiState();
@@ -857,8 +865,17 @@ async function connectToHub({ reconnect = false } = {}) {
       setOffscreenKeepalive(false);
       addAudit({ agent: "system", tool: "auth", status: "denied", detail: state.wsError });
       await broadcastUiState();
-    } else if (msg.type === "rpc_request" && state.wsStatus === "connected") {
-      handleRpcRequest(msg, socket);
+    } else if (msg.type === "rpc_request") {
+      if (state.wsStatus === "connected") {
+        handleRpcRequest(msg, socket);
+      } else if (msg.id) {
+        sendSocketJson(socket, {
+          type: "rpc_result",
+          id: msg.id,
+          ok: false,
+          error: "Extension is still completing connection handshake; retry.",
+        });
+      }
     } else if (msg.type === "chat_event") {
       const agentId = chatAgentForRequest(msg.request_id);
       applyChatEventToHistory(msg, agentId);
@@ -1717,14 +1734,43 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case "ui:save_settings": {
         const next = { ...msg.settings };
-        if (!next.token) {
-          delete next.token; // preserve existing saved token when field left blank
+        const prevUrl = (state.settings.hubUrl || "").trim();
+        const prevDevice = (state.settings.deviceId || "").trim();
+        const prevToken = (state.settings.token || "").trim();
+        const nextUrl = "hubUrl" in next ? String(next.hubUrl || "").trim() : prevUrl;
+        const nextDevice = "deviceId" in next ? String(next.deviceId || "").trim() : prevDevice;
+        const hasNewToken = Boolean(next.token && String(next.token).trim());
+        const hubChanged = nextUrl !== prevUrl || nextDevice !== prevDevice;
+        const tokenChanged = hasNewToken && String(next.token).trim() !== prevToken;
+
+        if (hubChanged && !hasNewToken) {
+          // Never carry the previous Hub's pairing token to a different Hub URL or Device ID.
+          next.token = "";
+        } else if (!hasNewToken) {
+          delete next.token; // preserve existing saved token when Hub/device did not change
         }
         if ("safetyMode" in next) {
           next.safetyMode = normalizeSafetyMode(next.safetyMode);
         }
         await saveSettings(next);
-        await pushStateToHub();
+
+        if (hubChanged || tokenChanged) {
+          state.approvedDomains.clear();
+          policyChanged("Hub connection settings changed. Retry the action.");
+          if (hubChanged) clearCachedChatHistory();
+          if (hubChanged && !hasNewToken) {
+            await disconnectFromHub();
+            state.wsError = "Hub URL or Device Name changed — enter the new pairing token to connect.";
+            await broadcastUiState();
+            sendResponse({ ok: true, repairRequired: true, state: await buildUiStateSnapshot() });
+            return;
+          }
+          if (state.wsStatus === "connected" || state.wsStatus === "connecting") {
+            await connectToHub({ reconnect: true });
+          }
+        } else {
+          await pushStateToHub();
+        }
         sendResponse({ ok: true, state: await buildUiStateSnapshot() });
         return;
       }
@@ -2122,13 +2168,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
 
-      case "ui:chat_cancel":
+      case "ui:chat_cancel": {
+        let cancelAgentId = "";
+        let cancelRequestId = msg.requestId || msg.sessionId || "";
         if (msg.agentId && isValidAgentSlug(msg.agentId)) {
-          const aid = msg.agentId.trim().toLowerCase();
-          activeChatAgents.delete(aid);
-          activeChatRequests.delete(aid);
+          cancelAgentId = msg.agentId.trim().toLowerCase();
+          if (!cancelRequestId) {
+            cancelRequestId = activeChatRequests.get(cancelAgentId) || "";
+          }
+          activeChatAgents.delete(cancelAgentId);
+          activeChatRequests.delete(cancelAgentId);
           for (const [tid, entry] of Array.from(activeOverlays.entries())) {
-            if (entry.agentMeta?.id === aid) {
+            if (entry.agentMeta?.id === cancelAgentId) {
               clearOverlayState(tid, { notify: "idle" });
             }
           }
@@ -2139,15 +2190,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         scheduleChatHistoryPersist(true);
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "chat_cancel", session_id: msg.sessionId || "" }));
+          ws.send(
+            JSON.stringify({
+              type: "chat_cancel",
+              session_id: cancelRequestId,
+              request_id: cancelRequestId,
+              ...(cancelAgentId ? { agent_id: cancelAgentId } : {}),
+            })
+          );
         }
         sendResponse({ ok: true });
         return;
+      }
 
       case "ui:chat_reset": {
-        const resetAgentId = isValidAgentSlug(msg.agentId)
-          ? msg.agentId.trim().toLowerCase()
-          : state.agents[0]?.id || "antigravity";
+        if (!isValidAgentSlug(msg.agentId)) {
+          sendResponse({ ok: false, error: "Invalid agentId." });
+          return;
+        }
+        const resetAgentId = msg.agentId.trim().toLowerCase();
         activeChatAgents.delete(resetAgentId);
         activeChatRequests.delete(resetAgentId);
         chatHistoryByAgent.set(resetAgentId, []);

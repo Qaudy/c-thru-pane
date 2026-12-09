@@ -30,9 +30,21 @@ MUTATING_TOOLS = frozenset(
     }
 )
 
+# Hub-local tools whose outputs are structured Hub JSON (not webpage DOM data).
+# Every other browser-dispatched tool is wrapped in the untrusted-content frame by default.
+RAW_OUTPUT_TOOLS = frozenset(
+    {
+        "browsers_list",
+        "browser_wake",
+        "chat_post",
+    }
+)
+
 UNTRUSTED_OUTPUT_TOOLS = frozenset(
     {
         "tabs_context",
+        "tabs_create",
+        "tabs_close",
         "read_page",
         "get_page_text",
         "find_elements",
@@ -40,6 +52,11 @@ UNTRUSTED_OUTPUT_TOOLS = frozenset(
         "click",
         "hover",
         "drag",
+        "type_text",
+        "press_key",
+        "scroll",
+        "form_input",
+        "wait",
         "read_console_messages",
         "read_network_requests",
         "javascript_eval",

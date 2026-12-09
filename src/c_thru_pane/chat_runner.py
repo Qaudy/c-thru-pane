@@ -860,16 +860,28 @@ class AgentChatRunner:
         scope = self.store.get_device_chat_scope(device_id)
         self.store.clear_chat_history(device_id, agent_id, scope=scope)
 
-    async def handle_chat_cancel(self, device_id: str, session_id: str) -> None:
-        for (owner, _), turn in self._running.items():
-            if (
-                owner == device_id
-                and (not session_id or turn.request_id == session_id)
-                and not turn.cancel_requested
-                and not turn.finishing
-            ):
-                turn.cancel_requested = True
-                turn.task.cancel()
+    async def handle_chat_cancel(
+        self, device_id: str, session_id: str, *, agent_id: str | None = None
+    ) -> None:
+        target_agent: str | None = None
+        if agent_id:
+            try:
+                target_agent = normalize_agent_id(agent_id)
+            except ValueError:
+                return
+        req_id = (session_id or "").strip()
+        if not target_agent and not req_id:
+            # Never blindly cancel every agent on the device when neither agent_id nor request_id was given.
+            return
+        for (owner, aid), turn in self._running.items():
+            if owner != device_id or turn.cancel_requested or turn.finishing:
+                continue
+            if target_agent and aid != target_agent:
+                continue
+            if req_id and turn.request_id != req_id:
+                continue
+            turn.cancel_requested = True
+            turn.task.cancel()
 
     async def _send_event(
         self, ws: web.WebSocketResponse, request_id: str, event: str, **fields: Any

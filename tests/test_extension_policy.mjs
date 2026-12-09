@@ -1895,6 +1895,26 @@ startxref
   }
 }
 
+// Changing Hub URL without a new token must clear the old token and require re-pairing
+{
+  globalThis.WebSocket = MockSocket;
+  const { api } = mockBrowser({
+    mode: "home_balanced",
+    settings: { hubUrl: "ws://127.0.0.1:8765/ws", deviceId: "home-mac", token: "ctdev_secret_old" },
+  });
+  await import("../extension/background/service_worker.js?hubchange");
+  const ui = (message) => new Promise((resolve) => {
+    api.runtime.onMessage.emit(message, { id: "test", url: "chrome-extension://test/sidepanel.html" }, resolve);
+  });
+  const res = await ui({
+    type: "ui:save_settings",
+    settings: { hubUrl: "wss://other-hub.ts.net:8765/ws", deviceId: "home-mac", token: "" },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.repairRequired, true);
+  assert.equal(res.state.settings.hasToken, false);
+}
+
 for (const path of await readdir(extensionRoot, { recursive: true })) {
   if (!path.endsWith(".js")) continue;
   const source = await readFile(new URL(path, extensionRoot), "utf8");
