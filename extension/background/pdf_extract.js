@@ -147,34 +147,96 @@ export async function extractPdfTextFromBytes(rawBytes, { maxChars = MAX_TEXT_CH
   }
 }
 
+function _stripFragment(rawUrl) {
+  const s = String(rawUrl || "");
+  const hashIdx = s.indexOf("#");
+  return hashIdx >= 0 ? s.slice(0, hashIdx) : s;
+}
+
+async function _readResponseBytesBounded(resp, maxBytes, controller) {
+  if (!resp.body || typeof resp.body.getReader !== "function") {
+    controller.abort();
+    throw new Error("PDF response stream is unreadable; refusing unbounded download.");
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        controller.abort();
+        await reader.cancel().catch(() => {});
+        throw new Error(`PDF exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
+      }
+      chunks.push(value instanceof Uint8Array ? value : new Uint8Array(value));
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
 /**
  * Fetch an already-attached PDF tab URL from the extension context (preserving browser session
  * cookies for https:// and Chrome file access for file://) and extract its text.
+ * Rejects redirects and enforces the byte cap incrementally while streaming.
  */
-export async function extractPdfTextFromUrl(url, { maxChars = MAX_TEXT_CHARS } = {}) {
+export async function extractPdfTextFromUrl(
+  url,
+  { maxChars = MAX_TEXT_CHARS, maxBytes = MAX_PDF_BYTES, signal = null } = {}
+) {
   if (typeof url !== "string" || !url.trim()) {
     throw new Error("Missing PDF URL.");
   }
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else if (typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
     const resp = await fetch(url, {
       credentials: "include",
+      redirect: "error",
       signal: controller.signal,
     });
+    if (resp.redirected) {
+      throw new Error("PDF fetch aborted: redirects are not allowed.");
+    }
+    if (resp.url && _stripFragment(resp.url) !== _stripFragment(url)) {
+      throw new Error("PDF fetch aborted: response URL does not match attached tab URL.");
+    }
     if (!resp.ok && !url.startsWith("file:")) {
       throw new Error(`HTTP ${resp.status} while fetching PDF.`);
     }
     const contentLen = Number(resp.headers?.get?.("content-length") || 0);
-    if (Number.isFinite(contentLen) && contentLen > MAX_PDF_BYTES) {
-      throw new Error(`PDF exceeds ${Math.round(MAX_PDF_BYTES / (1024 * 1024))} MiB limit.`);
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      throw new Error(`PDF exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
     }
-    const buf = await resp.arrayBuffer();
-    if (buf.byteLength > MAX_PDF_BYTES) {
-      throw new Error(`PDF exceeds ${Math.round(MAX_PDF_BYTES / (1024 * 1024))} MiB limit.`);
-    }
-    return await extractPdfTextFromBytes(new Uint8Array(buf), { maxChars });
+    const bytes = await _readResponseBytesBounded(resp, maxBytes, controller);
+    return await extractPdfTextFromBytes(bytes, { maxChars });
   } finally {
     clearTimeout(timer);
+    if (signal && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
   }
 }

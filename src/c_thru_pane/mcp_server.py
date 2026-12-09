@@ -62,7 +62,7 @@ def build_mcp_app(
     hub: BridgeHub,
     *,
     port: int = 8766,
-    strict_agent_tokens: bool = False,
+    strict_agent_tokens: bool = True,
 ) -> web.Application:
     app = web.Application(client_max_size=MAX_WS_PAYLOAD_BYTES)
     sessions: OrderedDict[str, McpSession] = OrderedDict()
@@ -152,12 +152,17 @@ def build_mcp_app(
                 token_kind="agent",
             )
 
-        # 3. Legacy global mcp.token (unless strict_agent_tokens=True).
-        if not strict_agent_tokens and store.verify_mcp_token(token):
-            return None, _McpAuthContext(
-                bound_agent_id=None,
-                locked_device_id=None,
-                token_kind="legacy",
+        # 3. Legacy global mcp.token (rejected by default unless strict_agent_tokens=False).
+        if store.verify_mcp_token(token):
+            if not strict_agent_tokens:
+                return None, _McpAuthContext(
+                    bound_agent_id=None,
+                    locked_device_id=None,
+                    token_kind="legacy",
+                )
+            logger.warning(
+                "Rejected legacy shared mcp.token under strict mode. "
+                "Run `cthru wire` for per-agent tokens or pass `--allow-legacy-shared-token`."
             )
 
         peer = f"mcp:{request.remote or 'local'}"

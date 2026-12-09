@@ -49,7 +49,7 @@ async def _run_servers(
     *,
     chat_idle_timeout: float,
     chat_wall_timeout: float,
-    strict_agent_tokens: bool = False,
+    strict_agent_tokens: bool = True,
     hermes_transport: str = DEFAULT_HERMES_TRANSPORT,
     hermes_api_url: str = DEFAULT_HERMES_API_URL,
     hermes_api_key_env: str | None = None,
@@ -849,10 +849,16 @@ def main(argv: list[str] | None = None) -> int:
         "--chat-wall-timeout", type=float, default=DEFAULT_CHAT_WALL_TIMEOUT,
         help="Maximum seconds per chat turn (default: %(default)s)",
     )
-    p_serve.add_argument(
+    tok_group = p_serve.add_mutually_exclusive_group()
+    tok_group.add_argument(
         "--strict-agent-tokens",
         action="store_true",
-        help="Reject legacy global mcp.token and require per-agent or scoped tokens",
+        help="Reject legacy global mcp.token and require per-agent or scoped tokens (now enabled by default)",
+    )
+    tok_group.add_argument(
+        "--allow-legacy-shared-token",
+        action="store_true",
+        help="Allow legacy shared mcp.token for migration (disables strict per-agent token enforcement)",
     )
     env_hermes_transport = (os.environ.get("CTHRU_HERMES_TRANSPORT") or DEFAULT_HERMES_TRANSPORT).strip().lower()
     p_serve.add_argument(
@@ -1041,7 +1047,9 @@ def main(argv: list[str] | None = None) -> int:
             "chat_idle_timeout": args.chat_idle_timeout,
             "chat_wall_timeout": args.chat_wall_timeout,
         }
-        if args.strict_agent_tokens:
+        if args.allow_legacy_shared_token:
+            serve_kwargs["strict_agent_tokens"] = False
+        elif args.strict_agent_tokens:
             serve_kwargs["strict_agent_tokens"] = True
         if args.hermes_transport != DEFAULT_HERMES_TRANSPORT:
             serve_kwargs["hermes_transport"] = args.hermes_transport

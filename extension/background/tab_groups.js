@@ -11,6 +11,7 @@ import { checkUrlAllowed, isBlankOrNewTabUrl, scrubUrl } from "../shared/policy.
 
 const SESSION_TABS_KEY = "cthru_opted_in_tabs_v2";
 const SESSION_GROUPS_KEY = "cthru_owned_groups_v2";
+const SESSION_ADMITTED_KEY = "cthru_admitted_tabs_v1";
 
 export class TabGroupManager {
   constructor() {
@@ -18,6 +19,8 @@ export class TabGroupManager {
     this.ownedGroups = new Map();
     /** @type {Map<string, Set<number>>} agentId -> fallback opted-in tabIds */
     this.fallbackTabs = new Map();
+    /** @type {Map<string, Set<number>>} agentId -> explicitly admitted tabIds (required for BOTH native & fallback) */
+    this.admittedTabs = new Map();
     /** @type {Map<string, ReturnType<typeof buildDynamicAgentMeta>>} */
     this.agentMetaMap = new Map();
 
@@ -27,6 +30,9 @@ export class TabGroupManager {
     chrome.tabs.onRemoved.addListener((tabId) => {
       let changed = false;
       for (const set of this.fallbackTabs.values()) {
+        if (set.delete(tabId)) changed = true;
+      }
+      for (const set of this.admittedTabs.values()) {
         if (set.delete(tabId)) changed = true;
       }
       if (changed) this._persistSession();
@@ -47,6 +53,7 @@ export class TabGroupManager {
     const id = String(agentId || "antigravity").trim().toLowerCase();
     if (!this.ownedGroups.has(id)) this.ownedGroups.set(id, new Set());
     if (!this.fallbackTabs.has(id)) this.fallbackTabs.set(id, new Set());
+    if (!this.admittedTabs.has(id)) this.admittedTabs.set(id, new Set());
     if (agentMeta) {
       this.agentMetaMap.set(id, buildDynamicAgentMeta(id, agentMeta));
     } else if (!this.agentMetaMap.has(id)) {
@@ -85,13 +92,16 @@ export class TabGroupManager {
     // Only use chrome.storage.session (never local) so raw integer tabIds never collide across restarts
     if (!chrome.storage?.session) return;
     try {
-      const data = await chrome.storage.session.get([SESSION_TABS_KEY, SESSION_GROUPS_KEY]);
+      const data = await chrome.storage.session.get([SESSION_TABS_KEY, SESSION_GROUPS_KEY, SESSION_ADMITTED_KEY]);
       const savedTabs = data?.[SESSION_TABS_KEY];
       if (savedTabs && typeof savedTabs === "object") {
         for (const [agentId, ids] of Object.entries(savedTabs)) {
           if (Array.isArray(ids)) {
             const id = this._ensureAgent(agentId);
-            this.fallbackTabs.set(id, new Set(ids.map(Number).filter(Number.isInteger)));
+            const cleanIds = ids.map(Number).filter(Number.isInteger);
+            this.fallbackTabs.set(id, new Set(cleanIds));
+            // Backward compatibility: fallback tabs persisted before SESSION_ADMITTED_KEY are explicitly opted-in.
+            for (const tid of cleanIds) this.admittedTabs.get(id).add(tid);
           }
         }
       }
@@ -101,6 +111,15 @@ export class TabGroupManager {
           if (Array.isArray(ids)) {
             const id = this._ensureAgent(agentId);
             this.ownedGroups.set(id, new Set(ids.map(Number).filter(Number.isInteger)));
+          }
+        }
+      }
+      const savedAdmitted = data?.[SESSION_ADMITTED_KEY];
+      if (savedAdmitted && typeof savedAdmitted === "object") {
+        for (const [agentId, ids] of Object.entries(savedAdmitted)) {
+          if (Array.isArray(ids)) {
+            const id = this._ensureAgent(agentId);
+            this.admittedTabs.set(id, new Set(ids.map(Number).filter(Number.isInteger)));
           }
         }
       }
@@ -120,9 +139,14 @@ export class TabGroupManager {
       for (const [agentId, set] of this.ownedGroups.entries()) {
         if (set.size > 0) groupsOut[agentId] = Array.from(set);
       }
+      const admittedOut = {};
+      for (const [agentId, set] of this.admittedTabs.entries()) {
+        if (set.size > 0) admittedOut[agentId] = Array.from(set);
+      }
       await chrome.storage.session.set({
         [SESSION_TABS_KEY]: tabsOut,
         [SESSION_GROUPS_KEY]: groupsOut,
+        [SESSION_ADMITTED_KEY]: admittedOut,
       });
     } catch {
       // ignore
@@ -234,13 +258,17 @@ export class TabGroupManager {
     if (!tab) return null;
     const native = [];
     for (const [agentId, groups] of this.ownedGroups) {
-      if (groups.has(tab.groupId)) native.push(agentId);
+      if (groups.has(tab.groupId) && this.admittedTabs.get(agentId)?.has(tab.id)) {
+        native.push(agentId);
+      }
     }
     if (native.length) return native.length === 1 ? native[0] : null;
 
     const fallback = [];
     for (const [agentId, tabs] of this.fallbackTabs) {
-      if (tabs.has(tab.id)) fallback.push(agentId);
+      if (tabs.has(tab.id) && this.admittedTabs.get(agentId)?.has(tab.id)) {
+        fallback.push(agentId);
+      }
     }
     return fallback.length === 1 ? fallback[0] : null;
   }
@@ -252,13 +280,40 @@ export class TabGroupManager {
 
   async onTabGroupChanged(tab) {
     await this._loaded;
-    if (Array.from(this.ownedGroups.values()).some((groups) => groups.has(tab.groupId))) {
-      let changed = false;
+    let changed = false;
+    const nativeOwners = [];
+    for (const [agentId, groups] of this.ownedGroups.entries()) {
+      if (groups.has(tab.groupId)) nativeOwners.push(agentId);
+    }
+    const wasAdmitted = Array.from(this.admittedTabs.values()).some((set) => set.has(tab.id));
+    if (nativeOwners.length === 1 && wasAdmitted) {
+      // Transfer admission only when an ALREADY-admitted tab is moved into another agent's group
+      // (e.g. user drags an attached tab between agent groups). Never auto-admit an unadmitted tab
+      // (such as a window.open / target=_blank popup placed into its opener's group by Chrome).
+      const targetOwner = nativeOwners[0];
       for (const tabs of this.fallbackTabs.values()) {
         if (tabs.delete(tab.id)) changed = true;
       }
-      if (changed) this._persistSession();
+      for (const [agentId, admitted] of this.admittedTabs.entries()) {
+        if (agentId !== targetOwner && admitted.delete(tab.id)) changed = true;
+      }
+      if (!this.admittedTabs.get(targetOwner)?.has(tab.id)) {
+        this._ensureAgent(targetOwner);
+        this.admittedTabs.get(targetOwner).add(tab.id);
+        changed = true;
+      }
+    } else if (nativeOwners.length !== 1) {
+      // Tab moved out of all owned groups (or into an ambiguous group): revoke admission unless in fallback.
+      for (const [agentId, admitted] of this.admittedTabs.entries()) {
+        if (!admitted.has(tab.id)) continue;
+        const inFallback = this.fallbackTabs.get(agentId)?.has(tab.id) || false;
+        if (!inFallback) {
+          admitted.delete(tab.id);
+          changed = true;
+        }
+      }
     }
+    if (changed) await this._persistSession();
     return this._ownerOf(tab);
   }
 
@@ -344,6 +399,8 @@ export class TabGroupManager {
       check();
     }
     for (const set of this.fallbackTabs.values()) set.delete(tabId);
+    for (const set of this.admittedTabs.values()) set.delete(tabId);
+    this.admittedTabs.get(id).add(tabId);
     if (!groupedNatively) this.fallbackTabs.get(id).add(tabId);
     await this._persistSession();
 
@@ -353,17 +410,25 @@ export class TabGroupManager {
   // The caller detaches the debugger first so its scoped discard override is restored.
   async detachTab(tabId) {
     await this._loaded;
+    // Revoke authorization BEFORE attempting chrome.tabs.ungroup() so access is guaranteed
+    // revoked even if Chrome rejects the ungroup call (e.g. while dragging a tab).
+    for (const set of this.admittedTabs.values()) set.delete(tabId);
+    for (const set of this.fallbackTabs.values()) set.delete(tabId);
+    await this._persistSession();
+
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     const inOwnedGroup = tab && Array.from(this.ownedGroups.values()).some((groups) => groups.has(tab.groupId));
+    let ungrouped = true;
+    let warning = "";
     if (inOwnedGroup && typeof chrome.tabs.ungroup === "function") {
       try {
         await chrome.tabs.ungroup(tabId);
-      } catch {
-        // Already ungrouped or unsupported.
+      } catch (err) {
+        ungrouped = false;
+        warning = err?.message || "Could not remove tab from browser group; agent access was revoked.";
       }
     }
-    for (const set of this.fallbackTabs.values()) set.delete(tabId);
-    await this._persistSession();
+    return { ok: true, ungrouped, ...(warning ? { warning } : {}) };
   }
 
   async updateAgentColor(agentId, chromeColor) {

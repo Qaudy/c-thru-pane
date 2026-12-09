@@ -38,7 +38,7 @@ async def _mcp_call(
 
 async def test_full_ws_mcp_security_and_tool_flow(tmp_path: Path):
     store = ConfigStore(tmp_path / "cfg")
-    mcp_token = store.ensure_mcp_token()
+    mcp_token, _ = store.ensure_agent_mcp_token("hermes")
     admin_token = store.ensure_admin_token()
     assert mcp_token is not None and admin_token is not None
     _, dev_token = store.pair_device("home-mac", label="Home Mac")
@@ -49,7 +49,7 @@ async def test_full_ws_mcp_security_and_tool_flow(tmp_path: Path):
     await ws_server.start_server()
 
     mcp_port = 8766
-    mcp_server = TestServer(build_mcp_app(store, hub, port=mcp_port))
+    mcp_server = TestServer(build_mcp_app(store, hub, port=mcp_port, strict_agent_tokens=False))
     await mcp_server.start_server()
 
     ws_client = TestClient(ws_server)
@@ -530,7 +530,7 @@ async def test_dynamic_agents_auth_ok_and_unknown_mcp_slug_end_to_end(tmp_path: 
     )
     mcp_port = 8766
     ws_server = TestServer(build_ws_gateway_app(store, hub))
-    mcp_server = TestServer(build_mcp_app(store, hub, port=mcp_port))
+    mcp_server = TestServer(build_mcp_app(store, hub, port=mcp_port, strict_agent_tokens=False))
     await ws_server.start_server()
     await mcp_server.start_server()
 
@@ -698,7 +698,7 @@ async def test_gateway_chat_rejection_identifies_agent(tmp_path, allow_chat):
 async def test_mcp_frames_browser_exception_detail(tmp_path):
     store = ConfigStore(tmp_path)
     _, token = store.pair_device("work")
-    mcp_token = store.ensure_mcp_token()
+    mcp_token, _ = store.ensure_agent_mcp_token("hermes")
     hub = BridgeHub(store)
     ws_app = build_ws_gateway_app(store, hub)
     mcp_port = 8766
@@ -758,7 +758,7 @@ async def test_mcp_no_browser_connected_gives_actionable_guidance(tmp_path):
     from c_thru_pane.protocol import SERVER_INSTRUCTIONS
 
     store = ConfigStore(tmp_path)
-    mcp_token = store.ensure_mcp_token()
+    mcp_token, _ = store.ensure_agent_mcp_token("hermes")
     hub = BridgeHub(store)
     mcp_port = 8766
     async with TestClient(TestServer(build_mcp_app(store, hub, port=mcp_port))) as mcp_client:
@@ -1004,15 +1004,15 @@ async def test_mcp_per_agent_bound_tokens_and_strict_mode(tmp_path: Path):
     hub = BridgeHub(store)
     mcp_port = 8766
     ws_app = build_ws_gateway_app(store, hub)
-    mcp_app = build_mcp_app(store, hub, port=mcp_port)
-    strict_app = build_mcp_app(store, hub, port=mcp_port, strict_agent_tokens=True)
+    mcp_app = build_mcp_app(store, hub, port=mcp_port)  # strict_agent_tokens=True by default
+    legacy_app = build_mcp_app(store, hub, port=mcp_port, strict_agent_tokens=False)
 
     seen_rpcs: list[dict] = []
 
     async with (
         TestClient(TestServer(ws_app)) as ws_client,
         TestClient(TestServer(mcp_app)) as mcp_client,
-        TestClient(TestServer(strict_app)) as strict_client,
+        TestClient(TestServer(legacy_app)) as legacy_client,
     ):
         ws = await ws_client.ws_connect("/ws")
         await ws.send_json({"type": "auth", "device_id": "home", "token": dev_tok})
@@ -1160,28 +1160,29 @@ async def test_mcp_per_agent_bound_tokens_and_strict_mode(tmp_path: Path):
             )
             assert revoked_resp.status == 401
 
-            # 5. Legacy global mcp.token works by default, but is rejected when strict_agent_tokens=True
-            legacy_ok = await _mcp_call(
+            # 5. Legacy global mcp.token is rejected by default (strict_agent_tokens=True),
+            #    and only accepted when strict_agent_tokens=False (--allow-legacy-shared-token).
+            legacy_rejected = await _mcp_call(
                 mcp_client,
                 mcp_port,
                 global_tok,
                 {"jsonrpc": "2.0", "id": 40, "method": "ping"},
                 agent="hermes",
             )
-            assert legacy_ok.status == 200
+            assert legacy_rejected.status == 401
 
-            legacy_strict = await _mcp_call(
-                strict_client,
+            legacy_ok = await _mcp_call(
+                legacy_client,
                 mcp_port,
                 global_tok,
                 {"jsonrpc": "2.0", "id": 41, "method": "ping"},
                 agent="hermes",
             )
-            assert legacy_strict.status == 401
+            assert legacy_ok.status == 200
 
-            # Per-agent token still works under strict_agent_tokens=True
+            # Per-agent token works under default strict_agent_tokens=True
             strict_agent_ok = await _mcp_call(
-                strict_client,
+                mcp_client,
                 mcp_port,
                 hermes_tok,
                 {"jsonrpc": "2.0", "id": 42, "method": "ping"},

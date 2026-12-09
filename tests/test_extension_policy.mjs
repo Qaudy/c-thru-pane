@@ -1093,7 +1093,7 @@ class MockSocket {
   globalThis.WebSocket = MockSocket;
   const { api, tabs, calls } = mockBrowser({
     mode: "home_balanced",
-    session: { cthru_owned_groups_v2: { claude: [11], hermes: [22] } },
+    session: { cthru_owned_groups_v2: { claude: [11], hermes: [22] }, cthru_admitted_tabs_v1: { claude: [1], hermes: [2] } },
   });
   const defaultSend = api.debugger.sendCommand;
   let probe = { status: "known", sensitive: false, label: "Text field" };
@@ -1329,7 +1329,7 @@ for (const [name, settings, shouldConnect] of [
 {
   const { api, calls } = mockBrowser({
     mode: "home_balanced",
-    session: { cthru_owned_groups_v2: { claude: [11] } },
+    session: { cthru_owned_groups_v2: { claude: [11] }, cthru_admitted_tabs_v1: { claude: [1] } },
     settings: { autoConnect: true },
   });
   const settingsGate = deferred();
@@ -1717,6 +1717,182 @@ startxref
     () => extractPdfTextFromBytes(new TextEncoder().encode("not a pdf at all")),
     /valid PDF/i
   );
+
+  // Hardened PDF URL fetch: reject redirects, mismatched final URLs, and oversized chunked streams
+  const { extractPdfTextFromUrl } = await import("../extension/background/pdf_extract.js");
+  const prevFetch = globalThis.fetch;
+  try {
+    let lastOpts = null;
+    globalThis.fetch = async (url, opts) => {
+      lastOpts = opts;
+      return {
+        ok: true,
+        status: 200,
+        redirected: true,
+        url: "https://other.example/secret.pdf",
+        headers: new Headers(),
+        arrayBuffer: async () => new ArrayBuffer(0),
+      };
+    };
+    await assert.rejects(
+      () => extractPdfTextFromUrl("https://allowed.example/doc.pdf"),
+      /redirects are not allowed/i
+    );
+    assert.equal(lastOpts.redirect, "error");
+
+    // Mismatched final URL even when redirected is false must be rejected
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      redirected: false,
+      url: "https://other.example/secret.pdf",
+      headers: new Headers(),
+      body: null,
+    });
+    await assert.rejects(
+      () => extractPdfTextFromUrl("https://allowed.example/doc.pdf"),
+      /does not match/i
+    );
+
+    // Unreadable stream (no resp.body.getReader) must fail closed without calling arrayBuffer()
+    let arrayBufferCalled = false;
+    globalThis.fetch = async (url) => ({
+      ok: true,
+      status: 200,
+      redirected: false,
+      url,
+      headers: new Headers(),
+      body: null,
+      async arrayBuffer() {
+        arrayBufferCalled = true;
+        return new ArrayBuffer(0);
+      },
+    });
+    await assert.rejects(
+      () => extractPdfTextFromUrl("https://allowed.example/unreadable.pdf"),
+      /unreadable/i
+    );
+    assert.equal(arrayBufferCalled, false);
+
+    // Chunked stream without Content-Length that exceeds maxBytes must abort incrementally
+    let cancelled = false;
+    globalThis.fetch = async (url, opts) => ({
+      ok: true,
+      status: 200,
+      redirected: false,
+      url,
+      headers: new Headers(),
+      body: {
+        getReader() {
+          let sent = 0;
+          return {
+            async read() {
+              if (sent >= 3) return { done: true, value: undefined };
+              sent += 1;
+              return { done: false, value: new Uint8Array(64) };
+            },
+            async cancel() {
+              cancelled = true;
+            },
+            releaseLock() {},
+          };
+        },
+      },
+    });
+    await assert.rejects(
+      () => extractPdfTextFromUrl("https://allowed.example/big.pdf", { maxBytes: 100 }),
+      /limit/i
+    );
+    assert.equal(cancelled, true);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+}
+
+// Unified tab-admission registry: failed ungroup on detach & unapproved popup child tabs
+{
+  const { TabGroupManager } = await import("../extension/background/tab_groups.js");
+  const prevChrome = globalThis.chrome;
+  try {
+    const tabsById = new Map([
+      [101, { id: 101, windowId: 1, groupId: -1, url: "https://example.com/", title: "Example" }],
+      [102, { id: 102, windowId: 1, groupId: -1, url: "https://mail.google.com/", title: "Mail" }],
+    ]);
+    const groupsById = new Map();
+    let nextGroupId = 700;
+    let failUngroup = false;
+    const sessionStore = {};
+    globalThis.chrome = {
+      storage: {
+        session: {
+          async get(keys) {
+            const out = {};
+            for (const k of keys) out[k] = sessionStore[k];
+            return out;
+          },
+          async set(obj) {
+            Object.assign(sessionStore, obj);
+          },
+        },
+      },
+      tabs: {
+        onRemoved: { addListener() {} },
+        async get(id) {
+          const t = tabsById.get(id);
+          if (!t) throw new Error("No tab");
+          return { ...t };
+        },
+        async query({ groupId }) {
+          return Array.from(tabsById.values()).filter((t) => t.groupId === groupId).map((t) => ({ ...t }));
+        },
+        async group({ groupId, tabIds }) {
+          const gid = groupId ?? nextGroupId++;
+          if (!groupsById.has(gid)) groupsById.set(gid, { id: gid, windowId: 1 });
+          for (const tid of tabIds) tabsById.get(tid).groupId = gid;
+          return gid;
+        },
+        async ungroup(tabId) {
+          if (failUngroup) throw new Error("Tabs cannot be edited right now");
+          tabsById.get(tabId).groupId = -1;
+        },
+      },
+      tabGroups: {
+        onRemoved: { addListener() {} },
+        async get(gid) {
+          const g = groupsById.get(gid);
+          if (!g) throw new Error("No group");
+          return g;
+        },
+        async update(gid, patch) {
+          Object.assign(groupsById.get(gid), patch);
+        },
+      },
+    };
+
+    const mgr = new TabGroupManager();
+    await mgr.attachTab("claude", 101);
+    const gid = tabsById.get(101).groupId;
+    assert.ok(gid >= 700);
+    assert.equal((await mgr.getAgentTabs("claude")).map((t) => t.tab_id).join(","), "101");
+
+    // Simulate Chrome auto-placing a window.open child tab (102) into Claude's native group
+    // AND firing tabs.onUpdated({ groupId }) -> must STILL NOT be admitted!
+    tabsById.get(102).groupId = gid;
+    assert.equal(await mgr.onTabGroupChanged({ ...tabsById.get(102) }), null);
+    assert.equal((await mgr.getAgentTabs("claude")).map((t) => t.tab_id).join(","), "101");
+    await assert.rejects(() => mgr.assertTabOptedIn("claude", 102), /Access denied/i);
+
+    // Simulate chrome.tabs.ungroup failing during detach: access must STILL be revoked
+    failUngroup = true;
+    const detachRes = await mgr.detachTab(101);
+    assert.equal(detachRes.ok, true);
+    assert.equal(detachRes.ungrouped, false);
+    assert.match(detachRes.warning, /cannot be edited/i);
+    assert.equal((await mgr.getAgentTabs("claude")).length, 0);
+    await assert.rejects(() => mgr.assertTabOptedIn("claude", 101), /Access denied/i);
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
 }
 
 for (const path of await readdir(extensionRoot, { recursive: true })) {

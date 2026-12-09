@@ -706,13 +706,16 @@ class AgentChatRunner:
             )
             return err_msg
 
+        response_started = False
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=min(self.idle_timeout, 15.0))
         try:
             async with asyncio.timeout(self.idle_timeout) as idle:
                 async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.post(endpoint_url, json=body, headers=headers) as resp:
+                    async with session.post(
+                        endpoint_url, json=body, headers=headers, allow_redirects=False
+                    ) as resp:
                         idle.reschedule(loop.time() + self.idle_timeout)
-                        if resp.status >= 400:
+                        if resp.status >= 300:
                             err_body = (await resp.text())[:500].strip()
                             if resp.status in (401, 404) and allow_fallback and not streamed_any:
                                 logger.warning(
@@ -728,6 +731,7 @@ class AgentChatRunner:
                                 else f"Hermes API returned HTTP {resp.status}"
                             )
                             return _persist_error(err_msg)
+                        response_started = True
 
                         resp_sid = validate_session_id(resp.headers.get("X-Session-Id"))
                         captured_explicit_sid = bool(resp_sid)
@@ -781,6 +785,7 @@ class AgentChatRunner:
                                                     and fn["name"].strip()
                                                 ):
                                                     tool_name = fn["name"].strip()
+                                                    streamed_any = True
                                                     assistant_tools.append(tool_name)
                                                     await self._send_event(ws, request_id, "tool", tool=tool_name)
                                         content = delta.get("content")
@@ -788,15 +793,19 @@ class AgentChatRunner:
                                             streamed_any = True
                                             assistant_chunks.append(content)
                                             await self._send_event(ws, request_id, "delta", text=content)
-        except (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError) as exc:
-            if allow_fallback and not streamed_any:
+        except aiohttp.ClientConnectorError as exc:
+            if allow_fallback and not response_started and not streamed_any:
                 logger.warning(
-                    "Hermes API at %s unavailable (%s); falling back to CLI transport",
+                    "Hermes API at %s unreachable (%s); falling back to CLI transport",
                     endpoint_url,
                     exc,
                 )
                 return _FALLBACK_TO_CLI
             return _persist_error(f"Hermes API connection error: {exc}")
+        except aiohttp.ServerDisconnectedError as exc:
+            return _persist_error(
+                f"Hermes API disconnected mid-turn (the turn may have already started and was not retried): {exc}"
+            )
         except TimeoutError:
             if not idle.expired():
                 raise

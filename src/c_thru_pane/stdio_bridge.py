@@ -26,13 +26,15 @@ async def run_stdio_bridge(
     port = mcp_port or store.config.mcp_port
     clean_agent = normalize_agent_id(os.environ.get("CTHRU_AGENT") or agent)
     # Prefer ephemeral device-locked token when launched by side-panel chat runner,
-    # then per-agent bound token if configured, falling back to legacy global mcp.token.
-    token = (
-        os.environ.get("CTHRU_SCOPED_TOKEN")
-        or store.read_agent_mcp_token(clean_agent)
-        or store.read_local_mcp_token()
-        or ""
-    )
+    # otherwise read this agent's own bound `ctmcp_` token (never fall back to shared mcp.token
+    # and never silently mint a new token after revocation).
+    token = os.environ.get("CTHRU_SCOPED_TOKEN") or store.read_agent_mcp_token(clean_agent) or ""
+    if not token:
+        sys.stderr.write(
+            f"[cthru stdio] No bound MCP token found for agent '{clean_agent}'. "
+            f"Run `cthru wire --agent {clean_agent}` or `cthru mcp-token {clean_agent}`.\n"
+        )
+        sys.stderr.flush()
     eff_device = device_id or os.environ.get("CTHRU_DEVICE") or None
 
     params = {"agent": clean_agent}

@@ -1024,6 +1024,106 @@ print(json.dumps({{"type": "text", "text": f"CLI fallback got: {{prompt.splitlin
     assert [e["role"] for e in history] == ["user", "assistant"]
 
 
+async def test_hermes_api_auto_mode_does_not_replay_on_mid_turn_disconnect(tmp_path: Path):
+    """In `auto` mode, a ServerDisconnectedError after connecting must NOT replay the turn via CLI."""
+    cli_called_marker = tmp_path / "cli_was_called"
+    mock_hermes = tmp_path / "mock_hermes.py"
+    mock_hermes.write_text(
+        f"""#!{sys.executable}
+from pathlib import Path
+Path({str(cli_called_marker)!r}).write_text("called")
+""",
+        encoding="utf-8",
+    )
+    mock_hermes.chmod(0o755)
+
+    async def _drop_after_request(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        await reader.read(4096)
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(_drop_after_request, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    store = ConfigStore(tmp_path / "cfg")
+    hub = BridgeHub(store)
+    runner = AgentChatRunner(
+        store,
+        hub=hub,
+        hermes_transport="auto",
+        hermes_api_url=f"http://127.0.0.1:{port}",
+    )
+    ws = _FakeWS()
+    try:
+        with patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=str(mock_hermes)):
+            await asyncio.wait_for(
+                runner.handle_chat_send(
+                    "work-chrome",
+                    ws,  # type: ignore[arg-type]
+                    {"request_id": "r_drop", "agent_id": "hermes", "message": "Click submit"},
+                ),
+                timeout=5.0,
+            )
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert not cli_called_marker.exists(), "CLI fallback must not replay a turn after ServerDisconnectedError"
+    assert ws.sent[-1]["event"] == "error"
+    assert "not retried" in ws.sent[-1]["error"].lower()
+
+
+async def test_hermes_api_auto_mode_does_not_follow_redirects_or_replay(tmp_path: Path):
+    """In `auto` mode, a 3xx redirect from the Hermes API is terminal and must not fall back to CLI."""
+    cli_called_marker = tmp_path / "cli_redirect_called"
+    mock_hermes = tmp_path / "mock_hermes.py"
+    mock_hermes.write_text(
+        f"""#!{sys.executable}
+from pathlib import Path
+Path({str(cli_called_marker)!r}).write_text("called")
+""",
+        encoding="utf-8",
+    )
+    mock_hermes.chmod(0o755)
+
+    async def _handle_redirect(_request: web.Request) -> web.StreamResponse:
+        raise web.HTTPFound(location="http://127.0.0.1:1/unreachable")
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", _handle_redirect)
+    runner_srv = web.AppRunner(app)
+    await runner_srv.setup()
+    site = web.TCPSite(runner_srv, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    store = ConfigStore(tmp_path / "cfg")
+    hub = BridgeHub(store)
+    runner = AgentChatRunner(
+        store,
+        hub=hub,
+        hermes_transport="auto",
+        hermes_api_url=f"http://127.0.0.1:{port}",
+    )
+    ws = _FakeWS()
+    try:
+        with patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=str(mock_hermes)):
+            await asyncio.wait_for(
+                runner.handle_chat_send(
+                    "work-chrome",
+                    ws,  # type: ignore[arg-type]
+                    {"request_id": "r_redir", "agent_id": "hermes", "message": "Do not replay"},
+                ),
+                timeout=5.0,
+            )
+    finally:
+        await runner_srv.cleanup()
+
+    assert not cli_called_marker.exists(), "CLI fallback must not run on HTTP 3xx redirect"
+    assert ws.sent[-1]["event"] == "error"
+    assert "302" in ws.sent[-1]["error"]
+
+
 def test_build_agent_argv_model_selection_and_flag_injection_rejection():
     from c_thru_pane.security import validate_model_name
 

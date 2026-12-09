@@ -1935,15 +1935,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case "ui:detach_tab": {
         const tabId = Number(msg.tabId);
         cancelRpcs("Tab detached by user.", (rpc) => rpc.tabId === tabId);
+        let detachResult = { ok: true, ungrouped: true };
         await cdp.enqueueTab(tabId, async () => {
           await cdp.detachTab(tabId);
           await cdp.setTabOwner(tabId, null);
           await clearOverlayState(tabId);
-          await tabGroups.detachTab(tabId);
+          detachResult = await tabGroups.detachTab(tabId);
         });
         await pushStateToHub();
         await broadcastUiState();
-        sendResponse({ ok: true });
+        sendResponse({ ok: true, ...(detachResult?.warning ? { warning: detachResult.warning } : {}) });
         return;
       }
 

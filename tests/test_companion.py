@@ -19,7 +19,7 @@ from c_thru_pane.ws_gateway import build_ws_gateway_app
 @pytest.fixture
 async def bridge(tmp_path):
     store = ConfigStore(tmp_path / "hub")
-    token = store.ensure_mcp_token()
+    token, _ = store.ensure_agent_mcp_token("codex")
     _, device = store.pair_device("desktop")
     _, helper = store.pair_companion("login", "desktop", "My desktop")
     hub = BridgeHub(store)
