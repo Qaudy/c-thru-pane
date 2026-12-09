@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="#quick-install">Quick Install</a> · <a href="#quick-start">Quick Start</a> · <a href="#first-run-troubleshooting">Troubleshooting</a> · <a href="#hermes-transport-cli-stdin-vs-persistent-gateway-api">Hermes Setup</a> · <a href="#safety-modes">Safety Modes</a> · <a href="#mcp-toolset">MCP Tools</a> · <a href="#cli-reference">CLI</a> · <a href="SECURITY.md">Security</a>
+  <a href="#quick-install">Quick Install</a> · <a href="#quick-start">Quick Start</a> · <a href="#first-run-troubleshooting">Troubleshooting</a> · <a href="#wake-a-closed-browser-cthru-companion">Companion Wake</a> · <a href="#hermes-transport-cli-stdin-vs-persistent-gateway-api">Hermes Setup</a> · <a href="#safety-modes">Safety Modes</a> · <a href="#mcp-toolset">MCP Tools</a> · <a href="#cli-reference">CLI</a> · <a href="SECURITY.md">Security</a>
 </p>
 
 **A security-first, non-blocking multi-agent browser companion for Chrome, Vivaldi, Brave, Edge, and Arc.** Let **Hermes** (and all custom profiles), **Claude Code**, **Codex**, **Antigravity**, and any **MCP agent** work alongside you inside your real signed-in browser—without ever stealing focus, hijacking your window, or running with all-or-nothing permissions.
@@ -315,6 +315,47 @@ Per-agent entries override global `cthru serve` flags — useful if you want to 
 
 ---
 
+## Wake a Closed Browser (`cthru companion`)
+
+By default, an agent can only interact with a browser that is already open. If you want agents to **wake a closed browser** (locally or remotely over Tailscale — with zero open ports, zero SSH, and no admin rights), run `cthru companion` inside your desktop login session on the browser machine.
+
+**1. Pair a companion on the Hub** (binds a wake-only `ctc_` token to an existing paired browser device):
+
+```bash
+cthru companion pair home-pc --device my-browser
+```
+
+**2. Run the companion on the browser machine** (Windows, macOS, or Linux):
+
+```bash
+cthru companion run \
+  --hub-url wss://<your-hub>/companion \
+  --id home-pc \
+  --token <ctc_token> \
+  --browser chrome \
+  --mode auto \
+  --save
+```
+
+- Supported `--browser` values: `chrome`, `vivaldi`, `brave`, `edge`, `chromium` (auto-detected locally).
+- **Consent modes:** `--mode ask` *(default)* pops a native OS prompt before launching; `--mode auto` opens the browser immediately (useful when you're away from home).
+- Use `ws://127.0.0.1:8765/companion` if the Hub and browser are on the same machine; remote hosts require `wss://`.
+- With `--save`, settings are stored privately (`0600`) in `~/.cthru/companion.json`, so subsequent runs are just `cthru companion run`.
+
+**3. Auto-start at login** (Windows Registry Run key, macOS LaunchAgent, or Linux `systemd --user`):
+
+```bash
+cthru companion install-startup --dry-run   # preview
+cthru companion install-startup             # install
+```
+
+Once connected, `browsers_list` reports online companions and agents can call `browser_wake` to launch your browser. After launch, the C-Thru extension auto-connects and all normal tab opt-in, blocklist, and approval rules still apply.
+
+> [!NOTE]
+> **Zero-trust wake boundary:** Companion tokens (`ctc_`) are rejected on `/ws` and `/mcp`. The Hub can only send `{"type": "wake", "browser": "<allowlisted-id>"}` — never a command line, executable path, URL, or flags. Launches are deduplicated and rate-limited on both the Hub and desktop.
+
+---
+
 ## Safety Modes
 
 Every mode enforces hard blocks on browser internals (`chrome://`, `vivaldi://`, `file://`), password managers, and fail-closed pixel redaction on screenshots.
@@ -333,11 +374,11 @@ Every mode enforces hard blocks on browser internals (`chrome://`, `vivaldi://`,
 ## MCP Toolset
 
 <details>
-<summary>View all 22 browser automation tools exposed over MCP</summary>
+<summary>View all 23 browser automation tools exposed over MCP</summary>
 
 | Category | Tools |
 | :--- | :--- |
-| **Discovery & Chat** | `browsers_list`, `chat_post` *(post a message from a terminal/MCP agent into the browser side-panel chat + desktop notification)* |
+| **Discovery, Wake & Chat** | `browsers_list`, `browser_wake` *(launch a closed browser via an online `cthru companion`)*, `chat_post` *(post a message from a terminal/MCP agent into the browser side-panel chat + desktop notification)* |
 | **Tabs** | `tabs_context` *(supports `create_if_empty=true`)*, `tabs_create`, `tabs_close` |
 | **Reading & Vision** | `read_page` *(open Shadow DOM + `ref` drill-down + `viewport_only`)*, `get_page_text`, `find_elements`, `screenshot`, `zoom_screenshot` |
 | **Interaction** | `click`, `hover`, `drag`, `type_text`, `press_key`, `scroll`, `form_input`, `navigate`, `wait` |
@@ -359,6 +400,7 @@ Every mode enforces hard blocks on browser internals (`chrome://`, `vivaldi://`,
 | `cthru update [--dry-run]` | Update C-Thru Hub to the latest version and restart `c-thru-pane.service` if active |
 | `cthru install-service` | Generate and install a `systemd --user` service unit with auto-detected host paths (`--dry-run` to preview) |
 | `cthru revoke <device>` | Immediately revoke a device token and disconnect its live socket |
+| `cthru companion pair <id> --device <dev>` | Pair a wake-only desktop companion (`ctc_` token) for a browser device (`list`, `revoke`, `run`, `install-startup`) |
 | `cthru agents` | List auto-discovered CLIs, Hermes profiles, and custom agents |
 | `cthru wire [--dry-run]` | Safely wire `c-thru-pane` into detected agent MCP configs (with per-agent `ctmcp_` tokens) |
 | `cthru mcp-token [agent]` | Inspect, rotate (`--rotate`), revoke (`--revoke`), or list (`--list`) per-agent MCP tokens |
