@@ -259,9 +259,11 @@ async def test_full_ws_mcp_security_and_tool_flow(tmp_path: Path):
                         "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "hermes"}},
                     },
                 )
+                from c_thru_pane import __version__
+
                 assert init_resp.status == 200
                 init_json = await init_resp.json()
-                assert init_json["result"]["serverInfo"]["version"] == "0.1.3"
+                assert init_json["result"]["serverInfo"]["version"] == __version__
                 sid = init_resp.headers["Mcp-Session-Id"]
 
                 browsers_resp = await _mcp_call(
@@ -1266,4 +1268,56 @@ async def test_default_untrusted_framing_and_chat_reset_validation(tmp_path: Pat
         err2 = await ws.receive_json(timeout=2)
         assert err2["event"] == "error" and "Invalid agent_id" in err2["error"]
         handler.handle_chat_reset.assert_not_called()
+        await ws.close()
+
+
+async def test_mcp_protocol_negotiation_ws_version_and_chat_post_delivery(tmp_path: Path):
+    from c_thru_pane import __version__
+
+    store = ConfigStore(tmp_path / "cfg")
+    _, dev_tok = store.pair_device("home")
+    claude_tok, _ = store.ensure_agent_mcp_token("claude")
+    hub = BridgeHub(store)
+    mcp_port = 8766
+    ws_app = build_ws_gateway_app(store, hub)
+    mcp_app = build_mcp_app(store, hub, port=mcp_port)
+
+    async with TestClient(TestServer(ws_app)) as ws_client, TestClient(TestServer(mcp_app)) as mcp_client:
+        # 1. MCP initialize negotiates unsupported protocol versions down to supported version & uses __version__
+        init_resp = await _mcp_call(
+            mcp_client,
+            mcp_port,
+            claude_tok,
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2099-01-01"}},
+            agent="claude",
+        )
+        assert init_resp.status == 200
+        init_result = (await init_resp.json())["result"]
+        assert init_result["protocolVersion"] == "2025-03-26"
+        assert init_result["serverInfo"]["version"] == __version__
+
+        # 2. WS gateway rejects unsupported protocol_version with clear auth_error
+        bad_ws = await ws_client.ws_connect("/ws")
+        await bad_ws.send_json({"type": "auth", "device_id": "home", "token": dev_tok, "protocol_version": 999})
+        err_msg = await bad_ws.receive_json(timeout=2)
+        assert err_msg["type"] == "auth_error"
+        assert "Unsupported protocol_version" in err_msg["error"]
+        await bad_ws.close()
+
+        # 3. chat_post returns saved_on_hub=True, delivered_live=False (not an exception) if live delivery fails
+        ws = await ws_client.ws_connect("/ws")
+        await ws.send_json({"type": "auth", "device_id": "home", "token": dev_tok, "protocol_version": 1})
+        assert (await ws.receive_json(timeout=2))["type"] == "auth_ok"
+
+        post_task = asyncio.create_task(
+            hub.execute_mcp_tool("claude", "chat_post", {"message": "Saved safely", "device_id": "home"})
+        )
+        rpc = await ws.receive_json(timeout=2)
+        await ws.send_json({"type": "rpc_result", "id": rpc["id"], "ok": False, "error": "Panel closed"})
+        content = await post_task
+        payload = json.loads(content[0]["text"])
+        assert payload["ok"] is True
+        assert payload["saved_on_hub"] is True
+        assert payload["delivered_live"] is False
+        assert "Saved safely" in store.load_chat_history("home")["claude"][-1]["text"]
         await ws.close()

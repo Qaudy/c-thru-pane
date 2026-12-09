@@ -631,3 +631,41 @@ def test_default_config_dir_prefers_dot_cthru_with_legacy_fallback(tmp_path: Pat
     custom = tmp_path / "custom_cthru"
     monkeypatch.setenv("CTHRU_HOME", str(custom))
     assert default_config_dir() == custom
+
+
+def test_python_and_extension_constants_parity() -> None:
+    """Guard against silent drift between Python Hub constants and extension/shared/constants.js."""
+    import json
+    import re
+    import tomllib
+
+    from c_thru_pane import __version__
+    from c_thru_pane.protocol import MCP_TOOLS, MUTATING_TOOLS, RAW_OUTPUT_TOOLS, READ_ONLY_TOOLS, UNTRUSTED_OUTPUT_TOOLS
+    from c_thru_pane.security import DEFAULT_BLOCKED_DOMAINS
+
+    repo_root = Path(__file__).resolve().parent.parent
+    js_src = (repo_root / "extension" / "shared" / "constants.js").read_text(encoding="utf-8")
+    manifest = json.loads((repo_root / "extension" / "manifest.json").read_text(encoding="utf-8"))
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+
+    def _extract_js_strings(const_name: str) -> set[str]:
+        m = re.search(rf"export const {const_name}\s*=\s*(?:new Set\()?\[(.*?)\]", js_src, re.S)
+        assert m, f"Missing {const_name} in constants.js"
+        return set(re.findall(r'"([^"]+)"', m.group(1)))
+
+    # 1. Version parity across all 4 locations
+    ext_ver_match = re.search(r'export const EXTENSION_VERSION\s*=\s*"([^"]+)"', js_src)
+    assert ext_ver_match, "Missing EXTENSION_VERSION in constants.js"
+    assert __version__ == pyproject["project"]["version"] == manifest["version"] == ext_ver_match.group(1)
+
+    # 2. Default blocked domains match exactly
+    assert _extract_js_strings("DEFAULT_BLOCKED_DOMAINS") == set(DEFAULT_BLOCKED_DOMAINS)
+
+    # 3. Browser-dispatched read-only tools match (excluding Hub-local browsers_list)
+    assert _extract_js_strings("READ_ONLY_TOOLS") == (set(READ_ONLY_TOOLS) - {"browsers_list"})
+
+    # 4. Every MCP tool is accounted for in either RAW_OUTPUT_TOOLS, UNTRUSTED_OUTPUT_TOOLS, or screenshots
+    all_tool_names = {t["name"] for t in MCP_TOOLS}
+    assert all_tool_names == (set(RAW_OUTPUT_TOOLS) | set(UNTRUSTED_OUTPUT_TOOLS) | {"screenshot", "zoom_screenshot"})
+    # Every browser-dispatched mutating tool in Python is also in JS MUTATING_TOOLS
+    assert set(MUTATING_TOOLS).issubset(_extract_js_strings("MUTATING_TOOLS"))

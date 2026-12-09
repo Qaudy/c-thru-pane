@@ -234,6 +234,25 @@ def build_ws_gateway_app(
         if companion:
             return await companion_loop(record, ws, auth)
 
+        raw_proto = auth.get("protocol_version")
+        if raw_proto is not None:
+            try:
+                proto_num = int(raw_proto) if not isinstance(raw_proto, bool) else -1
+            except (TypeError, ValueError):
+                proto_num = -1
+            if proto_num != PROTOCOL_VERSION:
+                await ws.send_json(
+                    {
+                        "type": "auth_error",
+                        "error": (
+                            f"Unsupported protocol_version {raw_proto!r} "
+                            f"(Hub expects {PROTOCOL_VERSION}). Please update the C-Thru extension."
+                        ),
+                    }
+                )
+                await ws.close(code=4002, message=b"Unsupported protocol version")
+                return ws
+
         conn = await hub.register_device(
             record,
             ws,

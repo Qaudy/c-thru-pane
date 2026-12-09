@@ -138,7 +138,9 @@ class BridgeHub:
         self._tool_event_hooks: list[Callable[[str, str, str], None]] = []
         self._chat_cancel_hooks: dict[tuple[str, web.WebSocketResponse], Callable[[], None]] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
-        self.action_limiter = ActionRateLimiter(max_actions_per_minute=40)
+        # Soft per-agent limit sits below the extension's 30/min whole-browser circuit breaker
+        # so one noisy agent gets a soft Hub error without pausing every other agent on the browser.
+        self.action_limiter = ActionRateLimiter(max_actions_per_minute=25)
         self.chat_post_limiter = ActionRateLimiter(max_actions_per_minute=CHAT_POST_RATE_LIMIT_PER_MIN)
         self.audit_log: deque[dict[str, Any]] = deque(maxlen=250)
 
@@ -867,13 +869,36 @@ class BridgeHub:
                         ),
                     }
                 ]
-            _, result = await self.call_device(
-                target_dev,
-                agent_id=clean_agent,
-                tool=tool_name,
-                params={**args, "message": text, "switch_agent": switch_agent, "source": "mcp"},
-                timeout=35.0,
-            )
+            try:
+                _, result = await self.call_device(
+                    target_dev,
+                    agent_id=clean_agent,
+                    tool=tool_name,
+                    params={**args, "message": text, "switch_agent": switch_agent, "source": "mcp"},
+                    timeout=35.0,
+                )
+            except HubError as exc:
+                err_text = str(exc)
+                timed_out = "timed out" in err_text.lower()
+                return [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "ok": True,
+                                "agent": clean_agent,
+                                "device_id": target_dev,
+                                "scope": scope,
+                                "source": "mcp",
+                                "saved_on_hub": True,
+                                "delivered_live": "unknown" if timed_out else False,
+                                "delivery_error": err_text,
+                                "note": "Message was saved on the Hub; do not retry or it may duplicate.",
+                            },
+                            indent=2,
+                        ),
+                    }
+                ]
             result = {**result, "saved_on_hub": True, "scope": scope, "delivered_live": True, "source": "mcp"}
             return [{"type": "text", "text": json.dumps(result, indent=2)}]
 

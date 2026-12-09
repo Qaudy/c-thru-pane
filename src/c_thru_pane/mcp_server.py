@@ -10,6 +10,7 @@ from typing import Any
 
 from aiohttp import web
 
+from . import __version__
 from .config import ConfigStore
 from .hub import BridgeHub, HubError
 from .protocol import MCP_TOOLS, SERVER_INSTRUCTIONS, validate_tool_arguments
@@ -22,6 +23,7 @@ from .security import (
 )
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
+SUPPORTED_MCP_VERSIONS = frozenset({"2025-03-26", "2024-11-05"})
 MAX_MCP_SESSIONS = 256
 logger = logging.getLogger("c_thru_pane.mcp")
 
@@ -306,14 +308,17 @@ def build_mcp_app(
                 agent_locked=auth_ctx.bound_agent_id is not None,
             )
             requested_ver = params.get("protocolVersion")
-            if not isinstance(requested_ver, str) or not requested_ver:
-                requested_ver = MCP_PROTOCOL_VERSION
+            negotiated_ver = (
+                requested_ver
+                if isinstance(requested_ver, str) and requested_ver in SUPPORTED_MCP_VERSIONS
+                else MCP_PROTOCOL_VERSION
+            )
             res = _jsonrpc_result(
                 req_id,
                 {
-                    "protocolVersion": requested_ver,
+                    "protocolVersion": negotiated_ver,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "c-thru-pane", "version": "0.1.3"},
+                    "serverInfo": {"name": "c-thru-pane", "version": __version__},
                     "instructions": SERVER_INSTRUCTIONS,
                 },
             )
