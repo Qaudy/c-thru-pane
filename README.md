@@ -68,12 +68,13 @@ uv tool install --upgrade --from "git+https://github.com/Qaudy/c-thru-pane.git" 
 
 </details>
 
-### 2. Start the Hub & pair your browser
+### 2. Start the Hub, pair & wire your agents
 
-On the Hub machine, start `cthru serve` (unless it is already running as a startup service), then generate a one-time pairing token in another terminal. Pick any device name you like (e.g. `my-browser`, `work-brave`, `mac-arc`, `home-vivaldi`):
+On the Hub machine, start `cthru serve` (unless it is already running as a startup service). In another terminal, generate a one-time pairing token for your browser (pick any device name you like, e.g. `my-browser`, `work-brave`, `mac-arc`, `home-vivaldi`) and wire C-Thru's MCP tools into every detected agent config:
 
 ```sh
 cthru pair my-browser --label "My Browser"
+cthru wire
 ```
 
 ### 3. Load the extension & connect
@@ -88,15 +89,8 @@ cthru pair my-browser --label "My Browser"
 > [!NOTE]
 > `ws://` is allowed **only** on loopback (`127.0.0.1`, `localhost`, `[::1]`). Any remote hostname requires `wss://`. Only port `8765` should ever be exposed; port `8766` stays strictly local.
 
-### 4. Wire your agents & try one message
+### 4. Try one message
 
-On the Hub machine, wire C-Thru's MCP tools into every detected agent config in one command:
-
-```sh
-cthru wire
-```
-
-Then in your browser:
 1. Choose your agent at the top of the C-Thru side panel and select **Read-Only** in Settings.
 2. Open [example.com](https://example.com/), click **+** next to the message box, and attach that tab.
 3. Ask: **What's the heading on the tab I attached?** You should see "Example Domain."
