@@ -147,6 +147,7 @@ Jump straight to any topic below:
 | **[Hermes Gateway API Setup](#hermes-gateway-api-setup)** | Fast streaming over Hermes Gateway (`127.0.0.1:8642`), `cli` vs `auto` vs `api` modes, profile routing & `agents.json` overrides |
 | **[Running & Deployment](#running--deployment)** | Local vs. Remote connections (Tailscale Serve, SSH tunnel, Caddy/Nginx/Cloudflare Tunnel) |
 | **[Linux Startup (`systemd --user`)](#linux--raspberry-pi-systemd---user)** | Run C-Thru 24/7 on Linux or a headless Raspberry Pi with `cthru install-service` + linger |
+| **[macOS Startup (`launchd`)](#macos-launchd-launchagent)** | Auto-start `cthru serve` at login on macOS with a user LaunchAgent |
 | **[Windows Startup (Task Scheduler)](#native-windows-task-scheduler)** | Auto-start `cthru serve` at logon on native Windows + WSL2 notes |
 | **[Wake a Closed Browser (`cthru companion`)](#wake-a-closed-browser-cthru-companion)** | Let agents launch a closed browser locally or remotely with zero open ports or SSH |
 | **[Security & Safety Modes](#security--safety-modes)** | Work Strict, Home Balanced, Read-Only, tab opt-in, redaction, and [SECURITY.md](SECURITY.md) |
@@ -263,6 +264,54 @@ cthru serve --chat-idle-timeout 180 --chat-wall-timeout 900
 Hub state lives in `~/.cthru` (`0700` dir, `0600` files; legacy `~/.config/c-thru-pane` installs remain supported automatically), including `workspaces/<device_id>/<agent_id>` and Hub-persisted transcripts under `chats/`.
 
 </details>
+
+### macOS (`launchd` LaunchAgent)
+
+`cthru install-service` is Linux-only (`systemd --user`). On macOS, run `cthru serve` at login with a user LaunchAgent. Stop any foreground `cthru serve` with Ctrl+C first, then run:
+
+```bash
+CTHRU_BIN="$(command -v cthru)"
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+cat > "$HOME/Library/LaunchAgents/com.cthrupane.hub.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.cthrupane.hub</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${CTHRU_BIN}</string>
+    <string>serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>${HOME}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${HOME}/Library/Logs/c-thru-pane.log</string>
+  <key>StandardErrorPath</key>
+  <string>${HOME}/Library/Logs/c-thru-pane.log</string>
+</dict>
+</plist>
+EOF
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.cthrupane.hub.plist"
+```
+
+Verify with `cthru doctor` and `cthru status` (logs are written to `~/Library/Logs/c-thru-pane.log`).
+
+**Stop or remove:**
+```bash
+launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.cthrupane.hub.plist"
+rm -f "$HOME/Library/LaunchAgents/com.cthrupane.hub.plist"
+```
 
 ### Native Windows (Task Scheduler)
 
