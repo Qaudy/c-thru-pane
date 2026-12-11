@@ -1691,6 +1691,10 @@ function renderSettings({ force = false } = {}) {
   }
   renderSafetyModeRadios(s.safetyMode || "work_strict");
   renderChatScopeRadios(currentState.chatHistoryScope || "device");
+  const nativeGroupsToggle = $("nativeTabGroupsToggle");
+  if (nativeGroupsToggle) {
+    nativeGroupsToggle.checked = Boolean(s.useNativeTabGroups);
+  }
 
   const tokenPill = $("tokenSavedHint");
   tokenPill.classList.toggle("hidden", !s.hasToken);
@@ -1935,6 +1939,7 @@ async function saveSettingsFromForm({ toastId = "connSavedToast" } = {}) {
       deviceId: $("deviceIdInput").value.trim() || "my-browser",
       token: $("tokenInput").value.trim(),
       safetyMode: getSelectedSafetyMode(),
+      useNativeTabGroups: Boolean($("nativeTabGroupsToggle")?.checked),
       blockedDomains,
     },
   });
@@ -1974,6 +1979,10 @@ $("chatScopeGroup")?.querySelectorAll(".mode-option").forEach((btn) => {
 
 $("saveBlockedBtn").addEventListener("click", async () => {
   await saveSettingsFromForm({ toastId: "safetySavedToast" });
+});
+
+$("nativeTabGroupsToggle")?.addEventListener("change", async () => {
+  await saveSettingsFromForm({ toastId: "tabsSavedToast" });
 });
 
 $("useLocalUrlBtn").addEventListener("click", () => {

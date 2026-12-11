@@ -782,6 +782,56 @@ def wire_agents(
     return results
 
 
+BUNDLED_SKILL_PATH = Path(__file__).resolve().parent / "skills" / "c-thru-pane" / "SKILL.md"
+
+
+def install_agent_skills(
+    wired_results: list[WireResult],
+    *,
+    dry_run: bool = False,
+    home_dir: Path | None = None,
+) -> list[WireResult]:
+    """Install/update the bundled `c-thru-pane` SKILL.md for each detected/wired agent CLI."""
+    if not BUNDLED_SKILL_PATH.is_file():
+        return []
+    skill_text = BUNDLED_SKILL_PATH.read_text(encoding="utf-8")
+    home = home_dir if home_dir is not None else Path.home()
+
+    skill_targets: dict[str, tuple[str, Path]] = {
+        "antigravity": ("Antigravity skill", home / ".gemini" / "config" / "skills" / "c-thru-pane" / "SKILL.md"),
+        "claude": ("Claude Code skill", home / ".claude" / "skills" / "c-thru-pane" / "SKILL.md"),
+        "codex": ("Codex skill", home / ".codex" / "skills" / "c-thru-pane" / "SKILL.md"),
+        "hermes": ("Hermes skill", home / ".hermes" / "skills" / "c-thru-pane" / "SKILL.md"),
+    }
+
+    seen_adapters: set[str] = set()
+    out: list[WireResult] = []
+    for r in wired_results:
+        if r.status == "error" or r.status == "manual":
+            continue
+        if r.agent_id in skill_targets:
+            adapter = r.agent_id
+        elif r.target.startswith("Hermes profile"):
+            adapter = "hermes"
+        else:
+            continue
+        if adapter in seen_adapters:
+            continue
+        seen_adapters.add(adapter)
+        label, dest = skill_targets[adapter]
+        out.append(
+            _wire_one_file(
+                agent_id=adapter,
+                target=label,
+                path=dest,
+                updater=lambda _txt, content=skill_text: content,
+                dry_run=dry_run,
+                sensitive=False,
+            )
+        )
+    return out
+
+
 def render_config_snippets(
     store: ConfigStore,
     *,

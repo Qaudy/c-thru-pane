@@ -2342,3 +2342,69 @@ textarea:focus-visible {
     scroll-behavior: auto !important;
   }
 }
+
+/* --- Settings Toggle Row --- */
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: background 140ms var(--ease), border-color 140ms var(--ease);
+}
+
+.toggle-row:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.toggle-input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.toggle-track {
+  position: relative;
+  flex-shrink: 0;
+  width: 34px;
+  height: 20px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  transition: background 160ms var(--ease), border-color 160ms var(--ease);
+}
+
+.toggle-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: transform 160ms var(--ease), background 160ms var(--ease);
+}
+
+.toggle-input:checked + .toggle-track {
+  background: var(--accent-btn);
+  border-color: var(--accent);
+}
+
+.toggle-input:checked + .toggle-track::after {
+  transform: translateX(14px);
+  background: #ffffff;
+}
+
+.toggle-input:focus-visible + .toggle-track {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 2px;
+}

@@ -14,7 +14,9 @@ const SESSION_GROUPS_KEY = "cthru_owned_groups_v2";
 const SESSION_ADMITTED_KEY = "cthru_admitted_tabs_v1";
 
 export class TabGroupManager {
-  constructor() {
+  constructor({ useNativeTabGroups = true } = {}) {
+    /** @type {boolean} Whether to group attached tabs in Chrome's native Tab Groups bar */
+    this.useNativeTabGroups = Boolean(useNativeTabGroups);
     /** @type {Map<string, Set<number>>} agentId -> owned native groupIds (across windows) */
     this.ownedGroups = new Map();
     /** @type {Map<string, Set<number>>} agentId -> fallback opted-in tabIds */
@@ -78,6 +80,10 @@ export class TabGroupManager {
   groupTitleFor(agentId, agentMeta = null) {
     const meta = this.resolveAgentMeta(agentId, agentMeta);
     return `C-Thru · ${meta.name}`;
+  }
+
+  setUseNativeTabGroups(enabled) {
+    this.useNativeTabGroups = Boolean(enabled);
   }
 
   _hasNativeTabGroups() {
@@ -346,7 +352,7 @@ export class TabGroupManager {
     const tab = await chrome.tabs.get(tabId);
 
     let groupedNatively = false;
-    if (this._hasNativeTabGroups()) {
+    if (this.useNativeTabGroups && this._hasNativeTabGroups()) {
       let createdGroupId = null;
       try {
         // Scope to the tab's OWN window so attaching never rips tabs across windows

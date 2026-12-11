@@ -552,3 +552,42 @@ def test_wire_agent_filter_and_config_snippets_cli(tmp_path: Path, monkeypatch, 
     assert my_bot_tok is not None and my_bot_tok in snip_out
     assert fresh_store.resolve_agent_mcp_token(my_bot_tok) == "my-bot"
     assert fresh_store.read_local_mcp_token() is None
+
+
+def test_install_agent_skills_writes_and_deduplicates_hermes_profiles(tmp_path: Path):
+    from c_thru_pane.wire import install_agent_skills
+
+    home = tmp_path / "home"
+    home.mkdir()
+    profiles_dir = home / ".hermes" / "profiles"
+    for prof in ("ivy", "kei"):
+        (profiles_dir / prof).mkdir(parents=True)
+        (profiles_dir / prof / "config.yaml").write_text("model: test\n", encoding="utf-8")
+
+    store = ConfigStore(tmp_path / "cfg")
+    wired = wire_agents(
+        store,
+        transport="stdio",
+        dry_run=False,
+        home_dir=home,
+        hermes_profiles_dir=profiles_dir,
+        which_fn=lambda b: f"/usr/bin/{b}",
+        cthru_bin="/opt/cthru/bin/cthru",
+    )
+    skill_results = install_agent_skills(wired, dry_run=False, home_dir=home)
+    by_agent = {r.agent_id: r for r in skill_results}
+    assert set(by_agent) == {"antigravity", "claude", "codex", "hermes"}
+    assert all(r.status == "wired" for r in skill_results)
+    for dest in (
+        home / ".gemini" / "config" / "skills" / "c-thru-pane" / "SKILL.md",
+        home / ".claude" / "skills" / "c-thru-pane" / "SKILL.md",
+        home / ".codex" / "skills" / "c-thru-pane" / "SKILL.md",
+        home / ".hermes" / "skills" / "c-thru-pane" / "SKILL.md",
+    ):
+        text = dest.read_text(encoding="utf-8")
+        assert "name: c-thru-pane" in text
+        assert "When NOT to Use C-Thru" in text
+
+    # Re-running is idempotent
+    again = install_agent_skills(wired, dry_run=False, home_dir=home)
+    assert all(r.status == "unchanged" for r in again)

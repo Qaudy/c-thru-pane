@@ -1890,6 +1890,20 @@ startxref
     assert.match(detachRes.warning, /cannot be edited/i);
     assert.equal((await mgr.getAgentTabs("claude")).length, 0);
     await assert.rejects(() => mgr.assertTabOptedIn("claude", 101), /Access denied/i);
+
+    // With useNativeTabGroups=false (the default in settings), attaching a tab must NOT call chrome.tabs.group()
+    let groupCalls = 0;
+    const origGroup = globalThis.chrome.tabs.group;
+    globalThis.chrome.tabs.group = async (...args) => {
+      groupCalls += 1;
+      return origGroup(...args);
+    };
+    tabsById.get(101).groupId = -1;
+    const noGroupMgr = new TabGroupManager({ useNativeTabGroups: false });
+    await noGroupMgr.attachTab("claude", 101);
+    assert.equal(groupCalls, 0);
+    assert.equal((await noGroupMgr.getAgentTabs("claude")).map((t) => t.tab_id).join(","), "101");
+    assert.equal((await noGroupMgr.assertTabOptedIn("claude", 101)).id, 101);
   } finally {
     globalThis.chrome = prevChrome;
   }

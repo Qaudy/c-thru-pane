@@ -49,6 +49,7 @@ const DEFAULT_SETTINGS = {
   safetyMode: "work_strict",
   blockedDomains: [],
   autoConnect: false,
+  useNativeTabGroups: false,
   agentColors: {},
 };
 
@@ -71,7 +72,7 @@ const state = {
   auditLog: [], // bounded ring buffer (max 200)
 };
 
-const tabGroups = new TabGroupManager();
+const tabGroups = new TabGroupManager({ useNativeTabGroups: DEFAULT_SETTINGS.useNativeTabGroups });
 tabGroups.registerAgents(state.agents);
 const cdp = new CdpEngine();
 const rateLimiter = new ExtensionRateLimiter(30);
@@ -518,6 +519,7 @@ async function loadSettings() {
       }
     }
   }
+  tabGroups.setUseNativeTabGroups(Boolean(state.settings.useNativeTabGroups));
   syncAgentsWithColorOverrides();
 }
 
@@ -544,10 +546,12 @@ async function saveSettings(partial) {
   const next = { ...state.settings, ...partial };
   next.safetyMode = normalizeSafetyMode(next.safetyMode);
   next.agentColors = sanitizeAgentColors(next.agentColors);
+  next.useNativeTabGroups = Boolean(next.useNativeTabGroups);
   if (JSON.stringify(state.settings) !== JSON.stringify(next)) {
     state.settings = next;
     policyChanged("Settings changed while the action was pending. Retry the action.");
   }
+  tabGroups.setUseNativeTabGroups(next.useNativeTabGroups);
   syncAgentsWithColorOverrides();
   await chrome.storage.local.set({ cthru_settings: state.settings });
   await broadcastUiState();

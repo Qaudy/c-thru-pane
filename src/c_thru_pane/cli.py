@@ -38,7 +38,7 @@ from .hub import BridgeHub
 from .mcp_server import build_mcp_app
 from .security import normalize_agent_id, validate_device_id
 from .stdio_bridge import run_stdio_bridge
-from .wire import render_config_snippets, wire_agents
+from .wire import install_agent_skills, render_config_snippets, wire_agents
 from .ws_gateway import build_ws_gateway_app
 
 
@@ -303,15 +303,19 @@ def _cmd_wire(store: ConfigStore, args: argparse.Namespace) -> int:
 
     if not results:
         print(
-            "No supported agent configs or CLIs detected (~/.claude.json, ~/.codex, ~/.hermes).\n"
-            "Pass --agent <claude|codex|hermes|<profile>> to wire a specific config, or run `cthru config-snippets`."
+            "No supported agent configs or CLIs detected (~/.gemini/config, ~/.claude.json, ~/.codex, ~/.hermes).\n"
+            "Pass --agent <antigravity|claude|codex|hermes|<profile>> to wire a specific config, or run `cthru config-snippets`."
         )
         return 0
+
+    skill_results: list = []
+    if not getattr(args, "no_skills", False):
+        skill_results = install_agent_skills(results, dry_run=args.dry_run)
 
     mode_label = "DRY RUN — " if args.dry_run else ""
     print(f"{mode_label}C-Thru Pane MCP wiring ({transport} transport):")
     had_error = False
-    for r in results:
+    for r in (*results, *skill_results):
         loc = str(r.path) if r.path is not None else "(manual)"
         if r.status == "wired":
             bak = f" (backup: {r.backup_path})" if r.backup_path else ""
@@ -945,6 +949,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_wire.add_argument("--agent", default=None, help="Wire only a specific agent or Hermes profile")
     p_wire.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
+    p_wire.add_argument(
+        "--no-skills",
+        action="store_true",
+        help="Skip installing the c-thru-pane SKILL.md guidance file into agent skill directories",
+    )
     wire_tx = p_wire.add_mutually_exclusive_group()
     wire_tx.add_argument(
         "--stdio",
