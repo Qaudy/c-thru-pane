@@ -70,7 +70,6 @@ function formatToolStep(rawTool) {
 let currentState = null;
 let selectedAgent = DEFAULT_AGENTS[0].id;
 let activeView = "chat"; // chat | drawer
-let drawerTab = "settings"; // settings | activity
 let pickedElement = null;
 let settingsDirty = false;
 let blockedDomainsDirty = false;
@@ -593,35 +592,23 @@ function resizeChatInput() {
 
 // --- View & Drawer Navigation ---
 
-function setDrawerTab(tab) {
-  if (tab !== "settings" && tab !== "activity") return;
-  drawerTab = tab;
-
-  const isSettings = drawerTab === "settings";
-  $("tabSettingsBtn").classList.toggle("active", isSettings);
-  $("tabSettingsBtn").setAttribute("aria-selected", String(isSettings));
-  $("tabActivityBtn").classList.toggle("active", !isSettings);
-  $("tabActivityBtn").setAttribute("aria-selected", String(!isSettings));
-
-  $("pane-settings").classList.toggle("active", isSettings);
-  $("pane-activity").classList.toggle("active", !isSettings);
-}
-
-function switchView(nextView, targetDrawerTab = null) {
-  if (nextView !== "chat" && nextView !== "drawer") return;
+function switchView(nextView, section = "settings") {
   activeView = nextView;
   closeAgentPopover();
-
-  if (nextView === "drawer" && targetDrawerTab) {
-    setDrawerTab(targetDrawerTab);
+  closeTabPickerPopover();
+  closeModelPickerPopover();
+  const inDrawer = nextView === "drawer";
+  $("resetChatBtn").classList.toggle("hidden", inDrawer);
+  $("view-chat").classList.toggle("active", !inDrawer);
+  $("view-drawer").classList.toggle("active", inDrawer);
+  for (const [name, id] of [["settings", "drawerNavBtn"], ["activity", "activityNavBtn"]]) {
+    const selected = inDrawer && name === section;
+    $("pane-" + name).classList.toggle("active", selected);
+    if (selected) $(id).setAttribute("aria-current", "page");
+    else $(id).removeAttribute("aria-current");
   }
-
-  $("view-chat").classList.toggle("active", activeView === "chat");
-  $("view-drawer").classList.toggle("active", activeView === "drawer");
-
-  const drawerBtn = $("drawerNavBtn");
-  drawerBtn.classList.toggle("active", activeView === "drawer");
-  drawerBtn.setAttribute("aria-pressed", String(activeView === "drawer"));
+  if (inDrawer) $("drawerBackBtn").focus();
+  else $("chatInput").focus();
 }
 
 // --- Floating Agent Switcher Popover ---
@@ -759,13 +746,14 @@ function renderTopBar() {
     error: "Connection error",
   };
   const deviceName = settings.deviceId || "C-Thru";
-  $("drawerNavBtn").title = `Settings & Activity · ${statusText[wsStatus] || wsStatus} (${deviceName})`;
+  $("connectionLabel").textContent = statusText[wsStatus] || wsStatus;
+  $("connectionLabel").title = deviceName;
 
   const killBtn = $("killBtn");
   killBtn.classList.toggle("paused", paused);
   killBtn.setAttribute("aria-pressed", String(paused));
   killBtn.setAttribute("aria-label", paused ? "Resume agents" : "Pause all agents");
-  $("killLabel").classList.toggle("hidden", !paused);
+  $("killLabel").textContent = paused ? "Resume agents" : "Pause agents";
   $("killIconPause").classList.toggle("hidden", paused);
   $("killIconPlay").classList.toggle("hidden", !paused);
   killBtn.title = paused
@@ -1386,7 +1374,6 @@ function appendChatDom(entry, isStreaming = false) {
 }
 
 function renderChatEmptyState(box) {
-  const meta = getAgentMeta(selectedAgent);
   const tabs = currentState?.attachedTabs?.[selectedAgent] || [];
   const connected = currentState?.wsStatus === "connected";
 
@@ -1395,11 +1382,17 @@ function renderChatEmptyState(box) {
 
   const emblem = document.createElement("div");
   emblem.className = "chat-empty-emblem";
-  emblem.textContent = (meta.name || "A").trim().charAt(0).toUpperCase();
+  emblem.setAttribute("aria-hidden", "true");
+  for (let i = 0; i < 21; i++) {
+    const bar = document.createElement("i");
+    bar.style.height = `${7 + 32 * Math.sin(i * 0.24) ** 2}px`;
+    bar.style.animationDelay = `${-i * 0.17}s`;
+    emblem.appendChild(bar);
+  }
 
   const title = document.createElement("h1");
   title.className = "chat-empty-title";
-  title.textContent = `How can ${meta.name} help?`;
+  title.textContent = "Work with this tab.";
 
   const desc = document.createElement("p");
   desc.className = "chat-empty-desc";
@@ -1770,10 +1763,9 @@ function positionTabPickerPopover() {
   const popWidth = Math.min(288, window.innerWidth - margin * 2);
   pop.style.width = `${popWidth}px`;
   const left = Math.max(margin, Math.min(rect.left, window.innerWidth - popWidth - margin));
-  const bottom = Math.max(margin, window.innerHeight - rect.top + 8);
   pop.style.left = `${Math.round(left)}px`;
-  pop.style.bottom = `${Math.round(bottom)}px`;
-  pop.style.top = "auto";
+  pop.style.top = `${Math.round(rect.bottom + 6)}px`;
+  pop.style.bottom = "auto";
 }
 
 function closeTabPickerPopover() {
@@ -2039,6 +2031,7 @@ document.addEventListener("click", (e) => {
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
     e.preventDefault();
+    if (activeView !== "chat") switchView("chat");
     toggleAgentPopover();
     return;
   }
@@ -2096,14 +2089,23 @@ window.addEventListener("resize", () => {
 $("killBtn").addEventListener("click", () => sendBg({ type: "ui:toggle_pause" }));
 
 $("drawerNavBtn").addEventListener("click", () => {
-  switchView(activeView === "drawer" ? "chat" : "drawer");
+  switchView("drawer", "settings");
+});
+
+$("panelTheme").addEventListener("change", async () => {
+  const theme = $("panelTheme").value;
+  document.documentElement.dataset.theme = theme;
+  try {
+    await chrome.storage.local.set({ cthru_panel_theme: theme });
+  } catch {
+    showLocalError("Could not save the appearance preference.");
+  }
 });
 
 $("drawerBackBtn").addEventListener("click", () => switchView("chat"));
 $("approvalJumpBtn").addEventListener("click", () => switchView("chat"));
 
-$("tabSettingsBtn").addEventListener("click", () => setDrawerTab("settings"));
-$("tabActivityBtn").addEventListener("click", () => setDrawerTab("activity"));
+$("activityNavBtn").addEventListener("click", () => switchView("drawer", "activity"));
 
 $("modeBadgeBtn").addEventListener("click", () => {
   switchView("drawer", "settings");
@@ -2466,10 +2468,13 @@ renderChat();
 updateChatComposerControls();
 
 Promise.all([
-  chrome.storage.local.get(["cthru_selected_agent", "cthru_agent_models"]).catch(() => ({})),
+  chrome.storage.local.get(["cthru_selected_agent", "cthru_agent_models", "cthru_panel_theme"]).catch(() => ({})),
   sendBg({ type: "ui:get_state" }).catch(() => null),
   sendBg({ type: "ui:get_chat_history" }).catch(() => null),
 ]).then(([savedUi, stateRes, histRes]) => {
+  const theme = savedUi?.cthru_panel_theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = theme;
+  $("panelTheme").value = theme;
   if (typeof savedUi?.cthru_selected_agent === "string" && savedUi.cthru_selected_agent) {
     selectedAgent = savedUi.cthru_selected_agent;
   }

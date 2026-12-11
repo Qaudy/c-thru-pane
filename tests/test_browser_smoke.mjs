@@ -254,6 +254,30 @@ async function main() {
       waitUntil: "domcontentloaded",
     });
 
+    // Exercise the real panel before pairing, including restoring its saved theme.
+    await extPage.setViewportSize({ width: 320, height: 680 });
+    await extPage.getByRole("button", { name: "Activity", exact: true }).click();
+    await extPage.getByRole("heading", { name: "Activity", exact: true }).waitFor();
+    await extPage.getByRole("button", { name: "Settings", exact: true }).click();
+    await extPage.getByLabel("Appearance").selectOption("light");
+    await extPage.waitForFunction(async () =>
+      (await chrome.storage.local.get("cthru_panel_theme")).cthru_panel_theme === "light"
+    );
+    await extPage.reload();
+    await extPage.waitForFunction(() => document.documentElement.dataset.theme === "light");
+    await extPage.getByRole("button", { name: "Settings", exact: true }).click();
+    await extPage.getByLabel("Appearance").selectOption("dark");
+    await extPage.getByRole("button", { name: "Back to chat" }).click();
+    await extPage.locator("#agentSwitcherBtn").click();
+    await extPage.getByRole("listbox", { name: "Select Agent" }).waitFor();
+    await extPage.keyboard.press("Escape");
+    await extPage.locator("#attachTabBtn").click();
+    await extPage.getByRole("menu", { name: "Attach browser tab" }).waitFor();
+    const picker = await extPage.locator("#tabPickerPopover").boundingBox();
+    const anchor = await extPage.locator("#attachTabBtn").boundingBox();
+    assert(picker && anchor && picker.y >= anchor.y + anchor.height - 1);
+    await extPage.keyboard.press("Escape");
+
     const sendUi = (msg) => extPage.evaluate((payload) => chrome.runtime.sendMessage(payload), msg);
 
     const saveRes = await sendUi({
