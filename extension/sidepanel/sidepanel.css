@@ -2321,14 +2321,47 @@ textarea:focus-visible {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
+@keyframes viewEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes chipPop {
+  from {
+    opacity: 0;
+    transform: scale(0.92) translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes sheetSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes dotPulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
   }
 }
 
@@ -2424,5 +2457,118 @@ textarea:focus-visible {
 #panelTheme option:checked { font-weight: 650; }
 .approval-sheet { background: color-mix(in srgb, #ffd5ad 10%, var(--surface)); border-color: color-mix(in srgb, #ffd5ad 45%, var(--border)); }
 .approval-sheet .btn-ok { background: #ffd5ad; color: #312820; }
-.composer-shell { box-shadow: none; }
+.composer-shell { box-shadow: none; transition: border-color 160ms var(--ease), background-color 200ms var(--ease); }
 .composer-shell:focus-within { border-color: var(--focus); }
+
+/* --- Pointer & Motion Polish --- */
+
+select,
+select option,
+summary,
+.disclosure-summary,
+a[href],
+[role="button"],
+[role="option"],
+[role="menuitem"],
+[role="radio"],
+[role="switch"],
+.context-chip,
+.context-chip-x,
+.popover-item,
+.tab-picker-item,
+.model-picker-item,
+.starter-prompt-btn,
+.color-swatch,
+.copy-code-btn {
+  cursor: pointer;
+}
+
+button:disabled,
+select:disabled,
+[aria-disabled="true"] {
+  cursor: not-allowed;
+}
+
+.app,
+.topbar,
+.flat-section,
+.conn-card,
+.agent-context {
+  transition: background-color 200ms var(--ease), border-color 200ms var(--ease), color 180ms var(--ease);
+}
+
+.icon-btn,
+.ghost-btn,
+.btn,
+.circle-action-btn,
+.mode-text-btn,
+.choice-row,
+.popover-item,
+.starter-prompt-btn,
+.disclosure-summary,
+#panelTheme {
+  transition:
+    background-color 150ms var(--ease),
+    border-color 150ms var(--ease),
+    color 150ms var(--ease),
+    transform 120ms var(--ease),
+    opacity 150ms var(--ease);
+}
+
+.icon-btn:active:not(:disabled),
+.ghost-btn:active:not(:disabled),
+.btn:active:not(:disabled),
+.circle-action-btn:active:not(:disabled),
+.mode-text-btn:active:not(:disabled),
+.choice-row:active:not(:disabled) {
+  transform: scale(0.965);
+}
+
+.icon-chevron,
+.disclosure-chevron {
+  transition: transform 180ms var(--ease);
+}
+
+.agent-switcher[aria-expanded="true"] .icon-chevron,
+.model-picker-btn[aria-expanded="true"] .icon-chevron,
+.settings-disclosure[open] .disclosure-chevron {
+  transform: rotate(180deg);
+}
+
+.settings-disclosure[open] .disclosure-body {
+  animation: fadeSlideIn 180ms var(--ease);
+}
+
+.view.active,
+.drawer-pane.active {
+  animation: viewEnter 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.context-chip,
+.domain-chip,
+.saved-toast:not(.hidden) {
+  animation: chipPop 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.approval-sheet {
+  animation: sheetSlideUp 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.conn-dot {
+  transition: background-color 200ms var(--ease);
+}
+
+.conn-dot.connecting {
+  animation: dotPulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
