@@ -1124,6 +1124,21 @@ Path({str(cli_called_marker)!r}).write_text("called")
     assert "302" in ws.sent[-1]["error"]
 
 
+def test_windows_spawn_kwargs_includes_create_no_window():
+    from c_thru_pane.chat_runner import _windows_spawn_kwargs
+
+    win_agent = _windows_spawn_kwargs(os_name="nt", new_group=True)
+    assert win_agent["creationflags"] & 0x08000000  # CREATE_NO_WINDOW
+    assert win_agent["creationflags"] & 0x00000200  # CREATE_NEW_PROCESS_GROUP
+    assert "start_new_session" not in win_agent
+
+    win_kill = _windows_spawn_kwargs(os_name="nt", new_group=False)
+    assert win_kill["creationflags"] == 0x08000000  # CREATE_NO_WINDOW only
+
+    posix_agent = _windows_spawn_kwargs(os_name="posix", new_group=True)
+    assert posix_agent == {"start_new_session": True}
+
+
 def test_build_agent_argv_model_selection_and_flag_injection_rejection():
     from c_thru_pane.security import validate_model_name
 

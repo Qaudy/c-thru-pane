@@ -480,6 +480,17 @@ def parse_stream_line(agent_id: str, line: str) -> dict[str, Any]:
     return out
 
 
+def _windows_spawn_kwargs(*, os_name: str | None = None, new_group: bool = True) -> dict[str, Any]:
+    """Build platform-appropriate subprocess spawn kwargs (suppresses flashing console windows on Windows)."""
+    eff_os = os_name if os_name is not None else os.name
+    if eff_os == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        if new_group:
+            flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        return {"creationflags": flags} if flags else {}
+    return {"start_new_session": True} if new_group else {}
+
+
 async def _terminate_process_group(proc: asyncio.subprocess.Process, grace: float = 2.0) -> None:
     """Terminate subprocess (and its process group on POSIX) with graceful -> hard escalation."""
     if hasattr(os, "killpg"):
@@ -514,6 +525,7 @@ async def _terminate_process_group(proc: asyncio.subprocess.Process, grace: floa
                     str(proc.pid),
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
+                    **_windows_spawn_kwargs(os_name="nt", new_group=False),
                 )
                 rc = await asyncio.wait_for(killer.wait(), timeout=grace)
                 killed_tree = rc == 0
@@ -1067,13 +1079,7 @@ class AgentChatRunner:
         if turn.scoped_token:
             env["CTHRU_SCOPED_TOKEN"] = turn.scoped_token
 
-        spawn_kwargs: dict[str, Any] = {}
-        if os.name == "nt":
-            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            if creationflags:
-                spawn_kwargs["creationflags"] = creationflags
-        else:
-            spawn_kwargs["start_new_session"] = True
+        spawn_kwargs = _windows_spawn_kwargs()
 
         use_stdin = uses_stdin_prompt(spec.adapter)
         turn.spawn_task = asyncio.create_task(asyncio.create_subprocess_exec(
