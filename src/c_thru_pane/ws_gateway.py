@@ -10,6 +10,7 @@ from typing import Any, Protocol
 
 from aiohttp import WSMsgType, web
 
+from . import __version__
 from .config import ConfigStore
 from .hub import BridgeHub
 from .protocol import BROWSER_NAMES, PROTOCOL_VERSION
@@ -286,6 +287,7 @@ def build_ws_gateway_app(
                         "allow_chat": conn.record.allow_chat,
                         "allow_mcp": conn.record.allow_mcp,
                         "protocol_version": PROTOCOL_VERSION,
+                        "hub_version": __version__,
                         "agents": hub.list_agents(),
                         "chat_history_scope": chat_scope,
                         "chat_history": chat_history,

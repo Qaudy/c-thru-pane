@@ -610,3 +610,81 @@ export class ExtensionRateLimiter {
     else this.buckets.clear();
   }
 }
+
+export const DEFAULT_RELEASES_URL = "https://github.com/Qaudy/c-thru-pane/releases/latest";
+const ALLOWED_RELEASES_PREFIX = "https://github.com/Qaudy/c-thru-pane/releases";
+
+export function parseSemver(raw) {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.trim().replace(/^v/i, "");
+  const m = cleaned.match(/^(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+export function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+export function sanitizeReleaseUrl(rawUrl) {
+  if (typeof rawUrl === "string") {
+    const trimmed = rawUrl.trim();
+    if (trimmed.startsWith(ALLOWED_RELEASES_PREFIX)) {
+      return trimmed;
+    }
+  }
+  return DEFAULT_RELEASES_URL;
+}
+
+/**
+ * Determine whether a newer C-Thru version is available and not dismissed by the user.
+ * Considers both GitHub Releases and the connected Hub's version.
+ */
+export function resolveAvailableUpdate({
+  currentVersion = "",
+  latestReleaseVersion = "",
+  hubVersion = "",
+  releaseUrl = "",
+  dismissedVersion = "",
+} = {}) {
+  const current = parseSemver(currentVersion);
+  if (!current) return null;
+
+  let bestVersion = "";
+  let source = "";
+
+  const candidates = [
+    { raw: latestReleaseVersion, source: "github" },
+    { raw: hubVersion, source: "hub" },
+  ];
+  for (const c of candidates) {
+    const parsed = parseSemver(c.raw);
+    if (!parsed) continue;
+    const normalized = parsed.join(".");
+    if (compareSemver(normalized, currentVersion) > 0) {
+      if (!bestVersion || compareSemver(normalized, bestVersion) > 0) {
+        bestVersion = normalized;
+        source = c.source;
+      }
+    }
+  }
+
+  if (!bestVersion) return null;
+
+  const dismissedParsed = parseSemver(dismissedVersion);
+  if (dismissedParsed && dismissedParsed.join(".") === bestVersion) {
+    return null;
+  }
+
+  return {
+    version: bestVersion,
+    releaseUrl: sanitizeReleaseUrl(releaseUrl),
+    source,
+  };
+}

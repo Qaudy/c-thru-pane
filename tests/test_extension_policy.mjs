@@ -9,11 +9,13 @@ import {
   appendBoundedStreamText,
   buildApprovalNotificationOptions,
   checkUrlAllowed,
+  compareSemver,
   evaluateActionPolicy,
   formatConnectionDiagnostic,
   isHighRiskApprovalNotification,
   normalizeSafetyMode,
   redactTokenLike,
+  resolveAvailableUpdate,
   scrubHeaders,
   scrubUrl,
   validateHubUrl,
@@ -2045,6 +2047,101 @@ startxref
   const res = await ui({ type: "ui:list_window_tabs" });
   assert.equal(res.ok, true);
   assert.deepEqual(res.tabs.map((t) => t.id), [10, 11]);
+}
+
+// Extension update banner detection, URL sanitization, and per-version dismiss persistence
+{
+  assert.equal(compareSemver("0.6.0", "0.5.0"), 1);
+  assert.equal(compareSemver("v0.5.0", "0.5.0"), 0);
+  assert.equal(compareSemver("0.4.9", "0.5.0"), -1);
+  assert.equal(compareSemver("0.10.0", "0.9.9"), 1);
+  assert.equal(compareSemver("invalid", "0.5.0"), 0);
+
+  // Up-to-date -> null
+  assert.equal(
+    resolveAvailableUpdate({ currentVersion: "0.5.0", latestReleaseVersion: "0.5.0", hubVersion: "0.5.0" }),
+    null
+  );
+  // Newer GitHub release -> shown with validated release URL
+  const ghUpdate = resolveAvailableUpdate({
+    currentVersion: "0.5.0",
+    latestReleaseVersion: "v0.6.0",
+    releaseUrl: "https://github.com/Qaudy/c-thru-pane/releases/tag/v0.6.0",
+  });
+  assert.deepEqual(ghUpdate, {
+    version: "0.6.0",
+    releaseUrl: "https://github.com/Qaudy/c-thru-pane/releases/tag/v0.6.0",
+    source: "github",
+  });
+  // Untrusted releaseUrl is sanitized to default GitHub releases URL
+  const safeUrl = resolveAvailableUpdate({
+    currentVersion: "0.5.0",
+    latestReleaseVersion: "0.6.0",
+    releaseUrl: "https://evil.example/phish",
+  });
+  assert.equal(safeUrl.releaseUrl, "https://github.com/Qaudy/c-thru-pane/releases/latest");
+  // Newer Hub version also triggers update notice even without GitHub check
+  const hubUpdate = resolveAvailableUpdate({
+    currentVersion: "0.5.0",
+    hubVersion: "0.6.1",
+  });
+  assert.equal(hubUpdate.version, "0.6.1");
+  assert.equal(hubUpdate.source, "hub");
+  // Dismissed version hides the banner until a newer version arrives
+  assert.equal(
+    resolveAvailableUpdate({
+      currentVersion: "0.5.0",
+      latestReleaseVersion: "0.6.0",
+      dismissedVersion: "0.6.0",
+    }),
+    null
+  );
+  assert.equal(
+    resolveAvailableUpdate({
+      currentVersion: "0.5.0",
+      latestReleaseVersion: "0.7.0",
+      dismissedVersion: "0.6.0",
+    })?.version,
+    "0.7.0"
+  );
+
+  // Service worker persists dismissal via ui:dismiss_update
+  globalThis.WebSocket = MockSocket;
+  const { api } = mockBrowser({
+    mode: "home_balanced",
+    settings: { hubUrl: "ws://127.0.0.1:8765/ws", deviceId: "update-box", token: "ctdev_secret_u" },
+  });
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      tag_name: "v9.9.9",
+      html_url: "https://github.com/Qaudy/c-thru-pane/releases/tag/v9.9.9",
+    }),
+  });
+  try {
+    await api.storage.local.set({
+      cthru_update_check: {
+        latestVersion: "9.9.9",
+        releaseUrl: "https://github.com/Qaudy/c-thru-pane/releases/tag/v9.9.9",
+        checkedAt: Date.now(),
+      },
+    });
+    await import("../extension/background/service_worker.js?updatebanner");
+    const ui = (message) => new Promise((resolve) => {
+      api.runtime.onMessage.emit(message, { id: "test", url: "chrome-extension://test/sidepanel.html" }, resolve);
+    });
+    const before = await ui({ type: "ui:get_state" });
+    assert.equal(before.state.updateAvailable?.version, "9.9.9");
+
+    const dismissed = await ui({ type: "ui:dismiss_update", version: "9.9.9" });
+    assert.equal(dismissed.ok, true);
+    assert.equal(dismissed.state.updateAvailable, null);
+    const saved = await api.storage.local.get(["cthru_dismissed_update_version"]);
+    assert.equal(saved.cthru_dismissed_update_version, "9.9.9");
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 }
 
 for (const path of await readdir(extensionRoot, { recursive: true })) {

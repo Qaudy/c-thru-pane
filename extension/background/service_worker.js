@@ -24,6 +24,9 @@ import {
   isFileUrl,
   isHighRiskApprovalNotification,
   normalizeSafetyMode,
+  parseSemver,
+  resolveAvailableUpdate,
+  sanitizeReleaseUrl,
   scrubUrl,
   validateHubUrl,
 } from "../shared/policy.js";
@@ -54,6 +57,9 @@ const DEFAULT_SETTINGS = {
 };
 
 const PANEL_WIN_SESSION_KEY = "cthru_panel_win_id";
+const UPDATE_CHECK_URL = "https://api.github.com/repos/Qaudy/c-thru-pane/releases/latest";
+const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
+let updateCheckInFlight = null;
 
 const INITIAL_BASE_AGENTS = DEFAULT_AGENTS.map((a) => buildDynamicAgentMeta(a.id, a));
 
@@ -70,6 +76,11 @@ const state = {
   approvedDomains: new Set(), // per-agent session allowlist: `${agentId}:${host}`
   pendingApprovals: new Map(), // id -> { record, resolve }
   auditLog: [], // bounded ring buffer (max 200)
+  hubVersion: "",
+  latestReleaseVersion: "",
+  latestReleaseUrl: "",
+  updateCheckAt: 0,
+  dismissedUpdateVersion: "",
 };
 
 const tabGroups = new TabGroupManager({ useNativeTabGroups: DEFAULT_SETTINGS.useNativeTabGroups });
@@ -500,7 +511,13 @@ chrome.action.onClicked.addListener((tab) => {
 // --- Persistent Settings (awaited before every handler to prevent cold-boot token wipe) ---
 
 async function loadSettings() {
-  const stored = await chrome.storage.local.get(["cthru_settings", "cthru_paused", "cthru_chat_history"]);
+  const stored = await chrome.storage.local.get([
+    "cthru_settings",
+    "cthru_paused",
+    "cthru_chat_history",
+    "cthru_update_check",
+    "cthru_dismissed_update_version",
+  ]);
   if (stored.cthru_settings) {
     state.settings = {
       ...DEFAULT_SETTINGS,
@@ -511,6 +528,20 @@ async function loadSettings() {
   }
   if (typeof stored.cthru_paused === "boolean") {
     state.paused = stored.cthru_paused;
+  }
+  if (stored.cthru_update_check && typeof stored.cthru_update_check === "object") {
+    if (typeof stored.cthru_update_check.latestVersion === "string") {
+      state.latestReleaseVersion = stored.cthru_update_check.latestVersion;
+    }
+    if (typeof stored.cthru_update_check.releaseUrl === "string") {
+      state.latestReleaseUrl = sanitizeReleaseUrl(stored.cthru_update_check.releaseUrl);
+    }
+    if (typeof stored.cthru_update_check.checkedAt === "number") {
+      state.updateCheckAt = stored.cthru_update_check.checkedAt;
+    }
+  }
+  if (typeof stored.cthru_dismissed_update_version === "string") {
+    state.dismissedUpdateVersion = stored.cthru_dismissed_update_version.trim();
   }
   if (stored.cthru_chat_history && typeof stored.cthru_chat_history === "object") {
     for (const [aid, entries] of Object.entries(stored.cthru_chat_history)) {
@@ -602,6 +633,70 @@ function broadcastUi(msg) {
   chrome.runtime.sendMessage(msg).catch(() => {});
 }
 
+function getAvailableUpdate() {
+  return resolveAvailableUpdate({
+    currentVersion: EXTENSION_VERSION,
+    latestReleaseVersion: state.latestReleaseVersion,
+    hubVersion: state.hubVersion,
+    releaseUrl: state.latestReleaseUrl,
+    dismissedVersion: state.dismissedUpdateVersion,
+  });
+}
+
+async function checkForExtensionUpdate(force = false) {
+  await settingsReady;
+  if (typeof fetch !== "function") return null;
+  const now = Date.now();
+  if (!force && state.updateCheckAt && now - state.updateCheckAt < UPDATE_CHECK_INTERVAL_MS) {
+    return getAvailableUpdate();
+  }
+  if (updateCheckInFlight) return updateCheckInFlight;
+
+  updateCheckInFlight = (async () => {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+    try {
+      const resp = await fetch(UPDATE_CHECK_URL, {
+        method: "GET",
+        headers: { Accept: "application/vnd.github+json" },
+        cache: "no-store",
+        credentials: "omit",
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!resp.ok) return getAvailableUpdate();
+      const data = await resp.json();
+      const parsed = parseSemver(typeof data?.tag_name === "string" ? data.tag_name : "");
+      if (!parsed) return getAvailableUpdate();
+      const latestVersion = parsed.join(".");
+      const releaseUrl = sanitizeReleaseUrl(data?.html_url);
+      const changed =
+        latestVersion !== state.latestReleaseVersion ||
+        releaseUrl !== state.latestReleaseUrl;
+      state.latestReleaseVersion = latestVersion;
+      state.latestReleaseUrl = releaseUrl;
+      state.updateCheckAt = Date.now();
+      await chrome.storage.local.set({
+        cthru_update_check: {
+          latestVersion,
+          releaseUrl,
+          checkedAt: state.updateCheckAt,
+        },
+      }).catch(() => {});
+      if (changed) {
+        await broadcastUiState();
+      }
+    } catch {
+      // Offline, rate-limited, or timeout: fail silently without disrupting the user.
+    } finally {
+      if (timer) clearTimeout(timer);
+      updateCheckInFlight = null;
+    }
+    return getAvailableUpdate();
+  })();
+
+  return updateCheckInFlight;
+}
+
 async function buildUiStateSnapshot() {
   await settingsReady;
   const agents = syncAgentsWithColorOverrides();
@@ -625,6 +720,8 @@ async function buildUiStateSnapshot() {
     attachedTabs,
     pendingApprovals: Array.from(state.pendingApprovals.values()).map((p) => p.record),
     auditLog: state.auditLog.slice(-60),
+    extensionVersion: EXTENSION_VERSION,
+    updateAvailable: getAvailableUpdate(),
   };
 }
 
@@ -845,6 +942,9 @@ async function connectToHub({ reconnect = false } = {}) {
       state.wsStatus = "connected";
       state.wsError = "";
       state.allowChat = msg.allow_chat !== false;
+      if (typeof msg.hub_version === "string" && msg.hub_version.trim()) {
+        state.hubVersion = msg.hub_version.trim();
+      }
       if (Array.isArray(msg.agents)) {
         applyAgentsList(msg.agents);
       }
@@ -856,6 +956,7 @@ async function connectToHub({ reconnect = false } = {}) {
       await pushStateToHub();
       addAudit({ agent: "system", tool: "connect", status: "ok", detail: `Connected as ${msg.device_id}` });
       await broadcastUiState();
+      checkForExtensionUpdate().catch(() => {});
     } else if (msg.type === "pong") {
       if (msg.allow_mcp === false) {
         cancelRpcs("MCP control disabled for this device.");
@@ -1767,8 +1868,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
 
       case "ui:get_state":
+        checkForExtensionUpdate().catch(() => {});
         sendResponse({ ok: true, state: await buildUiStateSnapshot() });
         return;
+
+      case "ui:dismiss_update": {
+        const parsed = parseSemver(typeof msg.version === "string" ? msg.version : "");
+        const versionToDismiss = parsed
+          ? parsed.join(".")
+          : getAvailableUpdate()?.version || "";
+        if (versionToDismiss) {
+          state.dismissedUpdateVersion = versionToDismiss;
+          await chrome.storage.local.set({
+            cthru_dismissed_update_version: versionToDismiss,
+          }).catch(() => {});
+        }
+        await broadcastUiState();
+        sendResponse({ ok: true, state: await buildUiStateSnapshot() });
+        return;
+      }
 
       case "ui:save_settings": {
         const next = { ...msg.settings };

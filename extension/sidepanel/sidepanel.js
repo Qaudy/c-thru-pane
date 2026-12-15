@@ -835,6 +835,28 @@ function renderTopBar() {
   }
 }
 
+function renderUpdateBanner() {
+  const banner = $("updateBanner");
+  const textEl = $("updateBannerText");
+  const linkEl = $("updateBannerLink");
+  if (!banner || !textEl || !linkEl) return;
+  const info = currentState?.updateAvailable;
+  if (info && typeof info.version === "string" && info.version) {
+    textEl.textContent = `Update v${info.version} available`;
+    const href =
+      typeof info.releaseUrl === "string" &&
+      info.releaseUrl.startsWith("https://github.com/Qaudy/c-thru-pane/releases")
+        ? info.releaseUrl
+        : "https://github.com/Qaudy/c-thru-pane/releases/latest";
+    linkEl.setAttribute("href", href);
+    banner.dataset.version = info.version;
+    banner.classList.remove("hidden");
+  } else {
+    banner.dataset.version = "";
+    banner.classList.add("hidden");
+  }
+}
+
 function renderErrorBanner() {
   const wsError = currentState?.wsError || "";
   if (wsError !== lastSeenWsError) {
@@ -1737,6 +1759,7 @@ function renderAll({ forceSettings = false } = {}) {
   syncSelectedAgentWithState();
   renderTopBar();
   renderErrorBanner();
+  renderUpdateBanner();
   renderApprovals();
   renderContextBar();
   renderAudit();
@@ -2121,6 +2144,16 @@ $("errorDismissBtn").addEventListener("click", () => {
   localErrorText = "";
   dismissedWsError = currentState?.wsError || "";
   renderErrorBanner();
+});
+
+$("updateDismissBtn")?.addEventListener("click", async () => {
+  const banner = $("updateBanner");
+  const version = banner?.dataset?.version || currentState?.updateAvailable?.version || "";
+  banner?.classList.add("hidden");
+  if (currentState) {
+    currentState = { ...currentState, updateAvailable: null };
+  }
+  await sendBg({ type: "ui:dismiss_update", version });
 });
 
 $("attachTabBtn").addEventListener("click", (e) => {

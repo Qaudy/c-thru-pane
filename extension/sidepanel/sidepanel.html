@@ -31,6 +31,31 @@
       </div>
     </header>
 
+    <!-- Dismissible Update Notice (zero height when up to date or dismissed) -->
+    <div id="updateBanner" class="update-banner hidden" role="status" aria-live="polite">
+      <span class="update-banner-dot" aria-hidden="true"></span>
+      <span id="updateBannerText" class="update-banner-text">Update available</span>
+      <a
+        id="updateBannerLink"
+        class="update-banner-link"
+        href="https://github.com/Qaudy/c-thru-pane/releases/latest"
+        target="_blank"
+        rel="noopener noreferrer"
+      >Download</a>
+      <button
+        id="updateDismissBtn"
+        class="icon-btn icon-btn-sm update-dismiss-btn"
+        type="button"
+        aria-label="Dismiss update notice"
+        title="Dismiss until next version"
+      >
+        <svg class="icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+
     <!-- Dismissible Error Banner (zero height when no error) -->
     <div id="errorToast" class="error-toast hidden" role="alert" aria-live="polite">
       <span id="errorBannerText" class="error-toast-text"></span>
