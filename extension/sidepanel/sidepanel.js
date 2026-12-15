@@ -33,6 +33,7 @@ function formatApprovalVerb(tool) {
 const SHORT_MODE_LABELS = {
   work_strict: "Strict",
   home_balanced: "Balanced",
+  autonomous: "Autonomous",
   read_only: "Read-only",
 };
 
@@ -1634,6 +1635,7 @@ function renderAgentColors() {
 const SAFETY_MODE_DESCS = {
   work_strict: "Prompt every click, type & nav · JS eval off.",
   home_balanced: "Prompt once per site · JS eval & cross-origin ask.",
+  autonomous: "Auto clicks, typing & nav on opted-in tabs · sensitive & JS ask.",
   read_only: "Inspect & read only · clicks & typing blocked.",
 };
 

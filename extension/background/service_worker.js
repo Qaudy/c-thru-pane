@@ -388,23 +388,38 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
   }
 });
 
+async function resolveTargetNormalWindowId() {
+  try {
+    const normalWins = await chrome.windows.getAll({ windowTypes: ["normal"] });
+    const focused = normalWins.find((w) => w.focused);
+    if (focused?.id !== undefined) {
+      lastNormalWindowId = focused.id;
+      return focused.id;
+    }
+    if (lastNormalWindowId !== null && normalWins.some((w) => w.id === lastNormalWindowId)) {
+      return lastNormalWindowId;
+    }
+    if (normalWins[0]?.id !== undefined) {
+      lastNormalWindowId = normalWins[0].id;
+      return normalWins[0].id;
+    }
+  } catch {
+    // fall through
+  }
+  return null;
+}
+
 async function getActiveWebpageTab() {
   const isSelfTab = (t) =>
     typeof t?.url === "string" && t.url.startsWith(chrome.runtime.getURL(""));
-  if (lastNormalWindowId !== null) {
+  const targetWinId = await resolveTargetNormalWindowId();
+  if (targetWinId !== null) {
     try {
-      const [t] = await chrome.tabs.query({ active: true, windowId: lastNormalWindowId });
+      const [t] = await chrome.tabs.query({ active: true, windowId: targetWinId });
       if (t?.id && !isSelfTab(t)) return t;
     } catch {
       lastNormalWindowId = null;
     }
-  }
-  const normalWins = await chrome.windows.getAll({ windowTypes: ["normal"] });
-  const focused = normalWins.find((w) => w.focused) || normalWins[0];
-  if (focused?.id !== undefined) {
-    lastNormalWindowId = focused.id;
-    const [t] = await chrome.tabs.query({ active: true, windowId: focused.id });
-    if (t?.id && !isSelfTab(t)) return t;
   }
   const [fallback] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   return fallback && !isSelfTab(fallback) ? fallback : null;
@@ -1850,12 +1865,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
 
       case "ui:list_window_tabs": {
-        const tabs = await chrome.tabs.query({ currentWindow: true });
+        const targetWinId = await resolveTargetNormalWindowId();
+        const tabs = targetWinId !== null
+          ? await chrome.tabs.query({ windowId: targetWinId })
+          : await chrome.tabs.query({ currentWindow: true });
+        const selfPrefix = chrome.runtime.getURL("");
         const fileAccessAllowed = await canAccessFileUrls();
         const result = [];
         for (const t of tabs) {
           if (!t?.id) continue;
           const url = t.url || "";
+          if (url.startsWith(selfPrefix)) continue;
           const blank = isBlankOrNewTabUrl(url);
           const localFile = isFileUrl(url);
           if (!blank) {

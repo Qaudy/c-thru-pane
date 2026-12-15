@@ -9,6 +9,7 @@ import {
 export const ALLOWED_SAFETY_MODES = new Set([
   "work_strict",
   "home_balanced",
+  "autonomous",
   "read_only",
 ]);
 
@@ -496,6 +497,17 @@ export function evaluateActionPolicy({
       decision: "prompt",
       reason: "Target looks like a password, OTP, or payment field.",
       risk: "high",
+    };
+  }
+
+  // Autonomous mode auto-allows clicks, typing, navigation, and tab creation/closing on
+  // opted-in tabs while preserving pause/kill switch, URL blocklists, sensitive-field/
+  // payment-iframe prompts, and javascript_eval prompts (all enforced above).
+  if (safetyMode === "autonomous") {
+    return {
+      decision: "allow",
+      reason: `Auto-allowed in Autonomous mode on opted-in tab.`,
+      risk: "medium",
     };
   }
 

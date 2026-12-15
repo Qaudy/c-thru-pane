@@ -135,7 +135,8 @@ assert.ok(!scrubUrl("https://spa.example.com/#/cb?id_token=jwt888&tab=1").includ
 }
 
 // 3c. v0.3.4 unknown safetyMode fails closed (never falls through to prompt or allow)
-assert.deepEqual([...ALLOWED_SAFETY_MODES].sort(), ["home_balanced", "read_only", "work_strict"]);
+assert.deepEqual([...ALLOWED_SAFETY_MODES].sort(), ["autonomous", "home_balanced", "read_only", "work_strict"]);
+assert.equal(normalizeSafetyMode("autonomous"), "autonomous");
 assert.equal(normalizeSafetyMode("home_balanced"), "home_balanced");
 assert.equal(normalizeSafetyMode("read_only"), "read_only");
 assert.equal(normalizeSafetyMode("work_strict"), "work_strict");
@@ -1927,6 +1928,123 @@ startxref
   assert.equal(res.ok, true);
   assert.equal(res.repairRequired, true);
   assert.equal(res.state.settings.hasToken, false);
+}
+
+// Autonomous safety mode: auto-allows clicks, typing, forms, and navigation on opted-in tabs
+// while preserving pause/kill switch, URL blocklists, sensitive-target prompts, and javascript_eval prompts.
+{
+  assert.equal(normalizeSafetyMode("autonomous"), "autonomous");
+
+  const base = {
+    safetyMode: "autonomous",
+    paused: false,
+    currentUrl: "https://github.com/Qaudy/c-thru-pane",
+    approvedDomains: new Set(),
+  };
+
+  for (const tool of ["click", "type_text", "form_input", "press_key", "drag", "scroll", "hover", "tabs_close"]) {
+    assert.equal(
+      evaluateActionPolicy({ ...base, tool }).decision,
+      "allow",
+      `autonomous should auto-allow ${tool}`
+    );
+  }
+  // Cross-origin and history navigation are auto-allowed on non-blocked targets
+  assert.equal(
+    evaluateActionPolicy({ ...base, tool: "navigate", targetUrl: "https://example.com/" }).decision,
+    "allow"
+  );
+  assert.equal(
+    evaluateActionPolicy({ ...base, tool: "navigate", targetUrl: "back" }).decision,
+    "allow"
+  );
+  assert.equal(
+    evaluateActionPolicy({ ...base, tool: "tabs_create", targetUrl: "https://example.com/" }).decision,
+    "allow"
+  );
+  assert.equal(
+    evaluateActionPolicy({ ...base, tool: "tabs_create", targetUrl: "about:blank" }).decision,
+    "allow"
+  );
+
+  // Guardrails that MUST remain enforced in autonomous mode:
+  // 1. Sensitive targets (passwords, OTP, payment fields, uninspectable cross-origin iframes) still prompt
+  assert.equal(
+    evaluateActionPolicy({ ...base, tool: "click", isSensitiveTarget: true }).decision,
+    "prompt"
+  );
+  assert.equal(
+    evaluateActionPolicy({ ...base, tool: "type_text", isSensitiveTarget: true }).decision,
+    "prompt"
+  );
+  // 2. javascript_eval still prompts on web pages and stays denied on file://
+  assert.equal(
+    evaluateActionPolicy({ ...base, tool: "javascript_eval" }).decision,
+    "prompt"
+  );
+  assert.equal(
+    evaluateActionPolicy({ ...base, currentUrl: "file:///tmp/report.html", tool: "javascript_eval" }).decision,
+    "deny"
+  );
+  // 3. Hard blocklists (chrome://, password managers, extra blocked domains, file:// nav) stay denied
+  assert.equal(
+    evaluateActionPolicy({ ...base, tool: "navigate", targetUrl: "chrome://settings" }).decision,
+    "deny"
+  );
+  assert.equal(
+    evaluateActionPolicy({ ...base, tool: "navigate", targetUrl: "https://vault.bitwarden.com/" }).decision,
+    "deny"
+  );
+  assert.equal(
+    evaluateActionPolicy({ ...base, tool: "navigate", targetUrl: "https://bank.internal/", extraBlockedDomains: ["bank.internal"] }).decision,
+    "deny"
+  );
+  assert.equal(
+    evaluateActionPolicy({ ...base, tool: "navigate", targetUrl: "file:///etc/passwd" }).decision,
+    "deny"
+  );
+  // 4. Pause / Kill switch still denies immediately
+  assert.equal(
+    evaluateActionPolicy({ ...base, paused: true, tool: "click" }).decision,
+    "deny"
+  );
+}
+
+// Vivaldi detached-panel tab picker: ui:list_window_tabs queries the last normal browser window,
+// not the detached popup window holding sidepanel.html.
+{
+  globalThis.WebSocket = MockSocket;
+  const { api } = mockBrowser({
+    mode: "home_balanced",
+    settings: { hubUrl: "ws://127.0.0.1:8765/ws", deviceId: "vivaldi-box", token: "ctdev_secret_v" },
+  });
+  const normalWinTabs = [
+    { id: 10, windowId: 1, url: "https://github.com/Qaudy/c-thru-pane", title: "C-Thru Repo", active: true, groupId: -1 },
+    { id: 11, windowId: 1, url: "https://example.com/", title: "Example", active: false, groupId: -1 },
+  ];
+  const popupWinTabs = [
+    { id: 99, windowId: 2, url: "chrome-extension://test/sidepanel/sidepanel.html", title: "C-Thru", active: true, groupId: -1 },
+  ];
+  api.windows.getAll = async ({ windowTypes } = {}) => {
+    const wins = [
+      { id: 1, type: "normal", focused: false },
+      { id: 2, type: "popup", focused: true },
+    ];
+    return Array.isArray(windowTypes) ? wins.filter((w) => windowTypes.includes(w.type)) : wins;
+  };
+  api.tabs.query = async (query = {}) => {
+    if (query.windowId === 1) return normalWinTabs;
+    if (query.windowId === 2 || query.currentWindow) return popupWinTabs;
+    return [...normalWinTabs, ...popupWinTabs];
+  };
+
+  await import("../extension/background/service_worker.js?vivaldipicker");
+  const ui = (message) => new Promise((resolve) => {
+    api.runtime.onMessage.emit(message, { id: "test", url: "chrome-extension://test/sidepanel/sidepanel.html" }, resolve);
+  });
+  const res = await ui({ type: "ui:list_window_tabs" });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.tabs.map((t) => t.id), [10, 11]);
 }
 
 for (const path of await readdir(extensionRoot, { recursive: true })) {

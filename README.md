@@ -16,6 +16,10 @@
 
 Run the Hub locally on your laptop or remotely on a Raspberry Pi / VPS over SSH, Tailscale, or any TLS proxy (~35–60 MB RAM, ~0% idle CPU).
 
+<p align="center">
+  <img src="docs/assets/cthru-hero.jpg" alt="C-Thru side panel alongside a dark-mode GitHub tab showing the live orange agent viewport border, top-center working notch with Stop button, gliding Claude cursor, and a navigate approval card" width="100%">
+</p>
+
 ```mermaid
 flowchart LR
   Agents["Agent CLIs & MCP Clients<br/>(Claude · Codex · Antigravity · Hermes)"]
@@ -129,9 +133,10 @@ Every mode hard-blocks browser internals (`chrome://`, `vivaldi://`, `edge://`, 
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Work Strict** *(default)* | Auto | Prompt | Prompt every action | Prompt every action | Disabled | Work machines & sensitive browsers |
 | **Home Balanced** | Auto | Auto | Prompt once per site | Cross-origin prompts | Always prompts | Daily personal browsing |
+| **Autonomous** | Auto | Auto | Auto (opted-in tabs) | Auto (non-blocked) | Always prompts | Hands-free agent runs on trusted tabs |
 | **Read-Only** | Auto | Blocked | Blocked | Blocked | Blocked | Safe inspection & summarization |
 
-Password, payment, OTP fields, and uninspectable cross-origin payment iframes **always** require explicit approval (or are blocked in Work Strict). See [SECURITY.md](SECURITY.md) for the full threat model.
+Password, payment, OTP fields, and uninspectable cross-origin payment iframes **always** require explicit approval (or are blocked in Work Strict), even in Autonomous mode. See [SECURITY.md](SECURITY.md) for the full threat model.
 
 ---
 

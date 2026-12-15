@@ -34,14 +34,21 @@ def test_build_agent_argv_no_shell_or_flag_injection(tmp_path: Path):
     evil_prompt = "Hello $(touch /tmp/pwned); rm -rf / && `id`"
     mcp_cfg = tmp_path / "mcp.json"
 
-    for agent in ("claude", "antigravity", "codex"):
+    # Antigravity currently passes the prompt as an argv list item (never a shell string)
+    agy_argv = build_agent_argv("antigravity", "/bin/antigravity", evil_prompt, mcp_config_path=mcp_cfg)
+    assert isinstance(agy_argv, list)
+    assert agy_argv[0] == "/bin/antigravity"
+    assert evil_prompt in agy_argv
+    assert uses_stdin_prompt("antigravity") is False
+
+    # Claude, Codex, and Hermes never put the prompt on argv; they read it from stdin
+    for agent in ("claude", "codex", "hermes"):
         argv = build_agent_argv(agent, f"/bin/{agent}", evil_prompt, mcp_config_path=mcp_cfg)
         assert isinstance(argv, list)
         assert argv[0] == f"/bin/{agent}"
-        assert evil_prompt in argv
-        assert uses_stdin_prompt(agent) is False
+        assert evil_prompt not in argv
+        assert uses_stdin_prompt(agent) is True
 
-    # Hermes never puts the prompt on argv; it uses --oneshot --query-file - over stdin
     hermes_argv = build_agent_argv("hermes", "/bin/hermes", evil_prompt, mcp_config_path=mcp_cfg)
     assert hermes_argv == [
         "/bin/hermes",
@@ -54,8 +61,6 @@ def test_build_agent_argv_no_shell_or_flag_injection(tmp_path: Path):
         "--query-file",
         "-",
     ]
-    assert evil_prompt not in hermes_argv
-    assert uses_stdin_prompt("hermes") is True
 
     # Valid resume flags + strict MCP config & allowedTools for Claude
     claude_resume = build_agent_argv(
@@ -84,12 +89,9 @@ def test_build_agent_argv_no_shell_or_flag_injection(tmp_path: Path):
     codex_resume = build_agent_argv(
         "codex", "/bin/codex", "next", mcp_config_path=mcp_cfg, session_id="thr_7"
     )
-    assert codex_resume[:5] == ["/bin/codex", "exec", "resume", "thr_7", "--json"]
-    assert "--" in codex_resume
-    # Hub workspaces are not git repos; codex refuses to run there without this flag.
-    assert "--skip-git-repo-check" in codex_resume[: codex_resume.index("--")]
+    assert codex_resume == ["/bin/codex", "exec", "resume", "thr_7", "--json", "--skip-git-repo-check", "-"]
     codex_new = build_agent_argv("codex", "/bin/codex", "hi")
-    assert codex_new == ["/bin/codex", "exec", "--json", "--skip-git-repo-check", "--", "hi"]
+    assert codex_new == ["/bin/codex", "exec", "--json", "--skip-git-repo-check", "-"]
 
     # Hermes profile argv builds `hermes -p <profile> chat --format stream-json --source cli --oneshot --resume <sid> --query-file -`
     ivy_argv = build_agent_argv(
@@ -699,7 +701,8 @@ async def test_chat_runner_spawns_cmd_shim_via_comspec_on_windows(tmp_path, monk
         })
     argv = spawn.call_args.args
     assert list(argv[:6]) == [r"C:\Windows\system32\cmd.exe", "/d", "/v:off", "/s", "/c", r"C:\npm\codex.cmd"]
-    assert argv[6:10] == ("exec", "--json", "--skip-git-repo-check", "--")
+    assert argv[6:] == ("exec", "--json", "--skip-git-repo-check", "-")
+    assert spawn.call_args.kwargs["stdin"] == asyncio.subprocess.PIPE
     assert "shell" not in spawn.call_args.kwargs
     assert ws.sent[-1]["event"] == "error"
 
@@ -1194,3 +1197,43 @@ async def test_chat_runner_persists_session_id_across_hub_restart(tmp_path: Path
     store2.revoke_device("home-chrome")
     runner4 = AgentChatRunner(ConfigStore(tmp_path / "cfg"))
     assert runner4._get_session("home-chrome", "codex") is None
+
+
+@pytest.mark.parametrize("agent_id", ["claude", "codex"])
+async def test_claude_and_codex_deliver_large_multiline_prompt_via_stdin(tmp_path: Path, agent_id: str):
+    """Claude and Codex receive prompts over stdin (never argv), handling >16 KB multiline payloads."""
+    script = tmp_path / f"mock_{agent_id}_stdin.py"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "stdin_text = sys.stdin.read()\n"
+        "argv_joined = ' '.join(sys.argv[1:])\n"
+        "assert 'SECRET_SENTINEL_LINE' in stdin_text, 'prompt missing from stdin'\n"
+        "assert 'SECRET_SENTINEL_LINE' not in argv_joined, 'prompt leaked into argv'\n"
+        "assert len(stdin_text) > 16000, f'expected large prompt, got {len(stdin_text)}'\n"
+        "if 'codex' in os.path.basename(sys.argv[0]):\n"
+        "    assert sys.argv[-1] == '-', f'expected trailing - for codex stdin, got {sys.argv}'\n"
+        "    print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': f'ok:{len(stdin_text)}'}}), flush=True)\n"
+        "else:\n"
+        "    print(json.dumps({'type': 'result', 'result': f'ok:{len(stdin_text)}'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+
+    store = ConfigStore(tmp_path / "cfg")
+    store.pair_device("dev1")
+    runner = AgentChatRunner(store)
+    ws = _FakeWS()
+    big_message = "SECRET_SENTINEL_LINE\n" + ("x" * 16500)
+
+    with patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=str(script)):
+        await runner.handle_chat_send("dev1", ws, {
+            "request_id": "req_stdin",
+            "agent_id": agent_id,
+            "message": big_message,
+        })
+
+    assert ws.sent[-1]["event"] == "done", ws.sent
+    deltas = "".join(ev.get("text", "") for ev in ws.sent if ev.get("event") == "delta")
+    assert deltas.startswith("ok:")
+

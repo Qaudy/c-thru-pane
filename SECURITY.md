@@ -26,7 +26,7 @@ All Hub config files live under `~/.cthru` (`0700` directory, `0600` files; lega
 
 ## 3. Subprocess & CLI Safety
 
-- Side-panel chat adapters launch allowlisted CLIs (`agy`, `claude`, `codex`, `hermes`) via `create_subprocess_exec` (never shell strings).
+- Side-panel chat adapters launch allowlisted CLIs (`agy`, `claude`, `codex`, `hermes`) via `create_subprocess_exec` (never shell strings). Claude, Codex, and Hermes receive prompts over `stdin` rather than command-line arguments, keeping prompts out of process lists and avoiding OS argument-length limits.
 - Session IDs, model names, device IDs, and Hermes profile names pass strict regex validators to prevent flag injection.
 - Claude side-panel turns receive a transient `0600` `O_NOFOLLOW` scoped MCP config outside the agent workspace, revoked immediately when the turn finishes or cancels.
 

@@ -244,6 +244,11 @@ export const SAFETY_MODES = {
     label: "Home Balanced",
     description: "Reads & scrolls auto; prompt once per domain; JS eval & cross-origin always prompt.",
   },
+  autonomous: {
+    id: "autonomous",
+    label: "Autonomous",
+    description: "Auto-allows clicks, typing & nav on opted-in tabs; sensitive fields, JS eval & blocklists stay protected.",
+  },
   read_only: {
     id: "read_only",
     label: "Read-Only",

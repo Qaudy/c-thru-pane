@@ -60,7 +60,7 @@ BINARY_NAMES: dict[str, str] = dict(ADAPTER_BINARIES)
 
 def uses_stdin_prompt(adapter: str) -> bool:
     """True when the CLI adapter reads the prompt from stdin rather than argv."""
-    return adapter.strip().lower() == "hermes"
+    return adapter.strip().lower() in ("claude", "codex", "hermes")
 
 
 def _read_dotenv_key(env_path: Path, key: str) -> str | None:
@@ -320,7 +320,6 @@ def build_agent_argv(
         argv = [
             binary,
             "-p",
-            prompt,
             "--output-format",
             "stream-json",
             "--verbose",
@@ -346,9 +345,11 @@ def build_agent_argv(
     if eff_adapter == "codex":
         model_flags = ["--model", safe_model] if safe_model else []
         # Hub workspaces are not git repos; without this codex refuses to start.
+        # Pass `-` so codex reads the prompt from stdin (avoids Windows ~8 KB .cmd
+        # arg limits, Linux E2BIG on long pastes, and exposing prompts in argv).
         if safe_sid:
-            return [binary, "exec", *model_flags, "resume", safe_sid, "--json", "--skip-git-repo-check", "--", prompt]
-        return [binary, "exec", *model_flags, "--json", "--skip-git-repo-check", "--", prompt]
+            return [binary, "exec", *model_flags, "resume", safe_sid, "--json", "--skip-git-repo-check", "-"]
+        return [binary, "exec", *model_flags, "--json", "--skip-git-repo-check", "-"]
 
     if eff_adapter == "hermes":
         argv = [binary]
