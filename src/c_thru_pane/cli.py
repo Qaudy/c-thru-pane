@@ -608,6 +608,7 @@ def _launch_windows_self_update(uv_bin: str, repo_url: str, *, no_restart: bool 
             "    Stop-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\\' -ErrorAction SilentlyContinue",
             "  }",
             "} catch {}",
+            "Get-Process | Where-Object { $_.Path -like '*c-thru-pane*' } | Stop-Process -Force -ErrorAction SilentlyContinue",
             "Get-Process cthru -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue",
             "Start-Sleep -Milliseconds 300",
             "Write-Host 'Updating C-Thru Hub via uv...'",
