@@ -27,7 +27,7 @@ WorkingDirectory=%h/c-thru-pane
 ExecStart=%h/.local/bin/uv run cthru serve
 Restart=on-failure
 RestartSec=3
-MemoryMax=180M
+MemoryMax=2G
 NoNewPrivileges=true
 PrivateTmp=true
 

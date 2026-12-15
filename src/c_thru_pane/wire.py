@@ -33,9 +33,11 @@ class WireResult:
 
 def resolve_cthru_command() -> str:
     """Resolve the best executable path for `cthru` (works inside uv venvs even if not on PATH)."""
-    venv_sibling = Path(sys.executable).parent / "cthru"
-    if venv_sibling.exists() and os.access(venv_sibling, os.X_OK):
-        return str(venv_sibling)
+    names = ("cthru.exe", "cthru") if os.name == "nt" else ("cthru",)
+    for name in names:
+        venv_sibling = Path(sys.executable).parent / name
+        if venv_sibling.exists() and os.access(venv_sibling, os.X_OK):
+            return str(venv_sibling)
     on_path = shutil.which("cthru")
     if on_path:
         return on_path

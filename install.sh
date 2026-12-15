@@ -5,6 +5,11 @@ set -eu
 
 REPO_URL="${CTHRU_REPO_URL:-git+https://github.com/Qaudy/c-thru-pane.git}"
 
+if ! command -v git >/dev/null 2>&1; then
+  echo "Error: git is required to install C-Thru. Install Git first: https://git-scm.com/install/" >&2
+  exit 1
+fi
+
 if ! command -v uv >/dev/null 2>&1; then
   if [ -x "$HOME/.local/bin/uv" ]; then
     export PATH="$HOME/.local/bin:$PATH"
@@ -20,12 +25,6 @@ fi
 echo "Installing C-Thru (cthru)..."
 uv tool install --upgrade --from "$REPO_URL" c-thru-pane
 uv tool update-shell >/dev/null 2>&1 || true
-
-# Create ~/.cthru home directory (0700) for new installs unless legacy ~/.config/c-thru-pane exists
-if [ ! -d "$HOME/.config/c-thru-pane" ] && [ ! -e "$HOME/.cthru" ]; then
-  mkdir -p "$HOME/.cthru"
-  chmod 700 "$HOME/.cthru" 2>/dev/null || true
-fi
 
 export PATH="$HOME/.local/bin:$PATH"
 

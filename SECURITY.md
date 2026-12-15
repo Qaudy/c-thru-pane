@@ -1,49 +1,45 @@
-# Security Architecture — C-Thru Pane
+# Security Architecture & Threat Model
 
-C-Thru Pane gives AI agents running on your Raspberry Pi controlled access to live browsers (Chrome, Vivaldi, Brave, Edge) on your home and work machines. Because browsers hold authenticated sessions and load untrusted web content, **security is enforced at every layer**—never relying solely on LLM prompts.
+C-Thru Pane gives AI agents running on your Hub host (laptop, desktop, Raspberry Pi, or VPS) controlled access to live signed-in browsers (Chrome, Vivaldi, Brave, Edge, and Arc). Because the browser holds banking, email, and work sessions, C-Thru is designed **zero-trust by default**.
 
----
+## 1. Network & Transport Boundaries
 
-## 1. Network & Transport Isolation
-
-| Surface | Bind Address | Exposure | Authentication |
+| Interface | Bind / Exposure | Authentication | Guardrails |
 | :--- | :--- | :--- | :--- |
-| **Extension WS Gateway (`/ws`)** | `127.0.0.1:8765` | Fronted via `tailscale serve` (private tailnet + automatic TLS `wss://`) | Per-device 256-bit Bearer token sent in the **first WebSocket auth frame** (never in URL query params) |
-| **Local Agent MCP Server (`/mcp`)** | `127.0.0.1:8766` | **Strictly localhost-only** (never exposed via Tailscale Serve) | Ephemeral device-locked session token (`cts_`), per-agent bound 256-bit token (`ctmcp_`, `agent_tokens/<agent>.token`, `0600`), or legacy global `mcp.token` (disable via `--strict-agent-tokens`) + strict `Host` allowlist + rejection of `Origin`/`Referer`/`Sec-Fetch-Site` headers. Local `/internal/*` CLI admin routes use a separate `admin.token` (`ctadm_`, `0600`). |
+| **Extension WebSocket (`/ws`)** | `127.0.0.1:8765` (exposed remotely only via Tailscale Serve, SSH tunnel, or TLS reverse proxy) | 256-bit per-device token (`ctdev_...`) sent in the **first WS JSON frame** (never in query strings) | Rejects query-string tokens (`400`), rejects web `Origin` headers (`403`), enforces `wss://` for non-loopback URLs, validates `protocol_version`, per-IP auth lockout (`429`) |
+| **Companion WebSocket (`/companion`)** | `127.0.0.1:8765` (same transport as `/ws`) | 256-bit wake-only token (`ctc_...`) sent in the first WS JSON frame | `ctc_` tokens are rejected on `/ws` and `/mcp`. Hub can only send `{"type": "wake", "browser": "<allowlisted-id>"}`—never a command line, binary path, URL, or flags. Rate-limited and deduplicated on both Hub and desktop. |
+| **Local MCP Server (`/mcp`)** | `127.0.0.1:8766` **strictly local** (never exposed remotely) | Per-agent bound token (`ctmcp_...`) or ephemeral turn-scoped token (`cts_...`) **enforced by default** (`--allow-legacy-shared-token` for legacy migration) | DNS-rebinding `Host` allowlist (`127.0.0.1`/`localhost`/`[::1]`), strict `Origin`/`Sec-Fetch-Site`/`Referer` checks, per-agent session isolation, 25 actions/min soft per-agent limit |
+| **Internal Admin (`/internal/*`)** | `127.0.0.1:8766` **strictly local** | Dedicated `admin.token` (`ctadm_...`) | Never accepts MCP, device, or companion tokens |
 
-- **No plaintext remote WS:** The Chrome extension refuses `ws://` for any non-localhost address; remote hubs MUST use `wss://`.
-- **Token storage:** Mode-`0600` `state.json` stores SHA-256 digests for device, per-agent MCP, global MCP, and admin tokens. Plaintext local tokens live in mode-`0600` files (`agent_tokens/<agent>.token`, `mcp.token`, `admin.token`) inside the mode-`0700` state directory (`~/.cthru/`, with automatic legacy fallback to `~/.config/c-thru-pane/`). Per-agent tokens cryptographically bind requests to a single normalized `agent_id` (conflicting `?agent=` or `X-Agent-Name` claims return `403` and are audited; manage via `cthru mcp-token <agent> [--rotate | --revoke]`). Device bearer tokens are displayed once at pairing time. The Pi verifies tokens with constant-time comparison (`hmac.compare_digest`).
-- **Brute-force rate limiting:** Repeated failed WebSocket auth attempts trigger per-peer exponential cooldowns.
-- **Live revocation:** The running hub's admin endpoint immediately disconnects a revoked device. The gateway also checks disk state before admitting new chat turns and sweeps live connections every five seconds to detect revocation or re-pairing even when the browser sends no pings.
+All Hub config files live under `~/.cthru` (`0700` directory, `0600` files; legacy `~/.config/c-thru-pane` installs remain supported). Token hashes use SHA-256 with constant-time comparison (`hmac.compare_digest`). If `state.json` becomes unreadable or corrupted on disk, auth and dispatch fail closed until fixed.
 
----
+## 2. Browser Isolation & Safety Controls
 
-## 2. Zero-Trust Enforcement Inside Chrome
+- **Strict Per-Agent Tab Opt-In:** Agents can only see and act on tabs explicitly admitted to that agent (`+ Attach tab` or approved `tabs_create`). Unattached tabs and unapproved `window.open` / `target="_blank"` child tabs are invisible to agents. Detach revokes access *before* calling `chrome.tabs.ungroup()`.
+- **No Focus Stealing:** All agent actions run over background CDP (`chrome.debugger`) without activating tabs or focusing windows.
+- **Hard-Blocked URLs & Local `file://` Rules:** Browser internals (`chrome://`, `vivaldi://`, `edge://`, `brave://`, `chrome-extension://`) and password managers are always blocked. Users may manually attach local `file://` tabs/PDFs for reading, while agent-initiated `navigate`, `tabs_create`, and `javascript_eval` remain hard-blocked on `file://`.
+- **Hardened PDF Extraction:** PDF fetches use `redirect: "error"`, verify final URL parity, fail closed on unreadable streams, and enforce a 25 MiB streaming byte cap.
+- **Sensitive Inputs & Embedded Payment Frames:** Password, payment, and OTP inputs—and uninspectable cross-origin iframes (e.g. embedded Stripe card forms)—always require explicit user approval (or are blocked in Work Strict), regardless of session-approved domains.
+- **Fail-Closed Screenshot Redaction:** Screenshots black out password/payment inputs and cross-origin iframes; if redaction geometry cannot be computed, the screenshot fails closed.
+- **Untrusted-Content Framing:** All browser-dispatched tool results are wrapped in randomized nonce frames (`[BEGIN UNTRUSTED BROWSER DATA ...]`) to defend against prompt injection. Only Hub-local structured tools (`browsers_list`, `browser_wake`, `chat_post`) return raw JSON.
+- **Emergency Controls:** One-click Kill/Pause switch cancels active agent chats and browser actions, clears session approvals, and detaches CDP; 30 actions/min extension circuit breaker auto-pauses on runaway loops.
 
-Even if an agent on the Pi is prompt-injected or compromised, **the Chrome extension itself is the ultimate policy enforcement point**:
+## 3. Subprocess & CLI Safety
 
-1. **Explicit Tab Opt-In Boundary:**
-   - Each agent (`antigravity`, `codex`, `claude`, `hermes`) is confined to its own color-coded Chrome Tab Group.
-   - An agent can only list, read, or interact with tabs it created inside its group or tabs you explicitly attached (`+ Attach This Tab` or dragged into the group). All other open tabs are invisible and rejected by `tabId`.
-2. **Hard-Blocked Origins & Schemes:**
-   - Never allowed (cannot be overridden by agents): `chrome://`, `chrome-extension://`, `edge://`, `about:`, `view-source:`, `devtools://`, Chrome Web Store, and a configurable sensitive domain blocklist (defaulting to major password managers & auth vaults).
-   - **Local `file://` tabs:** Agent-initiated `navigate("file://...")` and `tabs_create("file://...")` are **always hard-blocked** in both Hub and extension, and `javascript_eval` is disabled on `file://` tabs. A user can explicitly attach an already-open local file tab (e.g., a local PDF) if they enable Chrome's **"Allow access to file URLs"** toggle in `chrome://extensions`; the agent is pinned strictly to that exact file URL (`origin === "null"`).
-3. **Tiered Action Permissions + Home/Work Presets:**
-   - **Work Strict (default for new devices):** Read-only actions auto-run on opted-in tabs; every click, keystroke, form edit, navigation, or tab creation prompts with an inline **Allow Once / Allow Domain (Session) / Deny** card; `javascript_eval` is **hard-disabled**.
-   - **Home Balanced:** Reads/scrolls auto-run; interactive actions prompt once per domain per session; `javascript_eval` and cross-origin navigation always prompt with full preview.
-   - **Read-Only:** Blocks all mutating actions regardless of prompts.
-4. **Sensitive Data Redaction Before Leaving Chrome:**
-   - Password fields (`type="password"`, credit card / OTP `autocomplete` fields) have their values **masked** (`[REDACTED]`) before leaving the browser and trigger a high-risk warning if targeted for input.
-   - `read_network_requests` automatically scrubs `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `Proxy-Authorization`, `X-Auth-Token`, and `X-Csrf-Token` headers inside Chrome before transmission.
-5. **Runaway Circuit Breaker & Instant Kill Switch:**
-   - Per-agent rate limit (default 30 mutating actions/minute) automatically pauses runaway loops.
-   - The persistent **Kill / Pause** switch in the Side Panel and the floating **Pause** pill on the active tab immediately cancel in-flight actions and detach `chrome.debugger`.
+- Side-panel chat adapters launch allowlisted CLIs (`agy`, `claude`, `codex`, `hermes`) via `create_subprocess_exec` (never shell strings).
+- Session IDs, model names, device IDs, and Hermes profile names pass strict regex validators to prevent flag injection.
+- Claude side-panel turns receive a transient `0600` `O_NOFOLLOW` scoped MCP config outside the agent workspace, revoked immediately when the turn finishes or cancels.
 
----
+## 4. Trust Boundaries & Out of Scope
 
-## 3. Prompt-Injection & Extension Hygiene
+- **Same-OS-user compromise:** Any process running as your local OS user on the Hub machine can read `0600` files in `~/.cthru`. C-Thru protects your browser from prompt injections and cross-agent tab leakage at the protocol boundary, not from a compromised host OS account.
+- **User-approved actions:** Actions explicitly approved by the user on an opted-in tab are expected behavior.
 
-- **Untrusted Data Framing:** Every webpage output returned via MCP (`read_page`, `get_page_text`, `tabs_context`, `navigate`, `click`, `screenshot` metadata, `read_console_messages`, `read_network_requests`, `javascript_eval`) is wrapped in per-call random-nonce untrusted-content delimiters, with query and fragment secrets (`?code=`, `#access_token=`) scrubbed. Browser error details use the same delimiters in a separate content block from the hub's error summary.
-- **Live TOCTOU Re-Validation & Persistent Kill Switch:** The extension re-checks tab opt-in, URL blocklists, and origin consistency inside the per-tab execution queue right before running each action, and persists the Kill Switch (`cthru_paused`) across service-worker and browser restarts.
-- **Closed Shadow DOM Overlay & Known Browser Limits:** The live visual cursor, glow border, and floating Pause pill live inside a `mode: 'closed'` Shadow DOM with `e.isTrusted` checks. Note that in Chromium, untrusted page JS in the main world can still remove/hide DOM host nodes or trigger `window.open()` into an existing Chrome Tab Group—so explicit approval prompts and the Side Panel's persistent Kill Switch remain the primary security boundary.
-- **Safe Subprocess Execution for Side-Panel Chat:** Agent CLIs are invoked via `asyncio.create_subprocess_exec` (`shell=False`) with allowlisted binaries, validated session IDs, process-group `SIGTERM -> SIGKILL` cleanup, and dedicated `0700` session working directories. Claude side-panel turns run with `--strict-mcp-config` and an ephemeral device-locked `cts_` token; `cthru stdio` also honors `CTHRU_SCOPED_TOKEN`. (For Codex, Antigravity, and Hermes direct-HTTP global configs, configure them via `cthru stdio` if you want per-chat device locking.)
+## 5. Supported Versions & Reporting a Vulnerability
+
+| Version | Supported |
+| :--- | :--- |
+| `0.5.x` | Yes |
+| `< 0.5.0` | Upgrade to latest |
+
+To report a security vulnerability privately, please use **GitHub Security Advisories** (`Security` → `Advisories` → `New draft security advisory` on [Qaudy/c-thru-pane](https://github.com/Qaudy/c-thru-pane/security/advisories)) rather than opening a public issue. Include reproduction steps and affected versions.

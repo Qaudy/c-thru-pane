@@ -496,7 +496,7 @@ async def _terminate_process_group(proc: asyncio.subprocess.Process, grace: floa
     if hasattr(os, "killpg"):
         try:
             os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         else:
             # The group can outlive its leader, even after both output pipes close.
@@ -506,12 +506,12 @@ async def _terminate_process_group(proc: asyncio.subprocess.Process, grace: floa
                 await asyncio.sleep(0.05)
                 try:
                     os.killpg(proc.pid, 0)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     break
             else:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
     elif proc.returncode is None:
         killed_tree = False

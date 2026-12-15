@@ -47,10 +47,11 @@ async def run_stdio_bridge(
 
     session_id: str | None = None
     last_init_params: dict = {"protocolVersion": "2025-03-26", "clientInfo": {"name": clean_agent}}
-    reader = asyncio.StreamReader(limit=STDIO_LINE_LIMIT)
-    protocol = asyncio.StreamReaderProtocol(reader)
-    loop = asyncio.get_running_loop()
-    await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+
+    def _read_stdin_line() -> bytes:
+        # Reading via sys.stdin.buffer.readline inside asyncio.to_thread works reliably
+        # on Windows pipes as well as POSIX (where loop.connect_read_pipe fails on Windows).
+        return sys.stdin.buffer.readline(STDIO_LINE_LIMIT + 1)
 
     # trust_env=False ensures HTTP_PROXY never intercepts localhost 127.0.0.1
     async with aiohttp.ClientSession(
@@ -59,19 +60,23 @@ async def run_stdio_bridge(
     ) as http:
         try:
             while True:
-                try:
-                    raw_line = await reader.readline()
-                except ValueError as exc:
+                raw_line = await asyncio.to_thread(_read_stdin_line)
+                if not raw_line:
+                    break
+                if len(raw_line) > STDIO_LINE_LIMIT and not raw_line.endswith(b"\n"):
+                    # Drain the remainder of the oversized line cleanly
+                    while True:
+                        chunk = await asyncio.to_thread(_read_stdin_line)
+                        if not chunk or chunk.endswith(b"\n"):
+                            break
                     err = {
                         "jsonrpc": "2.0",
                         "id": None,
-                        "error": {"code": -32700, "message": f"Input line exceeds limit: {exc}"},
+                        "error": {"code": -32700, "message": f"Input line exceeds {STDIO_LINE_LIMIT} byte limit"},
                     }
                     sys.stdout.write(json.dumps(err) + "\n")
                     sys.stdout.flush()
                     continue
-                if not raw_line:
-                    break
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue

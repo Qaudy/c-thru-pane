@@ -79,6 +79,7 @@ const rateLimiter = new ExtensionRateLimiter(30);
 const chatPostRateLimiter = new ExtensionRateLimiter(10);
 const activeRpcs = new Set();
 let pickerActiveTabId = null;
+let pickerActiveAgentId = null;
 const activeApprovalNotifications = new Set();
 const reopenedInPanelNotifications = new Set();
 
@@ -841,10 +842,15 @@ async function connectToHub({ reconnect = false } = {}) {
       addAudit({ agent: "system", tool: "connect", status: "ok", detail: `Connected as ${msg.device_id}` });
       await broadcastUiState();
     } else if (msg.type === "pong") {
+      if (msg.allow_mcp === false) {
+        cancelRpcs("MCP control disabled for this device.");
+      }
       if (typeof msg.allow_chat === "boolean" && state.allowChat !== msg.allow_chat) {
         state.allowChat = msg.allow_chat;
         await broadcastUiState();
       }
+    } else if (msg.type === "cancel_all_rpcs") {
+      cancelRpcs(msg.reason || "Action cancelled by Hub.");
     } else if (msg.type === "chat_history_sync") {
       applyHubChatHistory(msg.history, msg.scope);
       await broadcastUiState();
@@ -978,6 +984,19 @@ async function setPaused(nextPaused, reason = "User toggled Kill/Pause switch") 
   const stored = chrome.storage.local.set({ cthru_paused: state.paused });
   if (state.paused) {
     pickerActiveTabId = null;
+    pickerActiveAgentId = null;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      for (const [aid, reqId] of activeChatRequests.entries()) {
+        ws.send(
+          JSON.stringify({
+            type: "chat_cancel",
+            agent_id: aid,
+            request_id: reqId,
+            session_id: reqId,
+          })
+        );
+      }
+    }
     activeChatAgents.clear();
     activeChatRequests.clear();
     clearAllActiveOverlays("clear");
@@ -1437,7 +1456,7 @@ async function handleRpcRequest(msg, originSocket) {
       paused: state.paused,
       currentUrl: url,
       targetUrl: tool === "navigate" ? params.url : undefined,
-      isSensitiveTarget: probe.sensitive,
+      isSensitiveTarget: Boolean(probe?.sensitive || probe?.status === "unknown"),
       approvedDomains: state.approvedDomains,
       extraBlockedDomains: state.settings.blockedDomains,
     });
@@ -1527,7 +1546,7 @@ async function handleRpcRequest(msg, originSocket) {
         throw new Error(outcome.reason || "Action denied by user.");
       }
       rpc.check();
-      userApprovedSensitive = Boolean(probe.sensitive);
+      userApprovedSensitive = Boolean(probe?.sensitive || probe?.status === "unknown");
       if (outcome.allowDomain && domain && !probe.sensitive && probe.status !== "unknown" &&
           safetyMode === "home_balanced" && !["javascript_eval", "navigate", "tabs_close"].includes(tool)) {
         allowDomain = domain;
@@ -1545,7 +1564,7 @@ async function handleRpcRequest(msg, originSocket) {
         const livePolicy = evaluate(freshUrl, liveProbe);
         if (livePolicy.decision === "deny") throw new Error(livePolicy.reason);
         if ((livePolicy.decision === "prompt" && policy.decision !== "prompt") ||
-            (liveProbe.sensitive && !userApprovedSensitive)) {
+            ((liveProbe.sensitive || liveProbe.status === "unknown") && !userApprovedSensitive)) {
           throw new Error("Authorization changed before execution. Retry for approval.");
         }
         if (allowDomain && liveProbe.status !== "unknown" && !liveProbe.sensitive) {
@@ -2061,6 +2080,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             });
           }
           pickerActiveTabId = active.id;
+          pickerActiveAgentId = pickerAgentId;
           sendResponse({ ok: true });
         } catch {
           sendResponse({
@@ -2076,14 +2096,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, error: "Element picker is not active for this tab." });
           return;
         }
-        pickerActiveTabId = null;
-        broadcastUi({
-          type: "ui:element_picked",
-          tabId: sender.tab?.id,
-          tabTitle: sender.tab?.title || "",
-          tabUrl: scrubUrl(sender.tab?.url || ""),
-          element: msg.element,
-        });
+        {
+          const pickedForAgent = pickerActiveAgentId;
+          pickerActiveTabId = null;
+          pickerActiveAgentId = null;
+          broadcastUi({
+            type: "ui:element_picked",
+            agentId: pickedForAgent,
+            tabId: sender.tab?.id,
+            tabTitle: sender.tab?.title || "",
+            tabUrl: scrubUrl(sender.tab?.url || ""),
+            element: msg.element,
+          });
+        }
         sendResponse({ ok: true });
         return;
 
@@ -2132,11 +2157,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         activeChatAgents.add(chatAgentId);
         activeChatRequests.set(chatAgentId, msg.requestId);
         const bgHist = getBgChatHistory(chatAgentId);
-        const pickedSummary = msg.pickedElement?.element
+        const attachedTabs = await tabGroups.getAgentTabs(
+          chatAgentId,
+          state.settings.blockedDomains,
+          chatAgentMeta
+        );
+        let safePicked = msg.pickedElement || null;
+        if (safePicked) {
+          const pickedAgent = typeof safePicked.agentId === "string"
+            ? safePicked.agentId.trim().toLowerCase()
+            : "";
+          if (pickedAgent && pickedAgent !== chatAgentId) {
+            safePicked = null;
+          } else if (Number.isInteger(Number(safePicked.tabId))) {
+            const liveTab = await chrome.tabs.get(Number(safePicked.tabId)).catch(() => null);
+            const liveOwner = liveTab ? await tabGroups.getTabOwner(liveTab) : null;
+            if (!liveTab || (liveOwner && liveOwner !== chatAgentId)) {
+              safePicked = null;
+            }
+          }
+        }
+        const pickedSummary = safePicked?.element
           ? {
-              tag: String(msg.pickedElement.element.tag || "").slice(0, 32),
+              tag: String(safePicked.element.tag || "").slice(0, 32),
               label: String(
-                msg.pickedElement.element.text || msg.pickedElement.element.ref || ""
+                safePicked.element.text || safePicked.element.ref || ""
               ).slice(0, 120),
             }
           : null;
@@ -2160,12 +2205,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             agent_id: chatAgentId,
             message: msg.message,
             ...(rawModel ? { model: rawModel.slice(0, 128) } : {}),
-            attached_tabs: await tabGroups.getAgentTabs(
-              chatAgentId,
-              state.settings.blockedDomains,
-              chatAgentMeta
-            ),
-            picked_element: msg.pickedElement || null,
+            attached_tabs: attachedTabs,
+            picked_element: safePicked,
           })
         );
         sendResponse({ ok: true });

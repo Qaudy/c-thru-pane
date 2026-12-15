@@ -243,7 +243,18 @@ class BridgeHub:
             if hook is not None:
                 hook()
         if prev_mcp and not disk_rec.allow_mcp:
-            self._fail_rpcs_for_socket(conn.ws, f"MCP control disabled for device '{device_id}'")
+            reason = f"MCP control disabled for device '{device_id}'"
+            self._fail_rpcs_for_socket(conn.ws, reason)
+            if not conn.ws.closed:
+                async def _notify_cancel_rpcs(target_ws: web.WebSocketResponse, msg: str) -> None:
+                    try:
+                        await target_ws.send_json({"type": "cancel_all_rpcs", "reason": msg})
+                    except Exception:
+                        pass
+
+                t = asyncio.create_task(_notify_cancel_rpcs(conn.ws, reason))
+                self._bg_tasks.add(t)
+                t.add_done_callback(self._bg_tasks.discard)
         return True
 
     async def sweep_live_devices(self) -> None:

@@ -684,6 +684,9 @@ function toggleAgentPopover() {
 }
 
 function selectAgent(agentId) {
+  if (selectedAgent !== agentId) {
+    pickedElement = null;
+  }
   selectedAgent = agentId;
   userScrolledUp = false;
   chrome.storage.local.set({ cthru_selected_agent: selectedAgent }).catch(() => {});

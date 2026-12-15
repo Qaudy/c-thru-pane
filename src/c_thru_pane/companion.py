@@ -196,6 +196,12 @@ async def run_companion(settings: CompanionSettings):
                                         "mode": settings.mode, "platform": platform.system()})
                     reply = await ws.receive_json(timeout=10)
                     if not isinstance(reply, dict) or reply.get("type") != "auth_ok":
+                        if isinstance(reply, dict) and reply.get("type") == "auth_error":
+                            logger.error(
+                                "Companion authentication rejected (%s); stopping retries.",
+                                reply.get("error") or "revoked/invalid token",
+                            )
+                            return
                         raise ValueError("Authentication rejected")
                     delay = 1
                     await _serve_wakes(ws, launcher)
