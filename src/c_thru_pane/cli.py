@@ -609,6 +609,15 @@ def _cmd_update(args: argparse.Namespace) -> int:
             print(f"  {' '.join(cmd)}")
         return 0
 
+    if sys.platform == "win32" and not use_git_mode:
+        print(
+            "On Windows, cthru.exe cannot overwrite itself while running (Windows locks the open executable).\n"
+            "Stop any running `cthru serve`, then run directly in PowerShell:\n\n"
+            f'  uv tool install --force --upgrade --from "{repo_url}" c-thru-pane\n',
+            file=sys.stderr,
+        )
+        return 1
+
     old_head = _git_rev_head(git_bin, project_root) if (use_git_mode and git_bin and project_root) else None
     old_ext_ver = __extension_version__
 

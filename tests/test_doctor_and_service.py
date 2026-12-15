@@ -403,3 +403,19 @@ def test_update_only_shows_extension_reload_when_extension_changed(
     assert f"({c_thru_pane.__extension_version__} -> 9.9.9)" in out_tool_new
     assert "c-thru-extension.zip" in out_tool_new
     assert "Reload" in out_tool_new
+
+    # 5. Windows uv tool mode refuses to self-overwrite and prints the direct PowerShell command
+    called_subproc = False
+
+    def _should_not_run(*_a, **_kw):
+        nonlocal called_subproc
+        called_subproc = True
+        return fake_ok
+
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli.subprocess, "run", _should_not_run)
+    assert cli.main(["update"]) == 1
+    assert not called_subproc
+    err_win = capsys.readouterr().err
+    assert "cannot overwrite itself" in err_win
+    assert "uv tool install --force --upgrade" in err_win
