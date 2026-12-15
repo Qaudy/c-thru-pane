@@ -404,18 +404,33 @@ def test_update_only_shows_extension_reload_when_extension_changed(
     assert "c-thru-extension.zip" in out_tool_new
     assert "Reload" in out_tool_new
 
-    # 5. Windows uv tool mode refuses to self-overwrite and prints the direct PowerShell command
+    # 5. Windows uv tool mode hands off cleanly to a PowerShell helper script so cthru.exe unlocks first
     called_subproc = False
+    popen_calls: list[list[str]] = []
 
     def _should_not_run(*_a, **_kw):
         nonlocal called_subproc
         called_subproc = True
         return fake_ok
 
+    def _fake_popen(argv, **_kw):
+        popen_calls.append(list(argv))
+        return None
+
     monkeypatch.setattr(cli.sys, "platform", "win32")
     monkeypatch.setattr(cli.subprocess, "run", _should_not_run)
-    assert cli.main(["update"]) == 1
+    monkeypatch.setattr(cli.subprocess, "Popen", _fake_popen)
+    assert cli.main(["update"]) == 0
     assert not called_subproc
-    err_win = capsys.readouterr().err
-    assert "cannot overwrite itself" in err_win
-    assert "uv tool install --force --upgrade" in err_win
+    assert len(popen_calls) == 1
+    assert popen_calls[0][1:5] == ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+    ps_script = Path(popen_calls[0][5])
+    try:
+        script_body = ps_script.read_text(encoding="utf-8")
+        assert "Wait-Process -Id" in script_body
+        assert "tool install --force --upgrade --from $repoUrl 'c-thru-pane'" in script_body
+        assert "C-Thru Hub" in script_body
+    finally:
+        ps_script.unlink(missing_ok=True)
+    out_win = capsys.readouterr().out
+    assert "Handing off update to PowerShell" in out_win

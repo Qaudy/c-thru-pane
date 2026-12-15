@@ -574,6 +574,69 @@ def _read_installed_extension_version() -> str | None:
     return None
 
 
+def _ps_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _launch_windows_self_update(uv_bin: str, repo_url: str, *, no_restart: bool = False) -> int:
+    """Spawn a detached PowerShell updater that waits for cthru.exe to exit before running uv."""
+    import tempfile
+    import uuid
+
+    if any(ch.isspace() or ch in "'\"`$;|&<>()\r\n" for ch in repo_url):
+        print("Error: --repo-url contains disallowed characters.", file=sys.stderr)
+        return 1
+
+    ps_bin = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
+    script_path = Path(tempfile.gettempdir()) / f"cthru_update_{uuid.uuid4().hex}.ps1"
+    pid = os.getpid()
+    allow_restart = "$false" if no_restart else "$true"
+    script_text = "\n".join(
+        [
+            "$ErrorActionPreference = 'Continue'",
+            f"$parentPid = {pid}",
+            f"$uvBin = {_ps_single_quote(uv_bin)}",
+            f"$repoUrl = {_ps_single_quote(repo_url)}",
+            f"$allowRestart = {allow_restart}",
+            "try { Wait-Process -Id $parentPid -Timeout 15 -ErrorAction SilentlyContinue } catch {}",
+            "Start-Sleep -Milliseconds 300",
+            "$wasTaskRunning = $false",
+            "try {",
+            "  $task = Get-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\\' -ErrorAction SilentlyContinue",
+            "  if ($task -and $task.State -eq 'Running') {",
+            "    $wasTaskRunning = $true",
+            "    Stop-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\\' -ErrorAction SilentlyContinue",
+            "  }",
+            "} catch {}",
+            "Get-Process cthru -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue",
+            "Start-Sleep -Milliseconds 300",
+            "Write-Host 'Updating C-Thru Hub via uv...'",
+            "& $uvBin tool install --force --upgrade --from $repoUrl 'c-thru-pane'",
+            "$rc = $LASTEXITCODE",
+            "if ($rc -eq 0) {",
+            "  if ($allowRestart -and $wasTaskRunning) {",
+            "    Write-Host 'Restarting C-Thru Hub scheduled task...'",
+            "    Start-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\\' -ErrorAction SilentlyContinue",
+            "  }",
+            "  Write-Host ''",
+            "  Write-Host 'C-Thru Hub updated.'",
+            "} else {",
+            "  Write-Host \"Update failed with exit code $rc.\" -ForegroundColor Red",
+            "}",
+            "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue",
+            "exit $rc",
+            "",
+        ]
+    )
+    script_path.write_text(script_text, encoding="utf-8")
+    subprocess.Popen(
+        [ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+        close_fds=True,
+    )
+    print("Handing off update to PowerShell so cthru.exe can unlock and upgrade cleanly...")
+    return 0
+
+
 def _cmd_update(args: argparse.Namespace) -> int:
     from . import __extension_version__
 
@@ -610,13 +673,12 @@ def _cmd_update(args: argparse.Namespace) -> int:
         return 0
 
     if sys.platform == "win32" and not use_git_mode:
-        print(
-            "On Windows, cthru.exe cannot overwrite itself while running (Windows locks the open executable).\n"
-            "Stop any running `cthru serve`, then run directly in PowerShell:\n\n"
-            f'  uv tool install --force --upgrade --from "{repo_url}" c-thru-pane\n',
-            file=sys.stderr,
+        assert uv_bin is not None
+        return _launch_windows_self_update(
+            uv_bin,
+            repo_url,
+            no_restart=bool(getattr(args, "no_restart", False)),
         )
-        return 1
 
     old_head = _git_rev_head(git_bin, project_root) if (use_git_mode and git_bin and project_root) else None
     old_ext_ver = __extension_version__
