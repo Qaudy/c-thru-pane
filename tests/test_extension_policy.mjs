@@ -2240,6 +2240,9 @@ startxref
   await engine.ensureAttached(1);
   const hungCmd = deferred();
   api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Runtime.evaluate" && String(params.expression || "").includes("window.innerWidth")) {
+      return { result: { value: { w: 1280, h: 800 } } };
+    }
     if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
       setTimeout(() => {
         api.debugger.onEvent.emit(
@@ -2281,7 +2284,181 @@ startxref
   assert.equal(formWhileDialog.ok, false);
   assert.equal(formWhileDialog.updated, false);
   assert.equal(formWhileDialog.blocked_by_dialog, true);
+
+  // wait() short-circuits immediately when a dialog is open
+  const waitWithDialog = await engine.wait(1, { seconds: 5.0 });
+  assert.equal(waitWithDialog.ok, true);
+  assert.equal(waitWithDialog.settled_early, true);
+  assert.equal(waitWithDialog.reason, "dialog_open");
   api.debugger.sendCommand = origSendCmd;
+}
+
+// Phase 2 tests: smart waits, inflight network tracking, coordinate bounds, DevTools attach error
+{
+  const { api } = mockBrowser();
+  const engine = new CdpEngine();
+  await engine.ensureAttached(1);
+
+  // Elapsed-time credit
+  engine.lastActionAt.set(1, Date.now() - 2500);
+  const credited = await engine.wait(1, { seconds: 1.5, credit_elapsed: true });
+  assert.equal(credited.ok, true);
+  assert.equal(credited.settled_early, true);
+  assert.equal(credited.reason, "elapsed_credited");
+  assert.equal(credited.waited_seconds, 0);
+
+  // In-flight network request tracking ignores WebSocket and clears on loadingFinished
+  api.debugger.onEvent.emit({ tabId: 1 }, "Network.requestWillBeSent", { requestId: "r1", type: "Fetch", request: { url: "https://example.com/api" } });
+  api.debugger.onEvent.emit({ tabId: 1 }, "Network.requestWillBeSent", { requestId: "ws1", type: "WebSocket", request: { url: "wss://example.com/ws" } });
+  assert.equal(engine._countInflightRequests(1), 1);
+  api.debugger.onEvent.emit({ tabId: 1 }, "Network.loadingFinished", { requestId: "r1" });
+  assert.equal(engine._countInflightRequests(1), 0);
+
+  // Out-of-bounds coordinates (including exact boundary 1280x800) rejected on click/hover/drag
+  const origSend = api.debugger.sendCommand;
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Runtime.evaluate" && String(params.expression || "").includes("window.innerWidth")) {
+      return { result: { value: { w: 1280, h: 800 } } };
+    }
+    return origSend(target, method, params);
+  };
+  await assert.rejects(
+    engine.click(1, { name: "Claude", color: "#F97316" }, { x: 1280, y: 800, allowSensitive: true }),
+    /outside the viewport \(1280x800\)/
+  );
+  await assert.rejects(
+    engine.hover(1, { name: "Claude", color: "#F97316" }, { x: -1, y: 100, allowSensitive: true }),
+    /outside the viewport \(1280x800\)/
+  );
+  await assert.rejects(
+    engine.drag(1, { name: "Claude", color: "#F97316" }, { from_x: 10, from_y: 10, to_x: 1280, to_y: 10, allowSensitive: true }),
+    /outside the viewport \(1280x800\)/
+  );
+
+  // Fail closed when viewport cannot be verified
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Runtime.evaluate" && String(params.expression || "").includes("window.innerWidth")) {
+      throw new Error("Execution context destroyed");
+    }
+    return origSend(target, method, params);
+  };
+  await assert.rejects(
+    engine.click(1, { name: "Claude", color: "#F97316" }, { x: 10, y: 10, allowSensitive: true }),
+    /Could not verify viewport bounds/
+  );
+
+  // wait() respects hard cap and does not falsely report dom_and_network_quiet when request arrives mid-eval
+  engine.lastActionAt.delete(1);
+  engine.lastNetworkActivityAt.delete(1);
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Runtime.evaluate" && String(params.expression || "").includes("__cthruQuietObs")) {
+      api.debugger.onEvent.emit({ tabId: 1 }, "Network.requestWillBeSent", { requestId: "late1", type: "Fetch", request: { url: "https://example.com/slow" } });
+      await new Promise((r) => setTimeout(r, 400));
+      return { result: { value: { readyState: "complete", quietMs: 500 } } };
+    }
+    return origSend(target, method, params);
+  };
+  const t0 = Date.now();
+  const boundedWait = await engine.wait(1, { seconds: 0.25, credit_elapsed: false, wait_for_quiet: true });
+  const elapsedWait = Date.now() - t0;
+  assert.equal(boundedWait.reason, "timeout");
+  assert.ok(elapsedWait < 420, `wait() exceeded hard cap (${elapsedWait}ms)`);
+  api.debugger.onEvent.emit({ tabId: 1 }, "Network.loadingFinished", { requestId: "late1" });
+
+  // Timed-out wait() probe must NEVER retry, reattach, or continue ensureIsolatedWorld after operation ends
+  engine.lastNetworkActivityAt.delete(1);
+  engine.isolatedWorlds.delete(1);
+  let probeInvoked = false;
+  let createWorldAfterTimeout = false;
+  let unexpectedAttachAfterTimeout = false;
+  const savedAttach = api.debugger.attach;
+  api.debugger.attach = async () => {
+    unexpectedAttachAfterTimeout = true;
+    throw new Error("Should not reattach after timed-out probe");
+  };
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Page.getFrameTree") {
+      probeInvoked = true;
+      await new Promise((r) => setTimeout(r, 250));
+      return { frameTree: { frame: { id: "frame-1" } } };
+    }
+    if (method === "Page.createIsolatedWorld") {
+      createWorldAfterTimeout = true;
+      return { executionContextId: 99 };
+    }
+    return origSend(target, method, params);
+  };
+  const op = { signal: new AbortController().signal, check() {}, verifyTab() {} };
+  const timedOutWait = await engine.enqueueTab(1, () => engine.wait(1, { seconds: 0.25, credit_elapsed: false, wait_for_quiet: true }), op);
+  assert.equal(timedOutWait.reason, "timeout");
+  assert.equal(probeInvoked, true);
+  engine.attachedTabs.delete(1);
+  await new Promise((r) => setTimeout(r, 280));
+  assert.equal(createWorldAfterTimeout, false);
+  assert.equal(unexpectedAttachAfterTimeout, false);
+  api.debugger.attach = savedAttach;
+  engine.attachedTabs.add(1);
+
+  // formInput on contenteditable executes injected expression and throws actionable error (not ReferenceError)
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Runtime.evaluate") {
+      const expr = String(params.expression || "");
+      if (expr.includes("isContentEditable") && expr.includes("rich-text")) {
+        const fakeEl = {
+          tagName: "DIV",
+          isContentEditable: true,
+          isConnected: true,
+          focus() {},
+          getAttribute() { return ""; },
+          closest() { return null; },
+        };
+        const sandbox = {
+          HTMLInputElement: { prototype: {} },
+          HTMLTextAreaElement: { prototype: {} },
+          HTMLSelectElement: { prototype: {} },
+          Event: class Event {},
+          __fakeEl: fakeEl,
+        };
+        try {
+          runInNewContext(
+            `globalThis.__cthruReg = { map: new Map([["e7", new WeakRef(__fakeEl)]]), rev: new WeakMap([[__fakeEl, "e7"]]), next: 7 }; ${expr}`,
+            sandbox
+          );
+        } catch (err) {
+          return { exceptionDetails: { exception: { description: err.message } } };
+        }
+      }
+      if (expr.includes("__cthruLookupRef")) {
+        return {
+          result: {
+            value: {
+              ref: "e7",
+              tag: "div",
+              sensitive: false,
+              inViewport: true,
+              label: "Compose",
+              rect: { x: 10, y: 10, width: 100, height: 40, cx: 60, cy: 30 },
+            },
+          },
+        };
+      }
+    }
+    return origSend(target, method, params);
+  };
+  await assert.rejects(
+    engine.formInput(1, { name: "Claude", color: "#F97316" }, { ref: "e7", value: "hello", allowSensitive: true }),
+    /rich-text \(contenteditable\) editor.*click\(ref="e7"\).*type_text/
+  );
+  api.debugger.sendCommand = origSend;
+
+  // DevTools attach conflict returns actionable message mentioning DevTools
+  await engine.detachTab(1);
+  const origAttach = api.debugger.attach;
+  api.debugger.attach = async () => {
+    throw new Error("Another debugger is already attached to the tab with id: 1.");
+  };
+  await assert.rejects(engine.ensureAttached(1), /Close DevTools/i);
+  api.debugger.attach = origAttach;
 }
 
 for (const path of await readdir(extensionRoot, { recursive: true })) {

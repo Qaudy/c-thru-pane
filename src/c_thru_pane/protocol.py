@@ -304,7 +304,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "description": (
             "Capture a JPEG screenshot of an attached tab (works on background tabs). Expensive: use only "
             "for visual questions (layout, images, charts, canvas) after read_page/find_elements could not "
-            "answer. Prefer zoom_screenshot for a single element."
+            "answer. Prefer zoom_screenshot for a single element. Returned images are downscaled to at most "
+            "1568px on the longest side; metadata includes both CSS viewport and image_size — always pass "
+            "click/hover/drag coordinates in CSS viewport pixels (0..viewport.width-1, 0..viewport.height-1)."
         ),
         "inputSchema": {
             "type": "object",
@@ -321,7 +323,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "zoom_screenshot",
         "description": (
             "Capture a crisp cropped JPEG around a ref ID (preferred) or a viewport box. Cheaper than a full "
-            "screenshot when you only need to see one element."
+            "screenshot when you only need to see one element. Coordinates (x, y, width, height) are in CSS "
+            "viewport pixels; returned metadata includes viewport, clip, and image_size."
         ),
         "inputSchema": {
             "type": "object",
@@ -416,7 +419,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "wait",
-        "description": "Wait briefly for SPA animations or async updates on an attached tab.",
+        "description": (
+            "Wait up to a hard cap (0.1–10 seconds) for SPA animations or async updates on an attached tab. "
+            "By default credits time already elapsed since the previous action and ends early once DOM "
+            "mutations and in-flight network requests settle."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -427,7 +434,17 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "minimum": 0.1,
                     "maximum": 10.0,
                     "default": 1.0,
-                    "description": "Duration to wait in seconds (0.1 to 10.0).",
+                    "description": "Maximum duration to wait in seconds (0.1 to 10.0).",
+                },
+                "credit_elapsed": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Subtract time already elapsed since the previous action on this tab.",
+                },
+                "wait_for_quiet": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "End early once DOM mutations and in-flight network requests are quiet.",
                 },
             },
             "required": ["tab_id"],

@@ -7,6 +7,8 @@ import { extractPdfTextFromUrl } from "./pdf_extract.js";
 const CDP_VERSION = "1.3";
 const MAX_RING_ITEMS = 150;
 const MAX_SCREENSHOT_B64_CHARS = 2_600_000; // stay safely below 4 MiB WS payload cap
+const MAX_SCREENSHOT_SIDE = 1568;
+const INFLIGHT_STALE_MS = 15_000;
 
 const MODIFIER_BITS = {
   Alt: 1,
@@ -155,6 +157,12 @@ export class CdpEngine {
     this.openDialogs = new Map();
     /** @type {Map<number, Set<(err: Error) => void>>} */
     this.dialogWaiters = new Map();
+    /** @type {Map<number, number>} tabId -> last action timestamp (ms) */
+    this.lastActionAt = new Map();
+    /** @type {Map<number, Map<string, number>>} tabId -> (requestId -> startedMs) */
+    this.inflightRequests = new Map();
+    /** @type {Map<number, number>} tabId -> last network activity timestamp (ms) */
+    this.lastNetworkActivityAt = new Map();
     /** @type {Map<number, Promise<any>>} per-tab async queue */
     this.tabQueues = new Map();
 
@@ -170,6 +178,8 @@ export class CdpEngine {
         console.debug("[C-Thru] debugger onDetach", { tabId, reason });
         this.isolatedWorlds.delete(tabId);
         this.openDialogs.delete(tabId);
+        this.inflightRequests.delete(tabId);
+        this.lastNetworkActivityAt.delete(tabId);
         // Chrome has already detached the old session — NEVER call detachTab() here,
         // or a delayed onDetach from a prior session will detach a newly re-attached session.
         if (this.attachedTabs.delete(tabId) && !this.attachingPromises.has(tabId)) {
@@ -197,6 +207,23 @@ export class CdpEngine {
     this.networkLogs.delete(tabId);
     this.refCache.delete(tabId);
     this.openDialogs.delete(tabId);
+    this.inflightRequests.delete(tabId);
+    this.lastNetworkActivityAt.delete(tabId);
+    this.lastActionAt.delete(tabId);
+  }
+
+  _markTabAction(tabId) {
+    this.lastActionAt.set(tabId, Date.now());
+  }
+
+  _countInflightRequests(tabId) {
+    const map = this.inflightRequests.get(tabId);
+    if (!map || map.size === 0) return 0;
+    const now = Date.now();
+    for (const [reqId, started] of map.entries()) {
+      if (now - started > INFLIGHT_STALE_MS) map.delete(reqId);
+    }
+    return map.size;
   }
 
   getOpenDialog(tabId) {
@@ -365,6 +392,9 @@ export class CdpEngine {
       if (!params.frame?.parentId || (cached && params.frame?.id === cached.frameId)) {
         this.isolatedWorlds.delete(tabId);
       }
+      if (!params.frame?.parentId) {
+        this.inflightRequests.delete(tabId);
+      }
       return;
     }
     if (method === "Runtime.executionContextsCleared") {
@@ -422,11 +452,23 @@ export class CdpEngine {
         failed: false,
       };
       byId.set(params.requestId, entry);
+      if (params.requestId && !["WebSocket", "EventSource"].includes(params.type || "")) {
+        let inflight = this.inflightRequests.get(tabId);
+        if (!inflight) {
+          inflight = new Map();
+          this.inflightRequests.set(tabId, inflight);
+        }
+        inflight.set(params.requestId, Date.now());
+        this.lastNetworkActivityAt.set(tabId, Date.now());
+      }
       this._pushRing(this.networkLogs, tabId, entry);
       if (byId.size > MAX_RING_ITEMS * 2) {
         const firstKey = byId.keys().next().value;
         byId.delete(firstKey);
       }
+    } else if (method === "Network.loadingFinished") {
+      this.inflightRequests.get(tabId)?.delete(params.requestId);
+      this.lastNetworkActivityAt.set(tabId, Date.now());
     } else if (method === "Network.responseReceived") {
       const entry = this.networkMap.get(tabId)?.get(params.requestId);
       if (entry && params.response) {
@@ -436,6 +478,8 @@ export class CdpEngine {
         entry.responseHeaders = scrubHeaders(params.response.headers);
       }
     } else if (method === "Network.loadingFailed") {
+      this.inflightRequests.get(tabId)?.delete(params.requestId);
+      this.lastNetworkActivityAt.set(tabId, Date.now());
       const entry = this.networkMap.get(tabId)?.get(params.requestId);
       if (entry) {
         entry.failed = true;
@@ -458,7 +502,15 @@ export class CdpEngine {
       const controller = new AbortController();
       const abort = () => controller.abort(operation.signal.reason);
       operation?.signal.addEventListener("abort", abort, { once: true });
-      const timer = setTimeout(() => controller.abort(new Error("Debugger attach timed out.")), ATTACH_TIMEOUT_MS);
+      const timer = setTimeout(
+        () =>
+          controller.abort(
+            new Error(
+              "Debugger attach timed out — Chrome DevTools or another extension may already be debugging this tab. Close DevTools on the tab and retry."
+            )
+          ),
+        ATTACH_TIMEOUT_MS
+      );
       job = { controller, settled: null };
       this.attachingPromises.set(tabId, job);
       job.settled = (async () => {
@@ -475,7 +527,13 @@ export class CdpEngine {
           try {
             await chrome.debugger.attach({ tabId }, CDP_VERSION);
           } catch (attachErr) {
-            if (!/chrome-extension:\/\/ URL of different extension/i.test(String(attachErr?.message || attachErr))) {
+            const attachMsg = String(attachErr?.message || attachErr || "");
+            if (/Another debugger is already attached/i.test(attachMsg)) {
+              throw new Error(
+                `Cannot attach to tab ${tabId}: Chrome DevTools or another extension is already debugging it. Close DevTools on that tab and retry.`
+              );
+            }
+            if (!/chrome-extension:\/\/ URL of different extension/i.test(attachMsg)) {
               throw attachErr;
             }
             await withAbort(new Promise((r) => setTimeout(r, 250)), controller.signal);
@@ -522,8 +580,16 @@ export class CdpEngine {
     await this.checkOperation(tabId);
   }
 
-  async send(tabId, method, params = {}) {
+  async send(tabId, method, params = {}, { signal = null, ownerOp = null } = {}) {
+    signal?.throwIfAborted();
+    if (ownerOp && this.operations.get(tabId) !== ownerOp) {
+      throw new Error("Operation ended.");
+    }
     await this.checkOperation(tabId);
+    signal?.throwIfAborted();
+    if (ownerOp && this.operations.get(tabId) !== ownerOp) {
+      throw new Error("Operation ended.");
+    }
     this.operations.get(tabId)?.check();
     if (method !== "Page.handleJavaScriptDialog" && this.openDialogs.has(tabId)) {
       throw new DialogOpenedError(this.openDialogs.get(tabId));
@@ -581,6 +647,9 @@ export class CdpEngine {
     this.isolatedWorlds.delete(tabId);
     this.openDialogs.delete(tabId);
     this.dialogWaiters.delete(tabId);
+    this.inflightRequests.delete(tabId);
+    this.lastNetworkActivityAt.delete(tabId);
+    this.lastActionAt.delete(tabId);
     const existing = this.detachingPromises.get(tabId);
     if (existing) return existing;
     const attaching = this.attachingPromises.get(tabId);
@@ -667,13 +736,26 @@ export class CdpEngine {
     }
   }
 
-  async ensureIsolatedWorld(tabId) {
-    await this.ensureAttached(tabId);
+  async ensureIsolatedWorld(tabId, { signal = null, ownerOp = null, requireAttached = false } = {}) {
+    const checkActive = () => {
+      signal?.throwIfAborted();
+      if (ownerOp && this.operations.get(tabId) !== ownerOp) {
+        throw new Error("Operation ended.");
+      }
+    };
+    checkActive();
+    if (requireAttached) {
+      if (!this.attachedTabs.has(tabId)) throw new Error("Debugger detached.");
+    } else {
+      await this.ensureAttached(tabId);
+    }
+    checkActive();
     const cached = this.isolatedWorlds.get(tabId);
     if (cached && Number.isInteger(cached.contextId)) {
       return cached.contextId;
     }
-    const tree = await this.send(tabId, "Page.getFrameTree", {});
+    const tree = await this.send(tabId, "Page.getFrameTree", {}, { signal, ownerOp });
+    checkActive();
     const frameId = tree?.frameTree?.frame?.id;
     if (!frameId) {
       throw new Error("Could not determine main frame ID for isolated world.");
@@ -681,7 +763,8 @@ export class CdpEngine {
     const res = await this.send(tabId, "Page.createIsolatedWorld", {
       frameId,
       worldName: "cthru_isolated",
-    });
+    }, { signal, ownerOp });
+    checkActive();
     const contextId = res?.executionContextId;
     if (!Number.isInteger(contextId)) {
       throw new Error("Could not create isolated execution context.");
@@ -698,9 +781,20 @@ export class CdpEngine {
     const options = typeof opts === "boolean" ? { awaitPromise: opts } : (opts || {});
     const awaitPromise = Boolean(options.awaitPromise);
     const world = options.world === "main" ? "main" : "isolated";
+    const noRetry = Boolean(options.noRetry);
+    const probeSignal = options.signal || null;
+    const ownerOp = this.operations.get(tabId) || null;
+    const assertStillActive = () => {
+      probeSignal?.throwIfAborted();
+      if (ownerOp && this.operations.get(tabId) !== ownerOp) {
+        throw new Error("Operation ended.");
+      }
+    };
 
     if (world === "main") {
+      assertStillActive();
       await this.ensureAttached(tabId);
+      assertStillActive();
       const res = await this.send(tabId, "Runtime.evaluate", {
         expression,
         returnByValue: true,
@@ -716,16 +810,28 @@ export class CdpEngine {
       return res.result?.value;
     }
 
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const maxAttempts = noRetry ? 1 : 3;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
-        await this.ensureAttached(tabId);
-        const contextId = await this.ensureIsolatedWorld(tabId);
+        assertStillActive();
+        if (noRetry) {
+          if (!this.attachedTabs.has(tabId)) throw new Error("Debugger detached.");
+        } else {
+          await this.ensureAttached(tabId);
+        }
+        assertStillActive();
+        const contextId = await this.ensureIsolatedWorld(tabId, {
+          signal: probeSignal,
+          ownerOp,
+          requireAttached: noRetry,
+        });
+        assertStillActive();
         const res = await this.send(tabId, "Runtime.evaluate", {
           expression,
           contextId,
           returnByValue: true,
           awaitPromise,
-        });
+        }, { signal: probeSignal, ownerOp });
         if (res.exceptionDetails) {
           const msg =
             res.exceptionDetails.exception?.description ||
@@ -735,9 +841,12 @@ export class CdpEngine {
         }
         return res.result?.value;
       } catch (err) {
+        if (noRetry || probeSignal?.aborted || (ownerOp && this.operations.get(tabId) !== ownerOp)) {
+          throw err;
+        }
         const msg = String(err?.message || err || "");
         const isDetach = /Detached while handling command|Debugger is not attached/i.test(msg);
-        if (attempt < 2 && (isStaleContextError(err) || isDetach)) {
+        if (attempt < maxAttempts - 1 && (isStaleContextError(err) || isDetach)) {
           this.isolatedWorlds.delete(tabId);
           if (isDetach) {
             this.attachedTabs.delete(tabId);
@@ -1485,6 +1594,25 @@ export class CdpEngine {
     this.assertNoOpenDialog(tabId);
     try {
       await this.notifyOverlay(tabId, { type: "overlay:hide_for_shot" });
+      // Best-effort layout nudge for background/hidden tabs, strictly bounded by an extension-side timer
+      const preTab = await chrome.tabs.get(tabId).catch(() => null);
+      if (preTab && !preTab.active) {
+        const nudgeController = new AbortController();
+        let nudgeTimer;
+        try {
+          await Promise.race([
+            this._evalIsolated(
+              tabId,
+              `(() => { document.documentElement?.getBoundingClientRect(); return true; })()`,
+              { noRetry: true, signal: nudgeController.signal }
+            ).catch(() => null),
+            new Promise((resolve) => { nudgeTimer = setTimeout(resolve, 120); }),
+          ]);
+        } finally {
+          clearTimeout(nudgeTimer);
+          nudgeController.abort();
+        }
+      }
       let before;
       try {
         before = await this._screenshotGeometry(tabId);
@@ -1500,7 +1628,7 @@ export class CdpEngine {
       }
 
       // Keep the unredacted PNG local. Draw opaque masks into its pixels before
-      // encoding, so page CSS and top-layer content cannot hide the masks.
+      // any scaling or encoding, so page CSS and top-layer content cannot hide the masks.
       const { data } = await this.send(tabId, "Page.captureScreenshot", {
         format: "png",
         fromSurface: true,
@@ -1508,6 +1636,8 @@ export class CdpEngine {
       });
       let bitmap;
       let blob;
+      let outWidth = 0;
+      let outHeight = 0;
       try {
         const after = await this._screenshotGeometry(tabId);
         if (JSON.stringify(before) !== JSON.stringify(after) || typeof data !== "string" || !data) {
@@ -1535,9 +1665,24 @@ export class CdpEngine {
           const py = Math.floor(top * scale) - cropY - 2;
           ctx.fillRect(px, py, Math.ceil(right * scale) - cropX + 2 - px, Math.ceil(bottom * scale) - cropY + 2 - py);
         }
-        blob = await canvas.convertToBlob({ type: "image/jpeg", quality: quality / 100 });
+
+        // Downscale AFTER pixel-exact redaction when output exceeds MAX_SCREENSHOT_SIDE
+        const downscale = Math.min(1, MAX_SCREENSHOT_SIDE / Math.max(cropWidth, cropHeight));
+        let encodeCanvas = canvas;
+        outWidth = cropWidth;
+        outHeight = cropHeight;
+        if (downscale < 1) {
+          outWidth = Math.max(1, Math.round(cropWidth * downscale));
+          outHeight = Math.max(1, Math.round(cropHeight * downscale));
+          const scaledCanvas = new OffscreenCanvas(outWidth, outHeight);
+          const sctx = scaledCanvas.getContext("2d", { alpha: false });
+          sctx.drawImage(canvas, 0, 0, cropWidth, cropHeight, 0, 0, outWidth, outHeight);
+          encodeCanvas = scaledCanvas;
+        }
+
+        blob = await encodeCanvas.convertToBlob({ type: "image/jpeg", quality: quality / 100 });
         if (Math.ceil(blob.size / 3) * 4 > MAX_SCREENSHOT_B64_CHARS && quality > 20) {
-          blob = await canvas.convertToBlob({ type: "image/jpeg", quality: Math.min(35, quality - 1) / 100 });
+          blob = await encodeCanvas.convertToBlob({ type: "image/jpeg", quality: Math.min(35, quality - 1) / 100 });
         }
         if (blob.type !== "image/jpeg" || !blob.size) throw new Error("Screenshot encoding failed.");
       } catch {
@@ -1546,7 +1691,7 @@ export class CdpEngine {
         bitmap?.close();
       }
       if (Math.ceil(blob.size / 3) * 4 > MAX_SCREENSHOT_B64_CHARS) {
-        throw new Error("Screenshot exceeds the encoded size limit. Capture a smaller region.");
+        throw new Error("Screenshot exceeds the encoded size limit. Capture a smaller region with zoom_screenshot.");
       }
       const bytes = new Uint8Array(await blob.arrayBuffer());
       let binary = "";
@@ -1557,8 +1702,10 @@ export class CdpEngine {
       const tab = await chrome.tabs.get(tabId);
       return {
         url: scrubUrl(tab.url || "").slice(0, 2048),
-        title: (tab.title || "").slice(0, 512),
+        title: redactTokenLike(String(tab.title || "")).slice(0, 512),
         mime_type: "image/jpeg",
+        viewport: { width: before.innerWidth, height: before.innerHeight },
+        image_size: { width: outWidth, height: outHeight },
         ...(region ? { clip: { x, y, width, height } } : {}),
         data_base64: btoa(binary),
       };
@@ -1765,6 +1912,24 @@ export class CdpEngine {
     return outcome;
   }
 
+  async _assertCoordsInViewport(tabId, x, y) {
+    const vp = await this._evalIsolated(
+      tabId,
+      `({ w: window.innerWidth || 0, h: window.innerHeight || 0 })`
+    ).catch(() => null);
+    if (!vp || !Number.isFinite(vp.w) || !Number.isFinite(vp.h) || vp.w <= 0 || vp.h <= 0) {
+      throw new Error(
+        "Could not verify viewport bounds for coordinate action. Call read_page first or retry once the page finishes loading."
+      );
+    }
+    if (x < 0 || y < 0 || x >= vp.w || y >= vp.h) {
+      throw new Error(
+        `Coordinates (${Math.round(x)}, ${Math.round(y)}) are outside the viewport (${vp.w}x${vp.h}). ` +
+        `Scroll first, use coordinates within 0..${vp.w - 1} x 0..${vp.h - 1}, or target an element by ref from read_page.`
+      );
+    }
+  }
+
   async click(tabId, agentMeta, { ref, x, y, button = "left", double_click = false, allowSensitive = false, strict = false, _skipOutcome = false } = {}) {
     await this.ensureAttached(tabId);
     const existingDialog = this.getOpenDialog(tabId);
@@ -1798,6 +1963,9 @@ export class CdpEngine {
 
     if (!Number.isFinite(cx) || !Number.isFinite(cy)) {
       throw new Error("Provide either 'ref' or valid numeric 'x' and 'y' coordinates.");
+    }
+    if (!ref) {
+      await this._assertCoordsInViewport(tabId, cx, cy);
     }
 
     await this.notifyOverlay(tabId, {
@@ -1847,6 +2015,7 @@ export class CdpEngine {
     }
 
     const outcome = _skipOutcome ? {} : await this._captureActionOutcome(tabId, beforeSnap, { waitMs: 80 });
+    this._markTabAction(tabId);
     return { ok: true, clicked: label, x: Math.round(cx), y: Math.round(cy), ...outcome };
   }
 
@@ -1876,6 +2045,9 @@ export class CdpEngine {
     if (!Number.isFinite(cx) || !Number.isFinite(cy)) {
       throw new Error("Provide either 'ref' or valid numeric 'x' and 'y' coordinates.");
     }
+    if (!ref) {
+      await this._assertCoordsInViewport(tabId, cx, cy);
+    }
 
     await this.notifyOverlay(tabId, {
       type: "overlay:action",
@@ -1895,6 +2067,7 @@ export class CdpEngine {
       y: cy,
     });
 
+    this._markTabAction(tabId);
     return { ok: true, hovered: label, x: Math.round(cx), y: Math.round(cy) };
   }
 
@@ -1922,6 +2095,7 @@ export class CdpEngine {
       if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
         throw new Error(`Provide either '${roleLabel}_ref' or valid numeric '${roleLabel}_x' and '${roleLabel}_y'.`);
       }
+      await this._assertCoordsInViewport(tabId, nx, ny);
       return { x: nx, y: ny, rect: null, label: `(${Math.round(nx)}, ${Math.round(ny)})` };
     };
 
@@ -1991,6 +2165,7 @@ export class CdpEngine {
       clickCount: 1,
     });
 
+    this._markTabAction(tabId);
     return {
       ok: true,
       from: { x: Math.round(start.x), y: Math.round(start.y) },
@@ -1998,17 +2173,134 @@ export class CdpEngine {
     };
   }
 
-  async wait(tabId, { seconds = 1.0 } = {}) {
+  async wait(tabId, { seconds = 1.0, credit_elapsed = true, wait_for_quiet = true } = {}) {
     const raw = Number(seconds);
     const clamped = Math.min(Math.max(Number.isFinite(raw) ? raw : 1.0, 0.1), 10.0);
+    const hardCapMs = Math.round(clamped * 1000);
     const signal = this.operations.get(tabId)?.signal;
-    let timer;
-    try {
-      await withAbort(new Promise((r) => { timer = setTimeout(r, Math.round(clamped * 1000)); }), signal);
-    } finally {
-      clearTimeout(timer);
+
+    const openDlg = this.getOpenDialog(tabId);
+    if (openDlg) {
+      return {
+        ok: true,
+        waited_seconds: 0,
+        settled_early: true,
+        reason: "dialog_open",
+        open_dialog: this.formatDialogNotice(openDlg),
+      };
     }
-    return { ok: true, waited_seconds: clamped };
+
+    const lastAt = this.lastActionAt.get(tabId);
+    const elapsedMs = credit_elapsed && Number.isFinite(lastAt) ? Math.max(0, Date.now() - lastAt) : 0;
+    const remainingMs = Math.max(0, hardCapMs - elapsedMs);
+    if (remainingMs === 0) {
+      return { ok: true, waited_seconds: 0, settled_early: true, reason: "elapsed_credited" };
+    }
+
+    const startedAt = Date.now();
+    const deadline = startedAt + remainingMs;
+    const sleepChunk = async (ms) => {
+      let timer;
+      try {
+        await withAbort(new Promise((r) => { timer = setTimeout(r, ms); }), signal);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const isNetworkQuiet = () => {
+      if (this._countInflightRequests(tabId) > 0) return false;
+      const lastNet = this.lastNetworkActivityAt.get(tabId) || 0;
+      return lastNet === 0 || Date.now() - lastNet >= 250;
+    };
+
+    if (wait_for_quiet && this.attachedTabs.has(tabId)) {
+      while (Date.now() < deadline) {
+        const dlg = this.getOpenDialog(tabId);
+        if (dlg) {
+          return {
+            ok: true,
+            waited_seconds: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
+            settled_early: true,
+            reason: "dialog_open",
+            open_dialog: this.formatDialogNotice(dlg),
+          };
+        }
+        const waitedSoFar = Date.now() - startedAt;
+        if ((waitedSoFar >= 120 || elapsedMs >= 250) && isNetworkQuiet()) {
+          const budgetLeft = deadline - Date.now();
+          if (budgetLeft <= 0) break;
+          const probeController = new AbortController();
+          let probeTimer;
+          const domState = await Promise.race([
+            this._evalIsolated(
+              tabId,
+              `(() => {
+                const armCleanup = () => {
+                  if (window.__cthruQuietCleanup) clearTimeout(window.__cthruQuietCleanup);
+                  window.__cthruQuietCleanup = setTimeout(() => {
+                    try { window.__cthruQuietObs?.disconnect(); } catch {}
+                    window.__cthruQuietObs = null;
+                  }, 5000);
+                };
+                if (!window.__cthruQuietObs && document.documentElement) {
+                  window.__cthruLastMut = Date.now();
+                  try {
+                    window.__cthruQuietObs = new MutationObserver(() => {
+                      window.__cthruLastMut = Date.now();
+                      armCleanup();
+                    });
+                    window.__cthruQuietObs.observe(document.documentElement, {
+                      childList: true,
+                      subtree: true,
+                      attributes: true,
+                      characterData: true,
+                    });
+                    armCleanup();
+                  } catch {}
+                } else if (window.__cthruQuietObs) {
+                  armCleanup();
+                }
+                const last = window.__cthruLastMut || 0;
+                return {
+                  readyState: document.readyState || 'complete',
+                  quietMs: last ? Math.max(0, Date.now() - last) : 999,
+                };
+              })()`,
+              { noRetry: true, signal: probeController.signal }
+            ).catch(() => null),
+            new Promise((resolve) => { probeTimer = setTimeout(() => resolve(null), budgetLeft); }),
+          ]).finally(() => {
+            clearTimeout(probeTimer);
+            probeController.abort();
+          });
+
+          // Recheck deadline & network quiet after async DOM probe before returning early
+          if (Date.now() >= deadline) break;
+          if (domState && domState.readyState !== "loading" && domState.quietMs >= 250 && isNetworkQuiet()) {
+            return {
+              ok: true,
+              waited_seconds: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
+              settled_early: true,
+              reason: "dom_and_network_quiet",
+            };
+          }
+        }
+        const left = deadline - Date.now();
+        if (left <= 0) break;
+        const chunk = Math.min(100, Math.max(10, left));
+        await sleepChunk(chunk);
+      }
+    } else {
+      await sleepChunk(remainingMs);
+    }
+
+    return {
+      ok: true,
+      waited_seconds: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
+      settled_early: remainingMs < hardCapMs,
+      reason: remainingMs < hardCapMs ? "elapsed_credited" : "timeout",
+    };
   }
 
   async typeText(tabId, agentMeta, { text, ref, clear_first = false, press_enter = false, allowSensitive = false, strict = false } = {}) {
@@ -2092,6 +2384,7 @@ export class CdpEngine {
       }
     }
     const outcome = await this._captureActionOutcome(tabId, beforeSnap, { waitMs: press_enter ? 80 : 40 });
+    this._markTabAction(tabId);
     return { ok: true, typed_length: String(text || "").length, ...outcome };
   }
 
@@ -2163,6 +2456,7 @@ export class CdpEngine {
       throw err;
     }
     const outcome = _skipOutcome ? {} : await this._captureActionOutcome(tabId, beforeSnap, { waitMs: 80 });
+    this._markTabAction(tabId);
     return { ok: true, key: keyStr, modifiers, ...outcome };
   }
 
@@ -2185,6 +2479,7 @@ export class CdpEngine {
         action: `Scrolling to ${info?.label || safeRef}`,
         ...(info?.rect ? { x: info.rect.cx, y: info.rect.cy, rect: info.rect } : {}),
       }).catch(() => {});
+      this._markTabAction(tabId);
       return { ok: true, scrolled_to: safeRef };
     }
     // Strictly coerce and clamp numeric scroll amount (prevents JS injection!)
@@ -2217,12 +2512,14 @@ export class CdpEngine {
         deltaX: dx,
         deltaY: dy,
       });
+      this._markTabAction(tabId);
       return { ok: true, scrolled_pdf: true, delta: { x: dx, y: dy } };
     }
     const pos = await this._evalIsolated(
       tabId,
       `(() => { window.scrollBy({ left: ${dx}, top: ${dy}, behavior: 'instant' }); return { x: Math.round(window.scrollX), y: Math.round(window.scrollY) }; })()`
     );
+    this._markTabAction(tabId);
     return { ok: true, scroll: pos };
   }
 
@@ -2272,7 +2569,11 @@ export class CdpEngine {
           if (!${allowSensitive} && __cthruIsSensitive(el)) throw new Error('Blocked: target is sensitive.');
           const val = ${valJson};
           if (el.isContentEditable) {
-            el.textContent = String(val);
+            throw new Error(
+              ${JSON.stringify(
+                `Element is a rich-text (contenteditable) editor; form_input would overwrite its formatting. Use click(ref=${JSON.stringify(safeRef)}) followed by type_text(...) instead.`
+              )}
+            );
           } else if (el.type === 'checkbox' || el.type === 'radio') {
             const checked = val === true || val === 'true' || val === 1;
             const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked')?.set;
@@ -2324,6 +2625,7 @@ export class CdpEngine {
       throw err;
     }
     const outcome = await this._captureActionOutcome(tabId, beforeSnap, { waitMs: 40 });
+    this._markTabAction(tabId);
     return { ok: true, ref: safeRef, ...result, ...outcome };
   }
 
@@ -2366,7 +2668,8 @@ export class CdpEngine {
       await this.notifyOverlay(tabId, { type: "overlay:clear" });
       throw new Error(`Navigation landed on blocked destination (${check.reason}); debugger detached.`);
     }
-    return { ok: true, tab_id: tabId, url: scrubUrl(finalUrl), title: tab.title || "" };
+    this._markTabAction(tabId);
+    return { ok: true, tab_id: tabId, url: scrubUrl(finalUrl), title: redactTokenLike(String(tab.title || "")).slice(0, 512) };
   }
 
   _waitForLoadComplete(tabId, timeoutMs, signal) {
@@ -2436,6 +2739,7 @@ export class CdpEngine {
       this.openDialogs.delete(tabId);
     }
     const nextDlg = this.getOpenDialog(tabId);
+    this._markTabAction(tabId);
     return {
       ok: true,
       handled: true,

@@ -308,6 +308,9 @@ def test_v013_tool_schemas_and_sets():
     assert validate_tool_arguments("wait", {"tab_id": 1})[0] is True
     assert validate_tool_arguments("wait", {"tab_id": 1, "seconds": 0.1})[0] is True
     assert validate_tool_arguments("wait", {"tab_id": 1, "seconds": 10.0})[0] is True
+    assert validate_tool_arguments("wait", {"tab_id": 1, "seconds": 2.0, "credit_elapsed": False, "wait_for_quiet": False})[0] is True
+    assert validate_tool_arguments("wait", {"tab_id": 1, "credit_elapsed": "yes"})[0] is False
+    assert validate_tool_arguments("wait", {"tab_id": 1, "wait_for_quiet": None})[0] is False
     assert validate_tool_arguments("wait", {"tab_id": 1, "seconds": 0.05})[0] is False
     assert validate_tool_arguments("wait", {"tab_id": 1, "seconds": 10.1})[0] is False
     assert validate_tool_arguments("wait", {"tab_id": 1, "seconds": float("nan")})[0] is False
