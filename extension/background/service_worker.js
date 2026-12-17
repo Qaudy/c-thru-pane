@@ -76,6 +76,7 @@ const state = {
   paused: false,
   policyRevision: 0,
   approvedDomains: new Set(), // per-agent session allowlist: `${agentId}:${host}`
+  siteNotes: {}, // domain -> { note, updated_at, updated_by }
   pendingApprovals: new Map(), // id -> { record, resolve }
   auditLog: [], // bounded ring buffer (max 200)
   hubVersion: "",
@@ -102,8 +103,44 @@ function cancelRpcs(reason, matches = () => true) {
   }
 }
 
+const pendingSiteNotesAcks = new Map(); // reqId -> { resolve, timer }
+
+function clearPendingSiteNotesAcks(error = "Connection closed.") {
+  for (const [id, entry] of pendingSiteNotesAcks.entries()) {
+    clearTimeout(entry.timer);
+    pendingSiteNotesAcks.delete(id);
+    try { entry.resolve({ ok: false, error }); } catch {}
+  }
+}
+
+function sendSiteNotesRequest(payload) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    return Promise.resolve({ ok: false, error: "Connect to the Hub to edit site notes." });
+  }
+  const reqId = `sn_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingSiteNotesAcks.delete(reqId);
+      resolve({ ok: false, error: "Timed out waiting for Hub to save site note." });
+    }, 5000);
+    pendingSiteNotesAcks.set(reqId, { resolve, timer });
+    try {
+      ws.send(JSON.stringify({ ...payload, id: reqId }));
+    } catch (err) {
+      clearTimeout(timer);
+      pendingSiteNotesAcks.delete(reqId);
+      resolve({ ok: false, error: String(err?.message || err) });
+    }
+  });
+}
+
 function policyChanged(reason) {
   state.policyRevision += 1;
+  cdp.clearAllFrameWorlds();
+  cdp.setPolicy({
+    strict: state.settings.safetyMode === "work_strict",
+    extraBlockedDomains: state.settings.blockedDomains,
+  });
   clearAllPendingApprovals(reason);
   cancelRpcs(reason);
 }
@@ -111,6 +148,7 @@ function policyChanged(reason) {
 function cancelConnectionWork(reason) {
   cancelRpcs(reason);
   clearAllPendingApprovals(reason);
+  clearPendingSiteNotesAcks(reason);
   activeChatAgents.clear();
   activeChatRequests.clear();
   clearAllActiveOverlays("idle");
@@ -186,6 +224,8 @@ function clearCachedChatHistory() {
     chatPersistTimer = null;
   }
   chatHistoryByAgent.clear();
+  state.siteNotes = {};
+  clearPendingSiteNotesAcks("Connection identity changed.");
   chrome.storage.local.remove(["cthru_chat_history"]).catch(() => {});
   broadcastUi({
     type: "ui:chat_history_sync",
@@ -719,6 +759,7 @@ async function buildUiStateSnapshot() {
     chatHistoryScope: state.chatHistoryScope,
     paused: state.paused,
     approvedDomains: Array.from(state.approvedDomains),
+    siteNotes: state.siteNotes || {},
     attachedTabs,
     pendingApprovals: Array.from(state.pendingApprovals.values()).map((p) => p.record),
     auditLog: state.auditLog.slice(-60),
@@ -953,6 +994,7 @@ async function connectToHub({ reconnect = false } = {}) {
       if (msg.chat_history_scope || msg.chat_history) {
         applyHubChatHistory(msg.chat_history, msg.chat_history_scope);
       }
+      state.siteNotes = msg.site_notes && typeof msg.site_notes === "object" ? msg.site_notes : {};
       await setOffscreenKeepalive(true);
       if (ws !== socket || state.wsStatus !== "connected") return;
       await pushStateToHub();
@@ -972,6 +1014,18 @@ async function connectToHub({ reconnect = false } = {}) {
     } else if (msg.type === "chat_history_sync") {
       applyHubChatHistory(msg.history, msg.scope);
       await broadcastUiState();
+    } else if (msg.type === "site_notes_sync") {
+      if (msg.site_notes && typeof msg.site_notes === "object") {
+        state.siteNotes = msg.site_notes;
+        await broadcastUiState();
+      }
+    } else if (msg.type === "site_notes_ack") {
+      const pending = typeof msg.id === "string" ? pendingSiteNotesAcks.get(msg.id) : null;
+      if (pending) {
+        clearTimeout(pending.timer);
+        pendingSiteNotesAcks.delete(msg.id);
+        pending.resolve({ ok: Boolean(msg.ok), ...(msg.error ? { error: String(msg.error) } : {}) });
+      }
     } else if (msg.type === "agents_updated") {
       if (Array.isArray(msg.agents)) {
         applyAgentsList(msg.agents);
@@ -1589,6 +1643,7 @@ async function handleRpcRequest(msg, originSocket) {
       const tab = await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
       const currentUrl = tab.url || "";
       const strict = safetyMode === "work_strict";
+      cdp.setPolicy({ strict, extraBlockedDomains: state.settings.blockedDomains });
       const expectedOrigin = authorizationOrigin(currentUrl);
       const verifyTab = async () => {
         const freshTab = await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
@@ -1746,7 +1801,11 @@ async function handleRpcRequest(msg, originSocket) {
               await broadcastUiState();
               return { closed: tabId };
             case "read_page":
-              return await cdp.readPage(tabId, stepParams);
+              return await cdp.readPage(tabId, {
+                ...stepParams,
+                strict,
+                extraBlockedDomains: state.settings.blockedDomains,
+              });
             case "get_page_text":
               return await cdp.getPageText(tabId);
             case "find_elements":
@@ -2642,6 +2701,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           ws.send(JSON.stringify({ type: "chat_reset", agent_id: resetAgentId }));
         }
         sendResponse({ ok: true });
+        return;
+      }
+
+      case "ui:site_notes_set": {
+        const domain = typeof msg.domain === "string" ? msg.domain.trim() : "";
+        const note = typeof msg.note === "string" ? msg.note : "";
+        if (!domain) {
+          sendResponse({ ok: false, error: "Domain is required." });
+          return;
+        }
+        const ack = await sendSiteNotesRequest({ type: "site_notes_set", domain, note });
+        sendResponse(ack);
+        return;
+      }
+
+      case "ui:site_notes_delete": {
+        const domain = typeof msg.domain === "string" ? msg.domain.trim() : "";
+        if (!domain) {
+          sendResponse({ ok: false, error: "Domain is required." });
+          return;
+        }
+        const ack = await sendSiteNotesRequest({ type: "site_notes_delete", domain });
+        sendResponse(ack);
         return;
       }
 

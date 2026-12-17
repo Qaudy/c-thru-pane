@@ -365,6 +365,26 @@
                   </label>
                 </div>
               </details>
+
+              <details class="settings-disclosure">
+                <summary class="disclosure-summary">
+                  <span class="disclosure-title">Site Notes <span id="siteNotesCount" class="muted-count"></span></span>
+                  <svg class="icon disclosure-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                  </svg>
+                </summary>
+                <div class="disclosure-body">
+                  <p class="hint">Shared workflow hints saved on the Hub (<code>~/.cthru/site_notes.json</code>). Never store passwords or tokens here.</p>
+                  <div id="siteNotesList" class="site-notes-list"></div>
+                  <div class="site-note-form">
+                    <input id="siteNoteDomainInput" type="text" placeholder="Domain (e.g. app.stripe.com)" autocomplete="off" />
+                    <textarea id="siteNoteTextInput" rows="2" maxlength="1500" placeholder="Workflow hint (e.g. Click Export -> CSV instead of Download)"></textarea>
+                    <div class="site-note-form-actions">
+                      <button id="saveSiteNoteBtn" class="btn-subtle btn-sm" type="button">Save note</button>
+                    </div>
+                  </div>
+                </div>
+              </details>
             </section>
 
             <section class="flat-section">

@@ -2339,6 +2339,73 @@ textarea:focus-visible {
   display: inline-flex;
 }
 
+.site-notes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0 10px;
+}
+
+.site-notes-empty {
+  margin: 0;
+}
+
+.site-note-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--surface-subtle, rgba(255, 255, 255, 0.02));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.site-note-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.site-note-domain {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.site-note-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.site-note-body {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-secondary, var(--muted));
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.site-note-meta {
+  font-size: 11px;
+  color: var(--subtle);
+}
+
+.site-note-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.site-note-form-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
 .model-picker-btn {
   max-width: 120px;
 }
@@ -2522,7 +2589,23 @@ textarea:focus-visible {
 #attachTabBtn { width: auto; padding: 0 9px; gap: 4px; font-size: 12px; flex-shrink: 0; }
 .model-picker-btn { padding-inline: 8px; }
 .session-actions { justify-content: space-between; flex: none; padding: 0 14px 8px; }
-.session-actions .icon-btn { width: auto; gap: 5px; padding: 0 5px; font-size: 11px; }
+.session-actions .icon-btn { width: auto; height: 28px; gap: 5px; padding: 0 8px; font-size: 11px; border-radius: 7px; }
+.session-actions .kill-btn.paused {
+  height: 28px;
+  padding: 0 9px;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--danger) 14%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--danger) 38%, var(--border));
+  color: var(--danger);
+}
+.session-actions .kill-btn.paused:hover {
+  background: color-mix(in srgb, var(--danger) 22%, var(--surface));
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
+  color: var(--danger);
+}
 .pane-title { margin: 12px 16px 6px; font-size: 23px; letter-spacing: -.04em; }
 .settings-form { padding: 8px 14px 16px; gap: 8px; }
 .flat-section { background: var(--surface); border: 1px solid var(--border); border-radius: 9px; }

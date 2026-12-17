@@ -14,7 +14,7 @@ from . import __version__
 from .config import ConfigStore
 from .hub import BridgeHub
 from .protocol import BROWSER_NAMES, PROTOCOL_VERSION
-from .security import MAX_WS_PAYLOAD_BYTES, AuthRateLimiter, normalize_agent_id
+from .security import MAX_WS_PAYLOAD_BYTES, AuthRateLimiter, check_url_allowed, normalize_agent_id
 
 logger = logging.getLogger("c_thru_pane.ws")
 
@@ -291,6 +291,7 @@ def build_ws_gateway_app(
                         "agents": hub.list_agents(),
                         "chat_history_scope": chat_scope,
                         "chat_history": chat_history,
+                        "site_notes": store.list_site_notes(),
                     }
                 )
             )
@@ -448,6 +449,50 @@ def build_ws_gateway_app(
                                 )
                                 continue
                             await chat_handler.handle_chat_reset(conn.device_id, aid)
+                    elif mtype == "site_notes_set":
+                        if not await hub.enforce_live_device_validity(conn.device_id):
+                            break
+                        req_id = data.get("id")
+                        raw_dom = data.get("domain")
+                        raw_note = data.get("note")
+                        ok = False
+                        err_msg = ""
+                        if not isinstance(raw_dom, str) or not isinstance(raw_note, str):
+                            err_msg = "Domain and note must be strings."
+                        else:
+                            try:
+                                dom = store.normalize_site_domain(raw_dom)
+                                allowed, reason = check_url_allowed(
+                                    f"https://{dom}", tuple(store.config.extra_blocked_domains)
+                                )
+                                if not allowed:
+                                    err_msg = f"Blocked by security policy: {reason}"
+                                else:
+                                    store.set_site_note(dom, raw_note, updated_by="user")
+                                    await hub.broadcast_site_notes()
+                                    ok = True
+                            except ValueError as exc:
+                                err_msg = str(exc)
+                        if isinstance(req_id, str) and req_id:
+                            await ws.send_json({"type": "site_notes_ack", "id": req_id, "ok": ok, **({"error": err_msg} if err_msg else {})})
+                    elif mtype == "site_notes_delete":
+                        if not await hub.enforce_live_device_validity(conn.device_id):
+                            break
+                        req_id = data.get("id")
+                        raw_dom = data.get("domain")
+                        ok = False
+                        err_msg = ""
+                        if not isinstance(raw_dom, str):
+                            err_msg = "Domain must be a string."
+                        else:
+                            try:
+                                store.delete_site_note(raw_dom)
+                                await hub.broadcast_site_notes()
+                                ok = True
+                            except ValueError as exc:
+                                err_msg = str(exc)
+                        if isinstance(req_id, str) and req_id:
+                            await ws.send_json({"type": "site_notes_ack", "id": req_id, "ok": ok, **({"error": err_msg} if err_msg else {})})
                 elif msg.type in {WSMsgType.ERROR, WSMsgType.CLOSE}:
                     break
         finally:

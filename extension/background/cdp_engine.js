@@ -9,6 +9,7 @@ const MAX_RING_ITEMS = 150;
 const MAX_SCREENSHOT_B64_CHARS = 2_600_000; // stay safely below 4 MiB WS payload cap
 const MAX_SCREENSHOT_SIDE = 1568;
 const INFLIGHT_STALE_MS = 15_000;
+const MAX_IFRAMES = 8;
 
 const MODIFIER_BITS = {
   Alt: 1,
@@ -153,6 +154,13 @@ export class CdpEngine {
     this.refCache = new Map();
     /** @type {Map<number, { frameId: string, contextId: number }>} */
     this.isolatedWorlds = new Map();
+    /** @type {Map<number, Map<string, { frameId: string, contextId: number, url: string, origin: string, topOrigin: string, offsetX: number, offsetY: number }>>} */
+    this.frameWorlds = new Map();
+    /** @type {Map<number, number>} tabId -> next monotonic frame index */
+    this.frameKeyCounter = new Map();
+    /** @type {Map<number, Map<string, string>>} tabId -> (frameId -> frameKey) */
+    this.frameIdToKey = new Map();
+    this._policy = { strict: true, extraBlockedDomains: [] };
     /** @type {Map<number, { type: string, message: string, url: string, hasBrowserHandler: boolean, ts: number }>} */
     this.openDialogs = new Map();
     /** @type {Map<number, Set<(err: Error) => void>>} */
@@ -177,6 +185,7 @@ export class CdpEngine {
         const tabId = source.tabId;
         console.debug("[C-Thru] debugger onDetach", { tabId, reason });
         this.isolatedWorlds.delete(tabId);
+        this.frameWorlds.delete(tabId);
         this.openDialogs.delete(tabId);
         this.inflightRequests.delete(tabId);
         this.lastNetworkActivityAt.delete(tabId);
@@ -206,10 +215,39 @@ export class CdpEngine {
     this.networkMap.delete(tabId);
     this.networkLogs.delete(tabId);
     this.refCache.delete(tabId);
+    this.frameWorlds.delete(tabId);
+    this.frameKeyCounter.delete(tabId);
+    this.frameIdToKey.delete(tabId);
     this.openDialogs.delete(tabId);
     this.inflightRequests.delete(tabId);
     this.lastNetworkActivityAt.delete(tabId);
     this.lastActionAt.delete(tabId);
+  }
+
+  setPolicy({ strict = true, extraBlockedDomains = [] } = {}) {
+    this._policy = {
+      strict: Boolean(strict),
+      extraBlockedDomains: Array.isArray(extraBlockedDomains) ? [...extraBlockedDomains] : [],
+    };
+  }
+
+  clearAllFrameWorlds() {
+    this.frameWorlds.clear();
+  }
+
+  _getOrAssignFrameKey(tabId, frameId) {
+    let idMap = this.frameIdToKey.get(tabId);
+    if (!idMap) {
+      idMap = new Map();
+      this.frameIdToKey.set(tabId, idMap);
+    }
+    const existing = idMap.get(frameId);
+    if (existing) return existing;
+    const next = (this.frameKeyCounter.get(tabId) || 0) + 1;
+    this.frameKeyCounter.set(tabId, next);
+    const key = `f${next}`;
+    idMap.set(frameId, key);
+    return key;
   }
 
   _markTabAction(tabId) {
@@ -393,17 +431,45 @@ export class CdpEngine {
         this.isolatedWorlds.delete(tabId);
       }
       if (!params.frame?.parentId) {
+        this.frameWorlds.delete(tabId);
+        this.frameKeyCounter.delete(tabId);
+        this.frameIdToKey.delete(tabId);
         this.inflightRequests.delete(tabId);
+      } else if (params.frame?.id) {
+        this.frameIdToKey.get(tabId)?.delete(params.frame.id);
+        const frames = this.frameWorlds.get(tabId);
+        if (frames) {
+          for (const [fk, entry] of frames.entries()) {
+            if (entry.frameId === params.frame.id) frames.delete(fk);
+          }
+        }
+      }
+      return;
+    }
+    if (method === "Page.frameDetached" && params.frameId) {
+      this.frameIdToKey.get(tabId)?.delete(params.frameId);
+      const frames = this.frameWorlds.get(tabId);
+      if (frames) {
+        for (const [fk, entry] of frames.entries()) {
+          if (entry.frameId === params.frameId) frames.delete(fk);
+        }
       }
       return;
     }
     if (method === "Runtime.executionContextsCleared") {
       this.isolatedWorlds.delete(tabId);
+      this.frameWorlds.delete(tabId);
       return;
     }
     if (method === "Runtime.executionContextDestroyed") {
       if (this.isolatedWorlds.get(tabId)?.contextId === params.executionContextId) {
         this.isolatedWorlds.delete(tabId);
+      }
+      const frames = this.frameWorlds.get(tabId);
+      if (frames) {
+        for (const [fk, entry] of frames.entries()) {
+          if (entry.contextId === params.executionContextId) frames.delete(fk);
+        }
       }
       return;
     }
@@ -645,6 +711,9 @@ export class CdpEngine {
 
   detachTab(tabId) {
     this.isolatedWorlds.delete(tabId);
+    this.frameWorlds.delete(tabId);
+    this.frameKeyCounter.delete(tabId);
+    this.frameIdToKey.delete(tabId);
     this.openDialogs.delete(tabId);
     this.dialogWaiters.delete(tabId);
     this.inflightRequests.delete(tabId);
@@ -674,6 +743,9 @@ export class CdpEngine {
       ...this.openDialogs.keys(),
     ]);
     this.isolatedWorlds.clear();
+    this.frameWorlds.clear();
+    this.frameKeyCounter.clear();
+    this.frameIdToKey.clear();
     this.openDialogs.clear();
     this.dialogWaiters.clear();
     await Promise.all(Array.from(ids, (id) => this.detachTab(id)));
@@ -869,17 +941,238 @@ export class CdpEngine {
     return this._eval(tabId, expression, { ...options, world: "main" });
   }
 
+  _parseRef(ref) {
+    const clean = String(ref || "").replace(/[^a-zA-Z0-9_-]/g, "");
+    const m = clean.match(/^(f\d+)_(e\d+)$/);
+    if (m) {
+      return { rawRef: clean, frameKey: m[1], localRef: m[2] };
+    }
+    return { rawRef: clean, frameKey: null, localRef: clean };
+  }
+
+  _assertFramePolicyAllowed(entry, { strict = this._policy.strict, extraBlockedDomains = this._policy.extraBlockedDomains } = {}) {
+    if (!entry) throw new Error("Frame reference is stale. Call read_page again.");
+    const urlCheck = checkUrlAllowed(entry.url || "", extraBlockedDomains, { allowFileScheme: true });
+    if (!urlCheck.allowed) {
+      throw new Error(`Blocked iframe destination (${urlCheck.reason}).`);
+    }
+    if (strict) {
+      if (!entry.origin || entry.origin === "null") {
+        throw new Error("Blocked in Work Strict: iframe has an opaque or unverifiable origin.");
+      }
+      if (entry.topOrigin && entry.origin !== entry.topOrigin) {
+        throw new Error("Blocked in Work Strict: cross-origin iframe access is disabled.");
+      }
+    }
+  }
+
+  async _evalInFrame(tabId, frameKey, expression, opts = {}) {
+    if (!frameKey) {
+      return this._evalIsolated(tabId, expression, opts);
+    }
+    this.assertNoOpenDialog(tabId);
+    const entry = this.frameWorlds.get(tabId)?.get(frameKey);
+    if (!entry || !Number.isInteger(entry.contextId)) {
+      throw new Error(STALE_REF_MSG(frameKey));
+    }
+    this._assertFramePolicyAllowed(entry);
+    const strict = Boolean(this._policy.strict);
+    // Validate live frame origin BEFORE executing expression so mutating scripts never run on a navigated/opaque frame
+    const wrappedExpr = `(() => {
+      const __liveUrl = String(location.href || '');
+      const __liveOrigin = String(window.origin || '');
+      const __strict = ${strict};
+      const __expectedOrigin = ${JSON.stringify(entry.origin || "")};
+      const __expectedTopOrigin = ${JSON.stringify(entry.topOrigin || "")};
+      if (__strict) {
+        if (!__liveOrigin || __liveOrigin === 'null') {
+          throw new Error('Blocked in Work Strict: iframe has an opaque or unverifiable origin.');
+        }
+        if (__expectedTopOrigin && __liveOrigin !== __expectedTopOrigin) {
+          throw new Error('Blocked in Work Strict: cross-origin iframe access is disabled.');
+        }
+      }
+      if (__expectedOrigin && __liveOrigin && __liveOrigin !== __expectedOrigin) {
+        throw new Error('Aborted: iframe origin changed before execution. Call read_page again.');
+      }
+      const __res = (${expression});
+      return { __cthruFrameEnvelope: true, liveUrl: __liveUrl, liveOrigin: __liveOrigin, value: __res };
+    })()`;
+    const res = await this.send(tabId, "Runtime.evaluate", {
+      expression: wrappedExpr,
+      contextId: entry.contextId,
+      returnByValue: true,
+      awaitPromise: Boolean(opts?.awaitPromise),
+    });
+    if (res.exceptionDetails) {
+      const msg =
+        res.exceptionDetails.exception?.description ||
+        res.exceptionDetails.text ||
+        "Evaluation error";
+      throw new Error(msg);
+    }
+    const val = res.result?.value;
+    if (!val || typeof val !== "object" || val.__cthruFrameEnvelope !== true) {
+      throw new Error("Blocked: could not verify iframe execution context.");
+    }
+    const liveEntry = {
+      ...entry,
+      url: val.liveUrl || entry.url,
+      origin: val.liveOrigin || entry.origin,
+    };
+    try {
+      this._assertFramePolicyAllowed(liveEntry);
+    } catch (err) {
+      this.frameWorlds.get(tabId)?.delete(frameKey);
+      throw err;
+    }
+    entry.url = scrubUrl(liveEntry.url);
+    entry.origin = liveEntry.origin;
+    return val.value;
+  }
+
+  async _assertFrameHitTestSafe(tabId, frameKey, cx, cy, allowSensitive, strict) {
+    const entry = this.frameWorlds.get(tabId)?.get(frameKey);
+    if (!entry) throw new Error(STALE_REF_MSG(frameKey));
+    // 1. Verify CDP hit-test frameId strictly matches the intended frame (fail closed if missing or mismatched)
+    const loc = await this.send(tabId, "DOM.getNodeForLocation", {
+      x: Math.round(cx),
+      y: Math.round(cy),
+      includeUserAgentShadowDOM: true,
+    }).catch(() => null);
+    if (!loc?.frameId) {
+      throw new Error(
+        `Blocked: could not verify target frame identity at (${Math.round(cx)}, ${Math.round(cy)}).`
+      );
+    }
+    if (loc.frameId !== entry.frameId) {
+      throw new Error(
+        `Blocked: a different frame (${loc.frameId}) overlays the target iframe at (${Math.round(cx)}, ${Math.round(cy)}).`
+      );
+    }
+    // 2. Verify top document's topmost element at (cx, cy) is actually an iframe (no overlapping password field/modal!)
+    const topHit = await this._evalIsolated(
+      tabId,
+      `(() => {
+        let cur = document.elementFromPoint(${Number(cx)}, ${Number(cy)});
+        while (cur && cur.shadowRoot && typeof cur.shadowRoot.elementFromPoint === 'function') {
+          const inner = cur.shadowRoot.elementFromPoint(${Number(cx)}, ${Number(cy)});
+          if (!inner || inner === cur) break;
+          cur = inner;
+        }
+        return cur ? cur.tagName : null;
+      })()`
+    ).catch(() => null);
+    if (!topHit || !["IFRAME", "FRAME"].includes(topHit)) {
+      throw new Error(
+        `Blocked: another element (${topHit || "unknown"}) overlays the target iframe at (${Math.round(cx)}, ${Math.round(cy)}).`
+      );
+    }
+    // 3. Verify the actual element receiving the event inside the target iframe is not sensitive
+    const localX = cx - entry.offsetX;
+    const localY = cy - entry.offsetY;
+    const innerProbe = await this._evalInFrame(
+      tabId,
+      frameKey,
+      `(() => {
+        ${IS_SENSITIVE_FN}
+        let cur = document.elementFromPoint(${Number(localX)}, ${Number(localY)});
+        while (cur && cur.shadowRoot && typeof cur.shadowRoot.elementFromPoint === 'function') {
+          const inner = cur.shadowRoot.elementFromPoint(${Number(localX)}, ${Number(localY)});
+          if (!inner || inner === cur) break;
+          cur = inner;
+        }
+        if (!cur || ['IFRAME', 'FRAME', 'FENCEDFRAME', 'OBJECT', 'EMBED'].includes(cur.tagName)) {
+          return { status: 'unknown', sensitive: true };
+        }
+        const sensitive = __cthruIsSensitive(cur) || Boolean(cur.closest && cur.closest('input[type="password"]'));
+        return { status: 'known', sensitive };
+      })()`
+    ).catch(() => ({ status: "unknown", sensitive: true }));
+    if (innerProbe.status === "unknown") {
+      throw new Error("Blocked: could not verify the target element inside the iframe.");
+    }
+    if (innerProbe.sensitive && !allowSensitive) {
+      throw new Error("Blocked: target inside iframe is a sensitive password/payment field.");
+    }
+    void strict;
+  }
+
+  async _assertFrameActiveElementSafe(tabId, frameKey, allowSensitive) {
+    // 1. Ensure top-level focus is still inside an iframe (not redirected to a top-level password input)
+    const topActive = await this._evalIsolated(
+      tabId,
+      `(() => {
+        let cur = document.activeElement;
+        while (cur && cur.shadowRoot && cur.shadowRoot.activeElement) cur = cur.shadowRoot.activeElement;
+        return cur ? cur.tagName : null;
+      })()`
+    ).catch(() => null);
+    if (!topActive || !["IFRAME", "FRAME"].includes(topActive)) {
+      throw new Error("Blocked: focus left the target iframe before typing.");
+    }
+    // 2. Verify the target iframe itself has focus and inspect its actual document.activeElement
+    const innerActive = await this._evalInFrame(
+      tabId,
+      frameKey,
+      `(() => {
+        ${IS_SENSITIVE_FN}
+        if (typeof document.hasFocus !== 'function' || document.hasFocus() !== true) {
+          return { status: 'not_focused', sensitive: true };
+        }
+        let cur = document.activeElement;
+        while (cur && cur.shadowRoot && cur.shadowRoot.activeElement) cur = cur.shadowRoot.activeElement;
+        if (!cur || cur === document.body || cur === document.documentElement || ['IFRAME', 'FRAME', 'FENCEDFRAME'].includes(cur.tagName)) {
+          return { status: 'unknown', sensitive: true };
+        }
+        const sensitive = __cthruIsSensitive(cur) || Boolean(cur.closest && cur.closest('input[type="password"]'));
+        return { status: 'known', sensitive };
+      })()`
+    ).catch(() => ({ status: "unknown", sensitive: true }));
+    if (innerActive.status === "not_focused") {
+      throw new Error("Blocked: target iframe does not have focus before typing.");
+    }
+    if (innerActive.status === "unknown") {
+      throw new Error("Blocked: could not verify the focused element inside the iframe.");
+    }
+    if (innerActive.sensitive && !allowSensitive) {
+      throw new Error("Blocked: focused element inside iframe is a sensitive password/payment field.");
+    }
+  }
+
+  async _getFrameViewportOffset(tabId, frameId) {
+    try {
+      const owner = await this.send(tabId, "DOM.getFrameOwner", { frameId });
+      if (!owner?.backendNodeId) return null;
+      const box = await this.send(tabId, "DOM.getBoxModel", { backendNodeId: owner.backendNodeId });
+      const content = box?.model?.content;
+      if (!Array.isArray(content) || content.length < 6) return null;
+      const x = Number(content[0]);
+      const y = Number(content[1]);
+      const w = Number(content[2]) - x;
+      const h = Number(content[5]) - y;
+      if (!Number.isFinite(x) || !Number.isFinite(y) || w < 4 || h < 4) return null;
+      return { offsetX: x, offsetY: y, width: w, height: h };
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Live DOM sensitivity probe BEFORE policy evaluation (prevents cold-cache,
    * find_elements overwrite, coordinate-click, and activeElement bypasses).
    */
   async probeSensitiveTarget(tabId, { ref, x, y, checkActive = false } = {}) {
     try {
-      const safeRef = ref ? String(ref).replace(/[^a-zA-Z0-9_-]/g, "") : "";
+      const { rawRef, frameKey, localRef } = this._parseRef(ref);
       const nx = Number.isFinite(Number(x)) ? Number(x) : null;
       const ny = Number.isFinite(Number(y)) ? Number(y) : null;
-      const res = await this._evalIsolated(
+      if (frameKey && !this.frameWorlds.get(tabId)?.has(frameKey)) {
+        return { status: "unknown", sensitive: true };
+      }
+      const res = await this._evalInFrame(
         tabId,
+        frameKey,
         `(() => {
           ${IS_SENSITIVE_FN}
           ${REF_REGISTRY_FN}
@@ -900,8 +1193,8 @@ export class CdpEngine {
             return cur;
           }
           let el = null;
-          if (${JSON.stringify(safeRef)}) {
-            el = __cthruLookupRef(${JSON.stringify(safeRef)});
+          if (${JSON.stringify(localRef)}) {
+            el = __cthruLookupRef(${JSON.stringify(localRef)});
           } else if (${nx !== null && ny !== null}) {
             el = deepElementFromPoint(${nx ?? -1}, ${ny ?? -1});
           } else if (${Boolean(checkActive)}) {
@@ -918,6 +1211,7 @@ export class CdpEngine {
         })()`
       );
       if (res?.status === "known" && typeof res.sensitive === "boolean") return res;
+      void rawRef;
     } catch {
       // The caller must treat unavailable inspection as a separate policy outcome.
     }
@@ -938,21 +1232,22 @@ export class CdpEngine {
    * Look up an element ref and refresh its current viewport bounding rect + live sensitivity.
    */
   async resolveRef(tabId, ref) {
-    const safeRef = String(ref || "").replace(/[^a-zA-Z0-9_-]/g, "");
-    if (!safeRef) throw new Error("Invalid ref ID");
-    const info = await this._evalIsolated(
+    const { rawRef, frameKey, localRef } = this._parseRef(ref);
+    if (!rawRef || !localRef) throw new Error("Invalid ref ID");
+    const info = await this._evalInFrame(
       tabId,
+      frameKey,
       `(() => {
         ${IS_SENSITIVE_FN}
         ${REF_REGISTRY_FN}
-        const el = __cthruLookupRef(${JSON.stringify(safeRef)});
+        const el = __cthruLookupRef(${JSON.stringify(localRef)});
         if (!el) return null;
         const r = el.getBoundingClientRect();
         const cx = r.left + r.width / 2;
         const cy = r.top + r.height / 2;
         const sensitive = __cthruIsSensitive(el);
         return {
-          ref: ${JSON.stringify(safeRef)},
+          ref: ${JSON.stringify(rawRef)},
           tag: el.tagName.toLowerCase(),
           sensitive,
           inViewport: r.width > 0 && r.height > 0 && cx >= 0 && cx <= window.innerWidth && cy >= 0 && cy <= window.innerHeight,
@@ -963,12 +1258,51 @@ export class CdpEngine {
       })()`
     );
     if (!info) {
-      throw new Error(STALE_REF_MSG(safeRef));
+      throw new Error(STALE_REF_MSG(rawRef));
+    }
+    if (frameKey) {
+      const entry = this.frameWorlds.get(tabId)?.get(frameKey);
+      if (!entry) throw new Error(STALE_REF_MSG(rawRef));
+      const freshOffset = await this._getFrameViewportOffset(tabId, entry.frameId);
+      const ox = freshOffset ? freshOffset.offsetX : entry.offsetX;
+      const oy = freshOffset ? freshOffset.offsetY : entry.offsetY;
+      entry.offsetX = ox;
+      entry.offsetY = oy;
+      info.frameKey = frameKey;
+      const topCx = info.rect.cx + ox;
+      const topCy = info.rect.cy + oy;
+      const topVp = await this._evalIsolated(
+        tabId,
+        `({ w: window.innerWidth || 0, h: window.innerHeight || 0 })`
+      ).catch(() => null);
+      const inTopVp = topVp && topVp.w > 0 && topVp.h > 0
+        ? topCx >= 0 && topCx < topVp.w && topCy >= 0 && topCy < topVp.h
+        : true;
+      info.inViewport = Boolean(info.inViewport && inTopVp);
+      info.rect = {
+        x: info.rect.x + ox,
+        y: info.rect.y + oy,
+        width: info.rect.width,
+        height: info.rect.height,
+        cx: topCx,
+        cy: topCy,
+      };
     }
     return info;
   }
 
-  async readPage(tabId, { interactive_only = false, max_depth = 15, viewport_only = true, ref = null } = {}) {
+  async readPage(
+    tabId,
+    {
+      interactive_only = false,
+      max_depth = 15,
+      viewport_only = true,
+      ref = null,
+      include_iframes = true,
+      strict = false,
+      extraBlockedDomains = [],
+    } = {}
+  ) {
     const openDlg = this.getOpenDialog(tabId);
     if (openDlg) {
       const tab = await chrome.tabs.get(tabId).catch(() => ({}));
@@ -982,12 +1316,15 @@ export class CdpEngine {
         text: `[BROWSER ${notice.type.toUpperCase()} DIALOG OPEN: ${JSON.stringify(notice.message)} — ${notice.action_required}]`,
       };
     }
-    const safeRootRef = ref ? String(ref).replace(/[^a-zA-Z0-9_-]/g, "") : "";
-    if (ref && !safeRootRef) {
+    const { rawRef: safeRootRef, frameKey: rootFrameKey, localRef: rootLocalRef } = ref
+      ? this._parseRef(ref)
+      : { rawRef: "", frameKey: null, localRef: "" };
+    if (ref && (!safeRootRef || !rootLocalRef)) {
       throw new Error("Invalid ref ID");
     }
-    const data = await this._evalIsolated(
+    const data = await this._evalInFrame(
       tabId,
+      rootFrameKey,
       `(() => {
         ${IS_SENSITIVE_FN}
         ${REF_REGISTRY_FN}
@@ -1000,7 +1337,8 @@ export class CdpEngine {
         const START_TS = performance.now();
         const MAX_DEPTH = ${Math.min(Math.max(Math.round(Number(max_depth)) || 15, 1), 25)};
         const INTERACTIVE_ONLY = ${Boolean(interactive_only)};
-        const ROOT_REF = ${JSON.stringify(safeRootRef)};
+        const ROOT_REF = ${JSON.stringify(rootLocalRef)};
+        const REF_PREFIX = ${JSON.stringify(rootFrameKey ? `${rootFrameKey}_` : "")};
         const VIEWPORT_ONLY = !ROOT_REF && ${Boolean(viewport_only)};
         const CONTAINER_SEL = 'tr, li, article, dialog, [role="row"], [role="listitem"]';
 
@@ -1129,7 +1467,7 @@ export class CdpEngine {
             let refPart = '';
             const sensitive = __cthruIsSensitive(node);
             if (interactive || isHeading) {
-              const refId = __cthruAssignRef(node);
+              const refId = REF_PREFIX + __cthruAssignRef(node);
               refs[refId] = {
                 tag: tag.toLowerCase(),
                 role: role || tag.toLowerCase(),
@@ -1249,13 +1587,216 @@ export class CdpEngine {
       cache.set(k, v);
     }
 
+    let combinedText = data.text || "";
+    let totalRefs = data.ref_count || 0;
+    let truncated = Boolean(data.truncated);
+    let iframeCount = 0;
+
+    if (include_iframes !== false && !safeRootRef && !truncated && !data.is_pdf) {
+      const topOrigin = (() => {
+        try { return new URL(data.url || "").origin; } catch { return ""; }
+      })();
+      const frameTreeRes = await this.send(tabId, "Page.getFrameTree", {}).catch(() => null);
+      const childFrames = [];
+      const collectFrames = (node) => {
+        if (!node) return;
+        for (const child of node.childFrames || []) {
+          if (child?.frame?.id) childFrames.push(child.frame);
+          collectFrames(child);
+        }
+      };
+      collectFrames(frameTreeRes?.frameTree);
+
+      const frameMap = new Map();
+      this.frameWorlds.set(tabId, frameMap);
+      let remainingChars = Math.max(0, 50_000 - combinedText.length);
+      let frameAttempts = 0;
+      const topW = Number(data.viewport?.width) || 0;
+      const topH = Number(data.viewport?.height) || 0;
+
+      for (const cf of childFrames) {
+        if (frameAttempts >= MAX_IFRAMES || remainingChars < 400) break;
+        const frameUrl = String(cf.url || "").trim();
+        if (!frameUrl || !/^https?:\/\//i.test(frameUrl)) continue;
+        const urlCheck = checkUrlAllowed(frameUrl, extraBlockedDomains, { allowFileScheme: true });
+        if (!urlCheck.allowed) continue;
+        let frameOrigin = "";
+        try { frameOrigin = new URL(frameUrl).origin; } catch { continue; }
+        if (strict && (!frameOrigin || frameOrigin === "null" || (topOrigin && frameOrigin !== topOrigin))) continue;
+
+        frameAttempts += 1;
+        const box = await this._getFrameViewportOffset(tabId, cf.id);
+        if (!box) continue;
+
+        let ctxId;
+        try {
+          const wRes = await this.send(tabId, "Page.createIsolatedWorld", {
+            frameId: cf.id,
+            worldName: "cthru_isolated",
+          });
+          ctxId = wRes?.executionContextId;
+        } catch {
+          continue;
+        }
+        if (!Number.isInteger(ctxId)) continue;
+
+        const frameKey = this._getOrAssignFrameKey(tabId, cf.id);
+        const frameBudget = Math.min(remainingChars - 120, 12_000);
+        if (frameBudget < 200) break;
+
+        let frameRes;
+        try {
+          const evalRes = await this.send(tabId, "Runtime.evaluate", {
+            contextId: ctxId,
+            returnByValue: true,
+            expression: `(() => {
+              ${IS_SENSITIVE_FN}
+              ${REF_REGISTRY_FN}
+              __cthruPruneReg();
+              const INTERACTIVE = new Set(['A','BUTTON','INPUT','SELECT','TEXTAREA','SUMMARY','OPTION']);
+              const MAX_CHARS = ${frameBudget};
+              const MAX_DEPTH = ${Math.min(Math.max(Number(max_depth) || 12, 1), 15)};
+              const INTERACTIVE_ONLY = ${Boolean(interactive_only)};
+              const VIEWPORT_ONLY = ${Boolean(viewport_only)};
+              const OFFSET_X = ${Number(box.offsetX) || 0};
+              const OFFSET_Y = ${Number(box.offsetY) || 0};
+              const TOP_W = ${topW};
+              const TOP_H = ${topH};
+              const lines = [];
+              const refs = {};
+              let totalChars = 0;
+              let trunc = false;
+              function inVisibleViewport(rect) {
+                if (!VIEWPORT_ONLY) return true;
+                if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= window.innerHeight || rect.left >= window.innerWidth) {
+                  return false;
+                }
+                if (TOP_W > 0 && TOP_H > 0) {
+                  const topL = rect.left + OFFSET_X;
+                  const topR = rect.right + OFFSET_X;
+                  const topT = rect.top + OFFSET_Y;
+                  const topB = rect.bottom + OFFSET_Y;
+                  if (topB <= 0 || topR <= 0 || topT >= TOP_H || topL >= TOP_W) return false;
+                }
+                return true;
+              }
+              function walk(node, depth) {
+                if (trunc || !node || depth > MAX_DEPTH) return;
+                if (node.nodeType !== 1) return;
+                const tag = node.tagName;
+                if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'SVG') return;
+                const style = window.getComputedStyle(node);
+                if (style && (style.display === 'none' || style.visibility === 'hidden')) return;
+                const rect = node.getBoundingClientRect();
+                const isInt = INTERACTIVE.has(tag) || Boolean(node.getAttribute('role') && ['button','link','textbox','checkbox','radio','combobox','menuitem','tab'].includes(node.getAttribute('role')));
+                const sensitive = __cthruIsSensitive(node);
+                let directText = '';
+                for (const ch of node.childNodes) {
+                  if (ch.nodeType === 3) directText += ch.textContent || '';
+                }
+                directText = directText.replace(/\\s+/g, ' ').trim();
+                const label = sensitive
+                  ? '[SENSITIVE]'
+                  : (node.getAttribute('aria-label') || node.getAttribute('placeholder') || directText || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+                if ((isInt || (!INTERACTIVE_ONLY && label)) && rect.width > 0 && rect.height > 0 && inVisibleViewport(rect)) {
+                  let refPart = '';
+                  if (isInt) {
+                    const localRef = __cthruAssignRef(node);
+                    const fullRef = ${JSON.stringify(frameKey + "_")} + localRef;
+                    refs[fullRef] = {
+                      tag: tag.toLowerCase(),
+                      role: node.getAttribute('role') || tag.toLowerCase(),
+                      sensitive,
+                      rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+                    };
+                    refPart = '[' + fullRef + '] ';
+                  }
+                  const desc = node.getAttribute('role') || tag.toLowerCase();
+                  const line = '  '.repeat(Math.min(depth, 6)) + refPart + desc + (label ? ' ' + JSON.stringify(label) : '');
+                  if (totalChars + line.length + 1 > MAX_CHARS && lines.length > 0) {
+                    trunc = true;
+                    return;
+                  }
+                  lines.push(line);
+                  totalChars += line.length + 1;
+                }
+                if (node.shadowRoot) {
+                  for (const sChild of node.shadowRoot.children) {
+                    walk(sChild, depth + 1);
+                    if (trunc) break;
+                  }
+                }
+                if (!trunc) {
+                  for (const child of node.children) {
+                    walk(child, depth + 1);
+                    if (trunc) break;
+                  }
+                }
+              }
+              if (document.body) walk(document.body, 0);
+              return {
+                liveUrl: String(location.href || ''),
+                liveOrigin: String(window.origin || ''),
+                lines,
+                refs,
+                truncated: trunc,
+              };
+            })()`,
+          });
+          if (evalRes.exceptionDetails) continue;
+          frameRes = evalRes.result?.value;
+        } catch {
+          continue;
+        }
+
+        if (!frameRes || !Array.isArray(frameRes.lines) || frameRes.lines.length === 0) continue;
+
+        // Validate live execution-context URL & security origin AFTER reading (prevents nav race & opaque origins)
+        const liveUrl = String(frameRes.liveUrl || frameUrl);
+        const liveOrigin = String(frameRes.liveOrigin || frameOrigin);
+        const liveCheck = checkUrlAllowed(liveUrl, extraBlockedDomains, { allowFileScheme: true });
+        if (!liveCheck.allowed) continue;
+        if (strict && (!liveOrigin || liveOrigin === "null" || (topOrigin && liveOrigin !== topOrigin))) continue;
+
+        frameMap.set(frameKey, {
+          frameId: cf.id,
+          contextId: ctxId,
+          url: scrubUrl(liveUrl),
+          origin: liveOrigin,
+          topOrigin,
+          offsetX: box.offsetX,
+          offsetY: box.offsetY,
+        });
+        for (const [fk, fv] of Object.entries(frameRes.refs || {})) {
+          cache.set(fk, {
+            ...fv,
+            rect: fv?.rect
+              ? {
+                  x: fv.rect.x + box.offsetX,
+                  y: fv.rect.y + box.offsetY,
+                  width: fv.rect.width,
+                  height: fv.rect.height,
+                }
+              : undefined,
+          });
+          totalRefs += 1;
+        }
+        const section = `\n\n--- [IFRAME ${frameKey}: ${scrubUrl(liveOrigin)}] ---\n${frameRes.lines.join("\n")}`;
+        combinedText += section;
+        remainingChars = Math.max(0, remainingChars - section.length);
+        if (frameRes.truncated) truncated = true;
+        iframeCount += 1;
+      }
+    }
+
     return {
       url: scrubUrl(data.url),
-      title: data.title,
+      title: redactTokenLike(String(data.title || "")).slice(0, 512),
       viewport: data.viewport,
-      ref_count: data.ref_count,
-      truncated: data.truncated,
-      text: data.text,
+      ref_count: totalRefs,
+      ...(iframeCount > 0 ? { iframe_count: iframeCount } : {}),
+      truncated,
+      text: combinedText,
     };
   }
 
@@ -1730,10 +2271,11 @@ export class CdpEngine {
     if (ref) {
       let info = await this.resolveRef(tabId, ref);
       if (!info.inViewport) {
-        const safeRef = String(ref).replace(/[^a-zA-Z0-9_-]/g, "");
-        await this._evalIsolated(
+        const { frameKey, localRef } = this._parseRef(ref);
+        await this._evalInFrame(
           tabId,
-          `(() => { ${REF_REGISTRY_FN} __cthruLookupRef(${JSON.stringify(safeRef)})?.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); })()`
+          frameKey,
+          `(() => { ${REF_REGISTRY_FN} __cthruLookupRef(${JSON.stringify(localRef)})?.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); })()`
         );
         info = await this.resolveRef(tabId, ref);
       }
@@ -1948,10 +2490,11 @@ export class CdpEngine {
         throw new Error("Blocked: target element is a sensitive password/payment field.");
       }
       if (!info.inViewport) {
-        const safeRef = String(ref).replace(/[^a-zA-Z0-9_-]/g, "");
-        await this._evalIsolated(
+        const { frameKey, localRef } = this._parseRef(ref);
+        await this._evalInFrame(
           tabId,
-          `(() => { ${REF_REGISTRY_FN} __cthruLookupRef(${JSON.stringify(safeRef)})?.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); })()`
+          frameKey,
+          `(() => { ${REF_REGISTRY_FN} __cthruLookupRef(${JSON.stringify(localRef)})?.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); })()`
         );
         info = await this.resolveRef(tabId, ref);
       }
@@ -1985,11 +2528,16 @@ export class CdpEngine {
       y: cy,
     });
 
+    const targetFrameKey = ref ? this._parseRef(ref).frameKey : null;
     const mask = BUTTON_MASKS[button] || 1;
     const clicks = double_click ? 2 : 1;
     try {
       for (let i = 1; i <= clicks; i++) {
-        if (!allowSensitive) await this.assertSafeTarget(tabId, { x: cx, y: cy }, strict);
+        if (targetFrameKey) {
+          await this._assertFrameHitTestSafe(tabId, targetFrameKey, cx, cy, allowSensitive, strict);
+        } else if (!allowSensitive) {
+          await this.assertSafeTarget(tabId, { x: cx, y: cy }, strict);
+        }
         await this.send(tabId, "Input.dispatchMouseEvent", {
           type: "mousePressed",
           x: cx,
@@ -2029,10 +2577,11 @@ export class CdpEngine {
     if (ref) {
       let info = await this.resolveRef(tabId, ref);
       if (!info.inViewport) {
-        const safeRef = String(ref).replace(/[^a-zA-Z0-9_-]/g, "");
-        await this._evalIsolated(
+        const { frameKey, localRef } = this._parseRef(ref);
+        await this._evalInFrame(
           tabId,
-          `(() => { ${REF_REGISTRY_FN} __cthruLookupRef(${JSON.stringify(safeRef)})?.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); })()`
+          frameKey,
+          `(() => { ${REF_REGISTRY_FN} __cthruLookupRef(${JSON.stringify(localRef)})?.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); })()`
         );
         info = await this.resolveRef(tabId, ref);
       }
@@ -2060,7 +2609,12 @@ export class CdpEngine {
       waitForArrive: true,
     });
 
-    if (!allowSensitive) await this.assertSafeTarget(tabId, { x: cx, y: cy }, strict);
+    const hoverFrameKey = ref ? this._parseRef(ref).frameKey : null;
+    if (hoverFrameKey) {
+      await this._assertFrameHitTestSafe(tabId, hoverFrameKey, cx, cy, allowSensitive, strict);
+    } else if (!allowSensitive) {
+      await this.assertSafeTarget(tabId, { x: cx, y: cy }, strict);
+    }
     await this.send(tabId, "Input.dispatchMouseEvent", {
       type: "mouseMoved",
       x: cx,
@@ -2081,14 +2635,15 @@ export class CdpEngine {
           throw new Error(`Blocked: drag ${roleLabel} element is a sensitive password/payment field.`);
         }
         if (!info.inViewport) {
-          const safeRef = String(epRef).replace(/[^a-zA-Z0-9_-]/g, "");
-          await this._evalIsolated(
+          const { frameKey, localRef } = this._parseRef(epRef);
+          await this._evalInFrame(
             tabId,
-            `(() => { ${REF_REGISTRY_FN} __cthruLookupRef(${JSON.stringify(safeRef)})?.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); })()`
+            frameKey,
+            `(() => { ${REF_REGISTRY_FN} __cthruLookupRef(${JSON.stringify(localRef)})?.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); })()`
           );
           info = await this.resolveRef(tabId, epRef);
         }
-        return { x: info.rect.cx, y: info.rect.cy, rect: info.rect, label: info.label || epRef };
+        return { x: info.rect.cx, y: info.rect.cy, rect: info.rect, label: info.label || epRef, frameKey: info.frameKey || null };
       }
       const nx = Number(epX);
       const ny = Number(epY);
@@ -2120,8 +2675,14 @@ export class CdpEngine {
       x: start.x,
       y: start.y,
     });
-    if (!allowSensitive) {
+    if (start.frameKey) {
+      await this._assertFrameHitTestSafe(tabId, start.frameKey, start.x, start.y, allowSensitive, strict);
+    } else if (!allowSensitive) {
       await this.assertSafeTarget(tabId, { x: start.x, y: start.y }, strict);
+    }
+    if (end.frameKey) {
+      await this._assertFrameHitTestSafe(tabId, end.frameKey, end.x, end.y, allowSensitive, strict);
+    } else if (!allowSensitive) {
       await this.assertSafeTarget(tabId, { x: end.x, y: end.y }, strict);
     }
     await this.send(tabId, "Input.dispatchMouseEvent", {
@@ -2315,6 +2876,7 @@ export class CdpEngine {
       };
     }
     const beforeSnap = await this._capturePageSnapshot(tabId);
+    const typeFrameKey = ref ? this._parseRef(ref).frameKey : null;
     if (ref) {
       const clickRes = await this.click(tabId, agentMeta, { ref, allowSensitive, strict, _skipOutcome: true });
       if (clickRes?.open_dialog) {
@@ -2322,10 +2884,15 @@ export class CdpEngine {
       }
     }
     if (clear_first) {
-      if (!allowSensitive) await this.assertSafeTarget(tabId, { checkActive: true }, strict);
+      if (typeFrameKey) {
+        await this._assertFrameActiveElementSafe(tabId, typeFrameKey, allowSensitive);
+      } else if (!allowSensitive) {
+        await this.assertSafeTarget(tabId, { checkActive: true }, strict);
+      }
       try {
-        await this._evalIsolated(
+        await this._evalInFrame(
           tabId,
+          typeFrameKey,
           `(() => {
             const el = document.activeElement;
             if (!el) return;
@@ -2355,7 +2922,11 @@ export class CdpEngine {
       action: `Typing (${String(text).length} chars)`,
       ...(activeRect ? { x: activeRect.cx, y: activeRect.cy, rect: activeRect } : {}),
     }).catch(() => {});
-    if (!allowSensitive) await this.assertSafeTarget(tabId, { checkActive: true }, strict);
+    if (typeFrameKey) {
+      await this._assertFrameActiveElementSafe(tabId, typeFrameKey, allowSensitive);
+    } else if (!allowSensitive) {
+      await this.assertSafeTarget(tabId, { checkActive: true }, strict);
+    }
     const dialogAlreadyOpen = this.openDialogs.has(tabId);
     try {
       await this.send(tabId, "Input.insertText", { text: String(text || "") });
@@ -2463,24 +3034,25 @@ export class CdpEngine {
   async scroll(tabId, agentMeta, { direction = "down", amount = 500, ref } = {}) {
     await this.ensureAttached(tabId);
     if (ref) {
-      const safeRef = String(ref).replace(/[^a-zA-Z0-9_-]/g, "");
-      if (!safeRef) throw new Error("Invalid ref ID");
-      const found = await this._evalIsolated(
+      const { rawRef, frameKey, localRef } = this._parseRef(ref);
+      if (!rawRef || !localRef) throw new Error("Invalid ref ID");
+      const found = await this._evalInFrame(
         tabId,
-        `(() => { ${REF_REGISTRY_FN} const el = __cthruLookupRef(${JSON.stringify(safeRef)}); if (!el) return false; el.scrollIntoView({ behavior: 'instant', block: 'center' }); return true; })()`
+        frameKey,
+        `(() => { ${REF_REGISTRY_FN} const el = __cthruLookupRef(${JSON.stringify(localRef)}); if (!el) return false; el.scrollIntoView({ behavior: 'instant', block: 'center' }); return true; })()`
       );
       if (!found) {
-        throw new Error(STALE_REF_MSG(safeRef));
+        throw new Error(STALE_REF_MSG(rawRef));
       }
-      const info = await this.resolveRef(tabId, safeRef).catch(() => null);
+      const info = await this.resolveRef(tabId, rawRef).catch(() => null);
       this.notifyOverlay(tabId, {
         type: "overlay:action",
         agent: agentMeta,
-        action: `Scrolling to ${info?.label || safeRef}`,
+        action: `Scrolling to ${info?.label || rawRef}`,
         ...(info?.rect ? { x: info.rect.cx, y: info.rect.cy, rect: info.rect } : {}),
       }).catch(() => {});
       this._markTabAction(tabId);
-      return { ok: true, scrolled_to: safeRef };
+      return { ok: true, scrolled_to: rawRef };
     }
     // Strictly coerce and clamp numeric scroll amount (prevents JS injection!)
     const rawNum = Number(amount);
@@ -2549,17 +3121,18 @@ export class CdpEngine {
       rect: info.rect,
       ripple: true,
     }).catch(() => {});
-    const safeRef = String(ref).replace(/[^a-zA-Z0-9_-]/g, "");
+    const { rawRef: safeRef, frameKey, localRef } = this._parseRef(ref);
     const valJson = JSON.stringify(value);
     let result;
     const formDialogAlreadyOpen = this.openDialogs.has(tabId);
     try {
-      result = await this._evalIsolated(
+      result = await this._evalInFrame(
         tabId,
+        frameKey,
         `(() => {
           ${REF_REGISTRY_FN}
           ${IS_SENSITIVE_FN}
-          const el = __cthruLookupRef(${JSON.stringify(safeRef)});
+          const el = __cthruLookupRef(${JSON.stringify(localRef)});
           if (!el) throw new Error(${JSON.stringify(STALE_REF_MSG(safeRef))});
           if (!${allowSensitive} && __cthruIsSensitive(el)) throw new Error('Blocked: target is sensitive.');
           if (${strict} && ['IFRAME', 'FRAME', 'FENCEDFRAME', 'OBJECT', 'EMBED'].includes(el.tagName)) {

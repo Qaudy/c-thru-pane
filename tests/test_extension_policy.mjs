@@ -2461,6 +2461,228 @@ startxref
   api.debugger.attach = origAttach;
 }
 
+// Phase 3 tests: iframe ref parsing, same-origin/cross-origin/blocked-domain filtering, and coordinate translation
+{
+  const { api } = mockBrowser();
+  const engine = new CdpEngine();
+  await engine.ensureAttached(1);
+
+  assert.deepEqual(engine._parseRef("f2_e14"), { rawRef: "f2_e14", frameKey: "f2", localRef: "e14" });
+  assert.deepEqual(engine._parseRef("e5"), { rawRef: "e5", frameKey: null, localRef: "e5" });
+
+  const origSend = api.debugger.sendCommand;
+  let createdFrames = [];
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Page.getFrameTree") {
+      return {
+        frameTree: {
+          frame: { id: "main", url: "https://app.example.com/page" },
+          childFrames: [
+            { frame: { id: "child-same", url: "https://app.example.com/widget" } },
+            { frame: { id: "child-cross", url: "https://widgets.other.org/embed" } },
+            { frame: { id: "child-blocked", url: "https://1password.com/vault" } },
+          ],
+        },
+      };
+    }
+    if (method === "DOM.getFrameOwner") {
+      return { backendNodeId: params.frameId === "child-same" ? 101 : 102 };
+    }
+    if (method === "DOM.getBoxModel") {
+      return { model: { content: [100, 200, 500, 200, 500, 600, 100, 600] } };
+    }
+    if (method === "Page.createIsolatedWorld") {
+      createdFrames.push(params.frameId);
+      if (params.frameId === "main") return { executionContextId: 10 };
+      if (params.frameId === "child-same") return { executionContextId: 21 };
+      if (params.frameId === "child-cross") return { executionContextId: 22 };
+      return { executionContextId: 23 };
+    }
+    if (method === "Runtime.evaluate") {
+      if (params.contextId === 10) {
+        return {
+          result: {
+            value: {
+              url: "https://app.example.com/page",
+              title: "Main Page",
+              viewport: { width: 1280, height: 800, scrollY: 0 },
+              ref_count: 1,
+              truncated: false,
+              refs: { e1: { tag: "button", role: "button", sensitive: false } },
+              text: '[e1] button "Top"',
+            },
+          },
+        };
+      }
+      if (params.contextId === 21) {
+        const expr = String(params.expression || "");
+        if (expr.includes("inViewport")) {
+          return {
+            result: {
+              value: {
+                __cthruFrameEnvelope: true,
+                liveUrl: "https://app.example.com/widget",
+                liveOrigin: "https://app.example.com",
+                value: {
+                  ref: "f1_e1",
+                  tag: "button",
+                  sensitive: false,
+                  inViewport: true,
+                  viewport: { width: 400, height: 400 },
+                  rect: { x: 20, y: 30, width: 80, height: 24, cx: 60, cy: 42 },
+                  label: "Inside Widget",
+                },
+              },
+            },
+          };
+        }
+        return {
+          result: {
+            value: {
+              lines: ['[f1_e1] button "Inside Widget"'],
+              refs: { f1_e1: { tag: "button", role: "button", sensitive: false, rect: { x: 20, y: 30, width: 80, height: 24 } } },
+              truncated: false,
+            },
+          },
+        };
+      }
+      if (params.contextId === 22) {
+        return {
+          result: {
+            value: {
+              lines: ['[f2_e1] link "Cross Origin"'],
+              refs: { f2_e1: { tag: "a", role: "link", sensitive: false, rect: { x: 5, y: 5, width: 50, height: 20 } } },
+              truncated: false,
+            },
+          },
+        };
+      }
+    }
+    return origSend(target, method, params);
+  };
+
+  // In work_strict mode, cross-origin and blocked iframes are skipped; same-origin iframe is read
+  engine.setPolicy({ strict: true, extraBlockedDomains: [] });
+  createdFrames = [];
+  const strictRead = await engine.readPage(1, { strict: true });
+  assert.equal(strictRead.iframe_count, 1);
+  assert.match(strictRead.text, /\[f1_e1\] button "Inside Widget"/);
+  assert.doesNotMatch(strictRead.text, /Cross Origin/);
+  assert.ok(!createdFrames.includes("child-blocked"));
+  assert.ok(!createdFrames.includes("child-cross"));
+
+  // Resolving f1_e1 translates rect by iframe viewport offset (100, 200)
+  const resolvedIframeRef = await engine.resolveRef(1, "f1_e1");
+  assert.equal(resolvedIframeRef.rect.cx, 160);
+  assert.equal(resolvedIframeRef.rect.cy, 242);
+
+  // In home_balanced (strict: false), allowed cross-origin iframe is also read, blocked domain still skipped
+  engine.setPolicy({ strict: false, extraBlockedDomains: [] });
+  createdFrames = [];
+  const balancedRead = await engine.readPage(1, { strict: false });
+  assert.equal(balancedRead.iframe_count, 2);
+  assert.match(balancedRead.text, /\[f2_e1\] link "Cross Origin"/);
+  assert.ok(!createdFrames.includes("child-blocked"));
+
+  // Switching back to work_strict immediately blocks cached cross-origin ref f2_e1
+  engine.setPolicy({ strict: true, extraBlockedDomains: [] });
+  await assert.rejects(engine.resolveRef(1, "f2_e1"), /Work Strict.*cross-origin/i);
+
+  // Overlapping sibling iframe with a different frameId OR missing frameId fails closed
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "DOM.getNodeForLocation") {
+      return { backendNodeId: 555, frameId: "different-overlay-frame" };
+    }
+    return origSend(target, method, params);
+  };
+  await assert.rejects(
+    engine._assertFrameHitTestSafe(1, "f1", 160, 242, false, true),
+    /different frame.*overlays the target iframe/i
+  );
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "DOM.getNodeForLocation") {
+      return { backendNodeId: 555 }; // missing frameId must fail closed
+    }
+    return origSend(target, method, params);
+  };
+  await assert.rejects(
+    engine._assertFrameHitTestSafe(1, "f1", 160, 242, false, true),
+    /could not verify target frame identity/i
+  );
+
+  // _assertFrameActiveElementSafe rejects when target iframe does not have focus
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Runtime.evaluate" && params.contextId === 10) {
+      return { result: { value: "IFRAME" } };
+    }
+    if (method === "Runtime.evaluate" && params.contextId === 21) {
+      return {
+        result: {
+          value: {
+            __cthruFrameEnvelope: true,
+            liveUrl: "https://app.example.com/widget",
+            liveOrigin: "https://app.example.com",
+            value: { status: "not_focused", sensitive: true },
+          },
+        },
+      };
+    }
+    return origSend(target, method, params);
+  };
+  await assert.rejects(
+    engine._assertFrameActiveElementSafe(1, "f1", false),
+    /target iframe does not have focus/i
+  );
+
+  // Pre-execution origin check prevents mutating expression from running on an opaque origin in work_strict
+  let mutated = false;
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Runtime.evaluate" && params.contextId === 21) {
+      const ctx = {
+        location: { href: "https://app.example.com/widget" },
+        window: { origin: "null" },
+        __mutate: () => { mutated = true; return true; },
+      };
+      try {
+        const val = runInNewContext(String(params.expression || ""), ctx);
+        return { result: { value: val } };
+      } catch (err) {
+        return { exceptionDetails: { exception: { description: err.message } } };
+      }
+    }
+    return origSend(target, method, params);
+  };
+  await assert.rejects(
+    engine._evalInFrame(1, "f1", "__mutate()"),
+    /opaque or unverifiable origin/i
+  );
+  assert.equal(mutated, false);
+
+  // Overlapping non-iframe element on top document blocks iframe hit-test
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "DOM.getNodeForLocation") {
+      return { backendNodeId: 101, frameId: "child-same" };
+    }
+    if (method === "Runtime.evaluate" && params.contextId === 10 && String(params.expression || "").includes("elementFromPoint")) {
+      return { result: { value: "INPUT" } };
+    }
+    return origSend(target, method, params);
+  };
+  await assert.rejects(
+    engine._assertFrameHitTestSafe(1, "f1", 160, 242, false, true),
+    /overlays the target iframe/i
+  );
+
+  // Monotonic frame keys: detaching child-same and adding a new frame never reuses f1
+  api.debugger.onEvent.emit({ tabId: 1 }, "Page.frameDetached", { frameId: "child-same" });
+  const nextKey = engine._getOrAssignFrameKey(1, "child-new");
+  assert.notEqual(nextKey, "f1");
+
+  // All C-Thru credential prefixes redacted in JS policy too
+  assert.doesNotMatch(redactTokenLike("ctadm_1 ctdev_2 ctc_3"), /ctadm_1|ctdev_2|ctc_3/);
+  api.debugger.sendCommand = origSend;
+}
+
 for (const path of await readdir(extensionRoot, { recursive: true })) {
   if (!path.endsWith(".js")) continue;
   const source = await readFile(new URL(path, extensionRoot), "utf8");

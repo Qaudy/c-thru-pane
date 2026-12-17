@@ -5,7 +5,9 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import math
 import os
+import re
 import shutil
 import time
 from contextlib import contextmanager
@@ -895,3 +897,137 @@ class ConfigStore:
                     path.unlink()
             except OSError:
                 pass
+
+    # --- Per-Site Notes (Hub-persisted in ~/.cthru/site_notes.json, shared across agents & devices) ---
+
+    MAX_SITE_NOTES = 200
+    MAX_SITE_NOTE_CHARS = 1500
+
+    @property
+    def site_notes_path(self) -> Path:
+        return self.config_dir / "site_notes.json"
+
+    @staticmethod
+    def normalize_site_domain(raw: str) -> str:
+        from urllib.parse import urlparse
+
+        if not isinstance(raw, str):
+            raise ValueError("Domain must be a string.")
+        s = raw.strip()
+        if not s:
+            raise ValueError("Domain cannot be empty.")
+        if "://" in s:
+            parsed = urlparse(s)
+            if parsed.scheme.lower() not in {"http", "https"}:
+                raise ValueError("Only http/https domains are supported for site notes.")
+            host = (parsed.hostname or "").lower().rstrip(".")
+        else:
+            # Strip any path/port suffix if user passed e.g. example.com/foo
+            host = s.split("/", 1)[0].split(":", 1)[0].lower().rstrip(".")
+        if not host or len(host) > 253:
+            raise ValueError("Invalid domain name.")
+        if not re.fullmatch(
+            r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*",
+            host,
+        ):
+            raise ValueError(f"Invalid domain name '{host}'.")
+        if "." not in host and host != "localhost":
+            raise ValueError(f"Domain '{host}' must be a valid hostname (e.g. example.com).")
+        return host
+
+    @classmethod
+    def sanitize_site_note_text(cls, raw: str) -> str:
+        if not isinstance(raw, str):
+            raise ValueError("Note must be a string.")
+        cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", raw).strip()
+        if not cleaned:
+            return ""
+        # Redact credential/token patterns before saving to disk
+        cleaned = re.sub(r"([a-z][a-z0-9+.-]*://)([^/\s@]+)@", r"\1[REDACTED]@", cleaned, flags=re.I)
+        cleaned = re.sub(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", r"\1 [REDACTED]", cleaned, flags=re.I)
+        cleaned = re.sub(r"(?<![A-Za-z0-9_-])(?:ctmcp|ctadm|ctdev|ctc|cts|ct)_[A-Za-z0-9._-]+", "[REDACTED]", cleaned, flags=re.I)
+        cleaned = re.sub(
+            r"((?:^|[?&;,\s])(?:access_token|refresh_token|id_token|api[_-]?key|token|secret|password|passwd|auth|authorization|session(?:_id)?|sid)=)[^&#\s]+",
+            r"\1[REDACTED]",
+            cleaned,
+            flags=re.I,
+        )
+        return cleaned[: cls.MAX_SITE_NOTE_CHARS]
+
+    def _load_site_notes_unlocked(self) -> dict[str, dict[str, Any]]:
+        path = self.site_notes_path
+        if not path.is_file() or path.is_symlink():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        notes_raw = raw.get("notes") if isinstance(raw, dict) else None
+        if not isinstance(notes_raw, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for k, v in notes_raw.items():
+            if not isinstance(k, str) or not isinstance(v, dict):
+                continue
+            try:
+                dom = self.normalize_site_domain(k)
+            except ValueError:
+                continue
+            note_text = v.get("note")
+            if not isinstance(note_text, str) or not note_text.strip():
+                continue
+            try:
+                updated_at = float(v.get("updated_at") or 0.0)
+                if not math.isfinite(updated_at):
+                    updated_at = 0.0
+            except (TypeError, ValueError, OverflowError):
+                updated_at = 0.0
+            out[dom] = {
+                "note": note_text[: self.MAX_SITE_NOTE_CHARS],
+                "updated_at": updated_at,
+                "updated_by": str(v.get("updated_by") or "user")[:32],
+            }
+        return out
+
+    def list_site_notes(self) -> dict[str, dict[str, Any]]:
+        with self._locked(exclusive=False):
+            return self._load_site_notes_unlocked()
+
+    def get_site_note(self, domain: str) -> dict[str, Any] | None:
+        dom = self.normalize_site_domain(domain)
+        with self._locked(exclusive=False):
+            notes = self._load_site_notes_unlocked()
+            return notes.get(dom)
+
+    def set_site_note(self, domain: str, note: str, *, updated_by: str = "user") -> dict[str, Any] | None:
+        dom = self.normalize_site_domain(domain)
+        clean_note = self.sanitize_site_note_text(note)
+        actor = re.sub(r"[^a-zA-Z0-9._-]", "", str(updated_by or "user"))[:32] or "user"
+        with self._locked(exclusive=True):
+            _ensure_private_dir(self.config_dir)
+            notes = self._load_site_notes_unlocked()
+            if not clean_note:
+                if dom in notes:
+                    notes.pop(dom, None)
+                    _write_private_json(self.site_notes_path, {"version": 1, "notes": notes})
+                return None
+            if dom not in notes and len(notes) >= self.MAX_SITE_NOTES:
+                raise ValueError(f"Site notes limit reached ({self.MAX_SITE_NOTES} domains). Delete an old note first.")
+            entry = {
+                "note": clean_note,
+                "updated_at": time.time(),
+                "updated_by": actor,
+            }
+            notes[dom] = entry
+            _write_private_json(self.site_notes_path, {"version": 1, "notes": notes})
+            return entry
+
+    def delete_site_note(self, domain: str) -> bool:
+        dom = self.normalize_site_domain(domain)
+        with self._locked(exclusive=True):
+            notes = self._load_site_notes_unlocked()
+            if dom not in notes:
+                return False
+            notes.pop(dom, None)
+            _write_private_json(self.site_notes_path, {"version": 1, "notes": notes})
+            return True

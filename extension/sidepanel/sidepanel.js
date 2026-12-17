@@ -65,6 +65,8 @@ function formatToolStep(rawTool) {
     wait: "Waited",
     read_console_messages: "Read console",
     read_network_requests: "Inspected network",
+    site_notes_get: "Read site notes",
+    site_notes_set: "Updated site note",
     javascript_eval: "Ran page script",
   };
   return map[cleaned] || cleaned.replace(/_/g, " ");
@@ -962,6 +964,99 @@ function renderAgentPopoverList() {
   });
 }
 
+function renderSiteNotes() {
+  const listEl = $("siteNotesList");
+  const countEl = $("siteNotesCount");
+  if (!listEl) return;
+  const notesObj = currentState?.siteNotes && typeof currentState.siteNotes === "object"
+    ? currentState.siteNotes
+    : {};
+  const entries = Object.entries(notesObj).sort(([a], [b]) => a.localeCompare(b));
+  if (countEl) {
+    countEl.textContent = entries.length > 0 ? `(${entries.length})` : "";
+  }
+  listEl.replaceChildren();
+  if (entries.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "hint site-notes-empty";
+    empty.textContent = "No site notes saved yet.";
+    listEl.appendChild(empty);
+    return;
+  }
+  for (const [domain, info] of entries) {
+    const item = document.createElement("div");
+    item.className = "site-note-item";
+
+    const head = document.createElement("div");
+    head.className = "site-note-header";
+
+    const domEl = document.createElement("span");
+    domEl.className = "site-note-domain";
+    domEl.textContent = domain;
+
+    const actions = document.createElement("div");
+    actions.className = "site-note-actions";
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "text-action-btn";
+    editBtn.textContent = "Edit";
+    editBtn.addEventListener("click", () => {
+      const domInput = $("siteNoteDomainInput");
+      const textInput = $("siteNoteTextInput");
+      if (domInput) domInput.value = domain;
+      if (textInput) {
+        textInput.value = info?.note || "";
+        textInput.focus();
+      }
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "text-action-btn";
+    delBtn.textContent = "Delete";
+    delBtn.addEventListener("click", async () => {
+      const res = await sendBg({ type: "ui:site_notes_delete", domain });
+      if (!res?.ok) {
+        showToast(res?.error || "Could not delete site note.", "error");
+      }
+    });
+
+    actions.append(editBtn, delBtn);
+    head.append(domEl, actions);
+
+    const body = document.createElement("p");
+    body.className = "site-note-body";
+    body.textContent = info?.note || "";
+
+    const meta = document.createElement("span");
+    meta.className = "site-note-meta";
+    meta.textContent = `Updated by ${info?.updated_by || "user"}`;
+
+    item.append(head, body, meta);
+    listEl.appendChild(item);
+  }
+}
+
+$("saveSiteNoteBtn")?.addEventListener("click", async () => {
+  const domInput = $("siteNoteDomainInput");
+  const textInput = $("siteNoteTextInput");
+  const domain = (domInput?.value || "").trim();
+  const note = (textInput?.value || "").trim();
+  if (!domain) {
+    showToast("Enter a domain first (e.g. example.com).", "error");
+    return;
+  }
+  const res = await sendBg({ type: "ui:site_notes_set", domain, note });
+  if (!res?.ok) {
+    showToast(res?.error || "Could not save site note.", "error");
+    return;
+  }
+  if (domInput) domInput.value = "";
+  if (textInput) textInput.value = "";
+  showToast(note ? `Saved note for ${domain}` : `Cleared note for ${domain}`);
+});
+
 function renderApprovals() {
   const container = $("approvalsSection");
   container.replaceChildren();
@@ -1785,6 +1880,7 @@ function renderAll({ forceSettings = false } = {}) {
   renderErrorBanner();
   renderUpdateBanner();
   renderApprovals();
+  renderSiteNotes();
   renderContextBar();
   renderAudit();
   renderSettings({ force: forceSettings });

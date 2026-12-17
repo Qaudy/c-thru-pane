@@ -822,6 +822,74 @@ class BridgeHub:
             raise HubError(str(exc)) from exc
         args = dict(arguments or {})
 
+        if tool_name == "site_notes_get":
+            raw_domain = args.get("domain")
+            if raw_domain:
+                try:
+                    dom = self.store.normalize_site_domain(str(raw_domain))
+                except ValueError as exc:
+                    raise HubError(str(exc)) from exc
+                entry = self.store.get_site_note(dom)
+                payload = {"domain": dom, "note": entry}
+            else:
+                notes = self.store.list_site_notes()
+                # Enforce structured budget so listing many notes never truncates JSON mid-document
+                max_list_chars = 65_000
+                included: dict[str, Any] = {}
+                used = 128
+                truncated = False
+                for dom in sorted(notes.keys()):
+                    entry = notes[dom]
+                    entry_len = len(json.dumps({dom: entry}, ensure_ascii=False)) + 8
+                    if used + entry_len > max_list_chars and included:
+                        truncated = True
+                        break
+                    included[dom] = entry
+                    used += entry_len
+                payload = {
+                    "count": len(notes),
+                    "returned": len(included),
+                    **({"truncated": True} if truncated else {}),
+                    "notes": included,
+                }
+            body = frame_untrusted_browser_data(
+                "site_notes",
+                json.dumps(payload, indent=2, ensure_ascii=False),
+            )
+            return [{"type": "text", "text": body}]
+
+        if tool_name == "site_notes_set":
+            try:
+                dom = self.store.normalize_site_domain(str(args.get("domain") or ""))
+            except ValueError as exc:
+                raise HubError(str(exc)) from exc
+            allowed, reason = check_url_allowed(
+                f"https://{dom}", tuple(self.store.config.extra_blocked_domains)
+            )
+            if not allowed:
+                raise HubError(f"Blocked by Pi security policy: {reason}")
+            try:
+                saved = self.store.set_site_note(
+                    dom,
+                    str(args.get("note") or ""),
+                    updated_by=clean_agent,
+                )
+            except ValueError as exc:
+                raise HubError(str(exc)) from exc
+            await self.broadcast_site_notes()
+            self._audit("site_notes_set", agent_id=clean_agent, domain=dom, deleted=saved is None)
+            payload = {
+                "ok": True,
+                "domain": dom,
+                "deleted": saved is None,
+                **({"entry": saved} if saved is not None else {}),
+            }
+            body = frame_untrusted_browser_data(
+                "site_notes",
+                json.dumps(payload, indent=2, ensure_ascii=False),
+            )
+            return [{"type": "text", "text": body}]
+
         if tool_name == "browsers_list":
             browsers = self.list_browsers(locked_device_id=locked_device_id)
             companions = self.list_companions(locked_device_id=locked_device_id)
@@ -1001,6 +1069,18 @@ class BridgeHub:
             return [{"type": "text", "text": body}]
 
         return [{"type": "text", "text": json.dumps(result, indent=2, ensure_ascii=False)}]
+
+    async def broadcast_site_notes(self) -> None:
+        """Push updated site_notes.json to all connected browser extensions."""
+        payload = json.dumps(
+            {"type": "site_notes_sync", "site_notes": self.store.list_site_notes()},
+            ensure_ascii=False,
+        )
+        for conn in list(self._devices.values()):
+            try:
+                await conn.ws.send_str(payload)
+            except Exception:
+                pass
 
     @staticmethod
     def _serialize_batch_result(result: dict[str, Any], *, max_chars: int = 70_000) -> str:

@@ -237,7 +237,7 @@ export function redactTokenLike(text) {
   return text
     .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi, "$1[REDACTED]@")
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
-    .replace(/(?<![A-Za-z0-9_-])(?:ctmcp|cts|ct)_[A-Za-z0-9._-]+/gi, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9_-])(?:ctmcp|ctadm|ctdev|ctc|cts|ct)_[A-Za-z0-9._-]+/gi, "[REDACTED]")
     .replace(
       /((?:^|[?&;,\s])(?:access_token|refresh_token|id_token|api[_-]?key|token|secret|password|passwd|auth|authorization|session(?:_id)?|sid)=)[^&#\s]+/gi,
       "$1[REDACTED]"

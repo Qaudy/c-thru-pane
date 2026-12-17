@@ -428,6 +428,68 @@ def test_v013_tool_schemas_and_sets():
     assert len(serialized_small) <= 1_024
     assert json.loads(serialized_small)["output_truncated"] is True
 
+    # Phase 3: site_notes tools + read_page include_iframes
+    assert "site_notes_get" in UNTRUSTED_OUTPUT_TOOLS
+    assert "site_notes_set" in UNTRUSTED_OUTPUT_TOOLS
+    assert validate_tool_arguments("read_page", {"tab_id": 1, "include_iframes": False})[0] is True
+    assert validate_tool_arguments("read_page", {"tab_id": 1, "include_iframes": "yes"})[0] is False
+    assert validate_tool_arguments("site_notes_get", {})[0] is True
+    assert validate_tool_arguments("site_notes_get", {"domain": "app.stripe.com"})[0] is True
+    assert validate_tool_arguments("site_notes_set", {"domain": "app.stripe.com", "note": "Use Export -> CSV"})[0] is True
+    assert validate_tool_arguments("site_notes_set", {"domain": "app.stripe.com"})[0] is False
+
+
+def test_site_notes_store_persistence_and_redaction(tmp_path):
+    from c_thru_pane.config import ConfigStore
+
+    store = ConfigStore(tmp_path)
+    assert store.list_site_notes() == {}
+    saved = store.set_site_note(
+        "https://App.Stripe.com/dashboard",
+        "Use Export -> CSV (ignore password=topsecret, Bearer abcdef123, ctadm_abc, ctdev_def, ctc_ghi, ctmcp_jkl)",
+        updated_by="claude",
+    )
+    assert saved is not None
+    assert saved["updated_by"] == "claude"
+    for leaked in ("topsecret", "abcdef123", "ctadm_abc", "ctdev_def", "ctc_ghi", "ctmcp_jkl"):
+        assert leaked not in saved["note"]
+    fetched = store.get_site_note("app.stripe.com")
+    assert fetched is not None and fetched["note"] == saved["note"]
+    assert "app.stripe.com" in store.list_site_notes()
+    assert (tmp_path / "site_notes.json").is_file()
+
+    # Malformed / non-finite updated_at on disk must normalize to 0.0 (strict JSON)
+    (tmp_path / "site_notes.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "notes": {
+                    "example.org": {"note": "hi", "updated_at": "bad", "updated_by": "user"},
+                    "nan.org": {"note": "hi2", "updated_at": "NaN", "updated_by": "user"},
+                    "inf.org": {"note": "hi3", "updated_at": "Infinity", "updated_by": "user"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = store.list_site_notes()
+    assert loaded["example.org"]["updated_at"] == 0.0
+    assert loaded["nan.org"]["updated_at"] == 0.0
+    assert loaded["inf.org"]["updated_at"] == 0.0
+    json.dumps(loaded, allow_nan=False)
+
+    # Empty note deletes the entry
+    assert store.set_site_note("app.stripe.com", "   ", updated_by="user") is None
+    assert store.get_site_note("app.stripe.com") is None
+
+    # Invalid domains rejected
+    for bad in ("", "not a domain", "javascript:alert(1)", "file:///etc/passwd", "singleword"):
+        try:
+            store.normalize_site_domain(bad)
+            raise AssertionError(f"Expected ValueError for {bad!r}")
+        except ValueError:
+            pass
+
 
 def test_auth_and_action_rate_limiters():
     auth_lim = AuthRateLimiter(max_failures=3, window_seconds=60.0, lockout_seconds=120.0, max_keys=4)
@@ -761,8 +823,8 @@ def test_python_and_extension_constants_parity() -> None:
     # 2. Default blocked domains match exactly
     assert _extract_js_strings("DEFAULT_BLOCKED_DOMAINS") == set(DEFAULT_BLOCKED_DOMAINS)
 
-    # 3. Browser-dispatched read-only tools match (excluding Hub-local browsers_list)
-    assert _extract_js_strings("READ_ONLY_TOOLS") == (set(READ_ONLY_TOOLS) - {"browsers_list"})
+    # 3. Browser-dispatched read-only tools match (excluding Hub-local tools)
+    assert _extract_js_strings("READ_ONLY_TOOLS") == (set(READ_ONLY_TOOLS) - {"browsers_list", "site_notes_get"})
 
     # 4. Every MCP tool is accounted for in either RAW_OUTPUT_TOOLS, UNTRUSTED_OUTPUT_TOOLS, or screenshots
     all_tool_names = {t["name"] for t in MCP_TOOLS}
