@@ -344,6 +344,9 @@ function createSvgIcon(name, size = 14) {
       add("rect", { x: 9, y: 9, width: 13, height: 13, rx: 2, ry: 2 });
       add("path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" });
       break;
+    case "message-square":
+      add("path", { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" });
+      break;
     default:
       add("circle", { cx: 12, cy: 12, r: 8 });
       break;
@@ -890,6 +893,8 @@ function renderAgentPopoverList() {
     const isSelected = agent.id === selectedAgent;
     const isHighlighted = popoverOpen && idx === popoverHighlightIndex;
     const count = (attached[agent.id] || []).length;
+    const isStreaming = activeStreamsByAgent.has(agent.id);
+    const savedMsgCount = (chatHistory.get(agent.id) || []).length;
 
     const btn = document.createElement("button");
     btn.type = "button";
@@ -919,6 +924,23 @@ function renderAgentPopoverList() {
       badge.className = "agent-option-tabs";
       badge.textContent = count === 1 ? "1 tab" : `${count} tabs`;
       right.appendChild(badge);
+    }
+
+    if (isStreaming) {
+      const live = document.createElement("span");
+      live.className = "agent-option-live";
+      live.style.background = agent.color;
+      live.title = `${agent.name} is replying`;
+      live.setAttribute("aria-label", `${agent.name} is replying`);
+      right.appendChild(live);
+    } else if (savedMsgCount > 0) {
+      const chatBadge = document.createElement("span");
+      chatBadge.className = "agent-option-chat";
+      const label = savedMsgCount === 1 ? "Saved chat (1 message)" : `Saved chat (${savedMsgCount} messages)`;
+      chatBadge.title = label;
+      chatBadge.setAttribute("aria-label", label);
+      chatBadge.appendChild(createSvgIcon("message-square", 12));
+      right.appendChild(chatBadge);
     }
 
     if (isSelected) {
@@ -2398,6 +2420,7 @@ chrome.runtime.onMessage.addListener((msg) => {
         }
       }
       renderChat();
+      if (popoverOpen) renderAgentPopoverList();
     }
   } else if (msg.type === "ui:chat_post" && msg.agentId && msg.entry) {
     const history = getAgentHistory(msg.agentId);
@@ -2414,6 +2437,7 @@ chrome.runtime.onMessage.addListener((msg) => {
     } else if (msg.agentId === selectedAgent) {
       renderChat();
     }
+    if (popoverOpen) renderAgentPopoverList();
   } else if (msg.type === "ui:chat_event" && msg.event) {
     const ev = msg.event;
     let stream = null;
@@ -2473,6 +2497,7 @@ chrome.runtime.onMessage.addListener((msg) => {
       }
       activeStreamsByAgent.delete(stream.agentId);
       updateChatComposerControls();
+      if (popoverOpen) renderAgentPopoverList();
     } else if (ev.event === "error") {
       stream.entry.text += (stream.entry.text ? "\n\n" : "") + `Error: ${ev.error}`;
       flushStreamBodyRender(stream);
@@ -2485,6 +2510,7 @@ chrome.runtime.onMessage.addListener((msg) => {
       }
       activeStreamsByAgent.delete(stream.agentId);
       updateChatComposerControls();
+      if (popoverOpen) renderAgentPopoverList();
     }
   }
 });
