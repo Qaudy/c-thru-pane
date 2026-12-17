@@ -39,7 +39,7 @@ All Hub config files live under `~/.cthru` (`0700` directory, `0600` files; lega
 
 | Version | Supported |
 | :--- | :--- |
-| `0.6.x` | Yes |
-| `< 0.6.0` | Upgrade to latest |
+| `0.7.x` | Yes |
+| `< 0.7.0` | Upgrade to latest |
 
 To report a security vulnerability privately, please use **GitHub Security Advisories** (`Security` → `Advisories` → `New draft security advisory` on [Qaudy/c-thru-pane](https://github.com/Qaudy/c-thru-pane/security/advisories)) rather than opening a public issue. Include reproduction steps and affected versions.
