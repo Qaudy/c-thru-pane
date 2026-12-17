@@ -23,11 +23,13 @@ import {
   isBlankOrNewTabUrl,
   isFileUrl,
   isHighRiskApprovalNotification,
+  normalizeDialogAccept,
   normalizeSafetyMode,
   parseSemver,
   resolveAvailableUpdate,
   sanitizeReleaseUrl,
   scrubUrl,
+  validateBatchSteps,
   validateHubUrl,
 } from "../shared/policy.js";
 import { CdpEngine, withAbort } from "./cdp_engine.js";
@@ -1296,6 +1298,16 @@ function summarizeParams(tool, params, probe = null) {
   if (tool === "press_key") {
     return `${(params.modifiers || []).join("+")}${params.modifiers?.length ? "+" : ""}${params.key}`;
   }
+  if (tool === "handle_dialog") {
+    const acc = normalizeDialogAccept(params.accept);
+    const verb = acc === false ? "dismiss" : "accept";
+    return params.prompt_text ? `${verb} dialog with prompt text` : `${verb} dialog`;
+  }
+  if (tool === "batch") {
+    const count = Array.isArray(params.steps) ? params.steps.length : 0;
+    const names = Array.isArray(params.steps) ? params.steps.slice(0, 4).map((s) => s?.tool).filter(Boolean) : [];
+    return `batch (${count} steps${names.length ? `: ${names.join(" -> ")}${count > 4 ? " ..." : ""}` : ""})`;
+  }
   return JSON.stringify(params).slice(0, 160);
 }
 
@@ -1379,8 +1391,8 @@ async function handleRpcRequest(msg, originSocket) {
     rpc.agentId = agentId;
     const agentMeta = resolveAgentMeta(agentId, rawAgentMeta);
 
-    // Circuit breaker on mutating actions
-    if (MUTATING_TOOLS.has(tool) && !rateLimiter.allow(agentId)) {
+    // Circuit breaker on mutating actions (batch charges per mutating step inside the batch runner)
+    if (tool !== "batch" && MUTATING_TOOLS.has(tool) && !rateLimiter.allow(agentId)) {
       await setPaused(true, `Circuit breaker tripped: ${agentMeta.name} exceeded 30 actions/min`);
       throw new Error(`Circuit breaker tripped for ${agentMeta.name}; browser paused automatically.`);
     }
@@ -1545,217 +1557,447 @@ async function handleRpcRequest(msg, originSocket) {
       throw new Error("Missing or invalid integer 'tab_id'. Call tabs_context first.");
     }
     rpc.tabId = tabId;
-    const tab = await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
-    const currentUrl = tab.url || "";
-    const strict = safetyMode === "work_strict";
-    const expectedOrigin = authorizationOrigin(currentUrl);
-    rpc.verifyTab = async () => {
-      const freshTab = await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
-      const freshUrl = freshTab.url || "";
-      if (authorizationOrigin(freshUrl) !== expectedOrigin) {
-        throw new Error("Aborted: tab origin changed while the action was pending.");
+
+    const INTERACTIVE_NAV_TOOLS = new Set(["click", "press_key", "type_text", "form_input", "handle_dialog"]);
+    const MAX_BATCH_OUTPUT_CHARS = 48_000;
+    const fitStepResultToBudget = (stepResult, remainingChars) => {
+      const serialized = JSON.stringify(stepResult);
+      if (!serialized || serialized.length <= remainingChars) {
+        return { value: stepResult, used: serialized ? serialized.length : 0, truncated: false };
       }
-      if (tool !== "tabs_close" && !(tool === "navigate" && isBlankOrNewTabUrl(freshUrl))) {
-        if (isFileUrl(freshUrl) && !(await canAccessFileUrls())) {
-          throw new Error(`Aborted: ${FILE_ACCESS_HINT}`);
+      if (stepResult && typeof stepResult === "object" && !Array.isArray(stepResult)) {
+        const clone = { ...stepResult, truncated: true };
+        const allowance = Math.max(200, remainingChars - 400);
+        for (const field of ["text", "preview"]) {
+          if (typeof clone[field] === "string" && clone[field].length > allowance) {
+            clone[field] = clone[field].slice(0, allowance) + "\n...[TRUNCATED IN BATCH]";
+          }
         }
-        const check = checkUrlAllowed(freshUrl, state.settings.blockedDomains, { allowFileScheme: true });
-        if (!check.allowed) throw new Error(`Aborted: ${check.reason}`);
-      }
-      rpc.check();
-      return freshUrl;
-    };
-    const evaluate = (url, probe) => evaluateActionPolicy({
-      tool,
-      agentId,
-      safetyMode: state.settings.safetyMode,
-      paused: state.paused,
-      currentUrl: url,
-      targetUrl: tool === "navigate" ? params.url : undefined,
-      isSensitiveTarget: Boolean(probe?.sensitive || probe?.status === "unknown"),
-      approvedDomains: state.approvedDomains,
-      extraBlockedDomains: state.settings.blockedDomains,
-    });
-    const preliminary = evaluate(currentUrl, {});
-    if (preliminary.decision === "deny") throw new Error(preliminary.reason);
-    if (preliminary.decision === "allow" && tool !== "tabs_close" && !isBlankOrNewTabUrl(currentUrl)) {
-      // Show tab border & working notch immediately before CDP attach / sensitive-target probing
-      markOverlayBusy(tabId, agentMeta, `${agentMeta.name}: ${tool}`).catch(() => {});
-    }
-
-    const inspect = async () => {
-      if (!SENSITIVE_TARGET_TOOLS.has(tool)) return {};
-      if (tool === "drag") {
-        const [from, to] = await Promise.all([
-          cdp.probeSensitiveTarget(tabId, { ref: params.from_ref, x: params.from_x, y: params.from_y }),
-          cdp.probeSensitiveTarget(tabId, { ref: params.to_ref, x: params.to_x, y: params.to_y }),
-        ]);
-        return {
-          status: from.status === "unknown" || to.status === "unknown" ? "unknown" : "known",
-          sensitive: from.sensitive || to.sensitive,
-          fromLabel: from.label,
-          toLabel: to.label,
-        };
-      }
-      return cdp.probeSensitiveTarget(tabId, {
-        ref: tool === "press_key" ? undefined : params.ref,
-        x: tool === "click" || tool === "hover" ? params.x : undefined,
-        y: tool === "click" || tool === "hover" ? params.y : undefined,
-        checkActive: tool === "press_key" || (tool === "type_text" && !params.ref),
-      });
-    };
-    const checkProbe = (probe) => {
-      if (strict && probe.status === "unknown") {
-        throw new Error("Blocked in Work Strict: could not inspect the input target.");
-      }
-    };
-    const preflight = async () => {
-      const url = await rpc.verifyTab();
-      await cdp.setTabOwner(tabId, agentId, url);
-      return inspect();
-    };
-    const probe = SENSITIVE_TARGET_TOOLS.has(tool)
-      ? await cdp.enqueueTab(tabId, preflight, rpc)
-      : {};
-    rpc.check();
-    checkProbe(probe);
-    const policy = evaluate(currentUrl, probe);
-
-    if (policy.decision === "deny") {
-      addAudit({ agent: agentId, tool, status: "denied", detail: policy.reason });
-      throw new Error(policy.reason);
-    }
-
-    let allowDomain = "";
-    let userApprovedSensitive = false;
-    if (policy.decision === "prompt") {
-      let domain = "";
-      try {
-        if (!isBlankOrNewTabUrl(currentUrl)) {
-          domain = new URL(currentUrl).hostname.toLowerCase().replace(/\.$/, "");
+        const trimmed = JSON.stringify(clone);
+        if (trimmed && trimmed.length <= Math.max(remainingChars, 800)) {
+          return { value: clone, used: trimmed.length, truncated: true };
         }
-      } catch {}
-      const outcome = await requestUserApproval({
-        agentId,
-        agentName: agentMeta.name,
-        agentColor: agentMeta.color,
-        tool,
-        tabId,
-        tabTitle: tab.title || "(untitled)",
-        tabUrl: scrubUrl(currentUrl),
-        summary: summarizeParams(tool, params, probe),
-        reason: policy.reason,
-        risk: policy.risk,
-        domain,
-        sensitive: Boolean(probe?.sensitive || probe?.status === "unknown"),
-        crossOrigin: isCrossOriginNavigation(tool, currentUrl, params.url),
-        canAllowDomain:
-          Boolean(domain) &&
-          tool !== "javascript_eval" &&
-          tool !== "navigate" &&
-          tool !== "tabs_close" &&
-          !probe.sensitive && probe.status !== "unknown" &&
-          state.settings.safetyMode === "home_balanced",
-      }, rpc);
-      if (!outcome.approved) {
-        addAudit({ agent: agentId, tool, status: "denied", detail: "User denied" });
-        throw new Error(outcome.reason || "Action denied by user.");
       }
-      rpc.check();
-      userApprovedSensitive = Boolean(probe?.sensitive || probe?.status === "unknown");
-      if (outcome.allowDomain && domain && !probe.sensitive && probe.status !== "unknown" &&
-          safetyMode === "home_balanced" && !["javascript_eval", "navigate", "tabs_close"].includes(tool)) {
-        allowDomain = domain;
-      }
-    }
+      const fallback = { ok: Boolean(stepResult?.ok ?? true), truncated: true, note: "Step output omitted due to batch size budget." };
+      return { value: fallback, used: JSON.stringify(fallback).length, truncated: true };
+    };
 
-    const result = await cdp.enqueueTab(tabId, async () => {
-      const liveProbe = await preflight();
-      checkProbe(liveProbe);
-      rpc.check();
-      try {
-        await markOverlayBusy(tabId, agentMeta, `${agentMeta.name}: ${tool}`);
-        const freshUrl = await rpc.verifyTab();
+    const executeTabTool = async (stepTool, stepParams, { overlayLabel = null, audit = true, expectedUrl = null } = {}) => {
+      if (stepTool === "handle_dialog" && normalizeDialogAccept(stepParams.accept) === null) {
+        throw new Error("handle_dialog 'accept' must be a boolean (true or false).");
+      }
+      const tab = await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
+      const currentUrl = tab.url || "";
+      const strict = safetyMode === "work_strict";
+      const expectedOrigin = authorizationOrigin(currentUrl);
+      const verifyTab = async () => {
+        const freshTab = await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
+        const freshUrl = freshTab.url || "";
+        if (authorizationOrigin(freshUrl) !== expectedOrigin) {
+          throw new Error("Aborted: tab origin changed while the action was pending.");
+        }
+        if (expectedUrl && stepTool !== "navigate" && freshUrl && freshUrl !== expectedUrl) {
+          throw new Error("Aborted: tab URL changed while the batch step was pending.");
+        }
+        if (stepTool !== "tabs_close" && !(stepTool === "navigate" && isBlankOrNewTabUrl(freshUrl))) {
+          if (isFileUrl(freshUrl) && !(await canAccessFileUrls())) {
+            throw new Error(`Aborted: ${FILE_ACCESS_HINT}`);
+          }
+          const check = checkUrlAllowed(freshUrl, state.settings.blockedDomains, { allowFileScheme: true });
+          if (!check.allowed) throw new Error(`Aborted: ${check.reason}`);
+        }
         rpc.check();
-        const livePolicy = evaluate(freshUrl, liveProbe);
-        if (livePolicy.decision === "deny") throw new Error(livePolicy.reason);
-        if ((livePolicy.decision === "prompt" && policy.decision !== "prompt") ||
-            ((liveProbe.sensitive || liveProbe.status === "unknown") && !userApprovedSensitive)) {
-          throw new Error("Authorization changed before execution. Retry for approval.");
+        return freshUrl;
+      };
+      rpc.verifyTab = verifyTab;
+      const evaluate = (url, probe) => evaluateActionPolicy({
+        tool: stepTool,
+        agentId,
+        safetyMode: state.settings.safetyMode,
+        paused: state.paused,
+        currentUrl: url,
+        targetUrl: stepTool === "navigate" ? stepParams.url : undefined,
+        isSensitiveTarget: Boolean(probe?.sensitive || probe?.status === "unknown"),
+        approvedDomains: state.approvedDomains,
+        extraBlockedDomains: state.settings.blockedDomains,
+      });
+      const preliminary = evaluate(currentUrl, {});
+      if (preliminary.decision === "deny") throw new Error(preliminary.reason);
+      const busyLabel = overlayLabel || `${agentMeta.name}: ${stepTool}`;
+      if (preliminary.decision === "allow" && stepTool !== "tabs_close" && !isBlankOrNewTabUrl(currentUrl)) {
+        // Show tab border & working notch immediately before CDP attach / sensitive-target probing
+        markOverlayBusy(tabId, agentMeta, busyLabel).catch(() => {});
+      }
+
+      const inspect = async () => {
+        if (!SENSITIVE_TARGET_TOOLS.has(stepTool)) return {};
+        if (stepTool === "drag") {
+          const [from, to] = await Promise.all([
+            cdp.probeSensitiveTarget(tabId, { ref: stepParams.from_ref, x: stepParams.from_x, y: stepParams.from_y }),
+            cdp.probeSensitiveTarget(tabId, { ref: stepParams.to_ref, x: stepParams.to_x, y: stepParams.to_y }),
+          ]);
+          return {
+            status: from.status === "unknown" || to.status === "unknown" ? "unknown" : "known",
+            sensitive: from.sensitive || to.sensitive,
+            fromLabel: from.label,
+            toLabel: to.label,
+          };
         }
-        if (allowDomain && liveProbe.status !== "unknown" && !liveProbe.sensitive) {
-          state.approvedDomains.add(`${agentId}:${allowDomain}`);
-          broadcastUiState();
+        return cdp.probeSensitiveTarget(tabId, {
+          ref: stepTool === "press_key" ? undefined : stepParams.ref,
+          x: stepTool === "click" || stepTool === "hover" ? stepParams.x : undefined,
+          y: stepTool === "click" || stepTool === "hover" ? stepParams.y : undefined,
+          checkActive: stepTool === "press_key" || (stepTool === "type_text" && !stepParams.ref),
+        });
+      };
+      const checkProbe = (probe) => {
+        if (strict && probe.status === "unknown") {
+          throw new Error("Blocked in Work Strict: could not inspect the input target.");
         }
-        switch (tool) {
-          case "tabs_close":
-            await clearOverlayState(tabId, { notify: "none" });
+      };
+      const preflight = async () => {
+        const url = await verifyTab();
+        await cdp.setTabOwner(tabId, agentId, url);
+        return inspect();
+      };
+      const probe = SENSITIVE_TARGET_TOOLS.has(stepTool)
+        ? await cdp.enqueueTab(tabId, preflight, rpc)
+        : {};
+      rpc.check();
+      checkProbe(probe);
+      const policy = evaluate(currentUrl, probe);
+
+      if (policy.decision === "deny") {
+        if (audit) addAudit({ agent: agentId, tool: stepTool, status: "denied", detail: policy.reason });
+        throw new Error(policy.reason);
+      }
+
+      let allowDomain = "";
+      let userApprovedSensitive = false;
+      if (policy.decision === "prompt") {
+        let domain = "";
+        try {
+          if (!isBlankOrNewTabUrl(currentUrl)) {
+            domain = new URL(currentUrl).hostname.toLowerCase().replace(/\.$/, "");
+          }
+        } catch {}
+        const outcome = await requestUserApproval({
+          agentId,
+          agentName: agentMeta.name,
+          agentColor: agentMeta.color,
+          tool: stepTool,
+          tabId,
+          tabTitle: tab.title || "(untitled)",
+          tabUrl: scrubUrl(currentUrl),
+          summary: summarizeParams(stepTool, stepParams, probe),
+          reason: policy.reason,
+          risk: policy.risk,
+          domain,
+          sensitive: Boolean(probe?.sensitive || probe?.status === "unknown"),
+          crossOrigin: isCrossOriginNavigation(stepTool, currentUrl, stepParams.url),
+          canAllowDomain:
+            Boolean(domain) &&
+            stepTool !== "javascript_eval" &&
+            stepTool !== "navigate" &&
+            stepTool !== "tabs_close" &&
+            !probe.sensitive && probe.status !== "unknown" &&
+            state.settings.safetyMode === "home_balanced",
+        }, rpc);
+        if (!outcome.approved) {
+          if (audit) addAudit({ agent: agentId, tool: stepTool, status: "denied", detail: "User denied" });
+          throw new Error(outcome.reason || "Action denied by user.");
+        }
+        rpc.check();
+        userApprovedSensitive = Boolean(probe?.sensitive || probe?.status === "unknown");
+        if (outcome.allowDomain && domain && !probe.sensitive && probe.status !== "unknown" &&
+            safetyMode === "home_balanced" && !["javascript_eval", "navigate", "tabs_close"].includes(stepTool)) {
+          allowDomain = domain;
+        }
+      }
+
+      const result = await cdp.enqueueTab(tabId, async () => {
+        const liveProbe = await preflight();
+        checkProbe(liveProbe);
+        rpc.check();
+        try {
+          await markOverlayBusy(tabId, agentMeta, busyLabel);
+          const freshUrl = await verifyTab();
+          rpc.check();
+          const livePolicy = evaluate(freshUrl, liveProbe);
+          if (livePolicy.decision === "deny") throw new Error(livePolicy.reason);
+          if ((livePolicy.decision === "prompt" && policy.decision !== "prompt") ||
+              ((liveProbe.sensitive || liveProbe.status === "unknown") && !userApprovedSensitive)) {
+            throw new Error("Authorization changed before execution. Retry for approval.");
+          }
+          if (allowDomain && liveProbe.status !== "unknown" && !liveProbe.sensitive) {
+            state.approvedDomains.add(`${agentId}:${allowDomain}`);
+            broadcastUiState();
+          }
+          switch (stepTool) {
+            case "tabs_close":
+              await clearOverlayState(tabId, { notify: "none" });
+              await cdp.detachTab(tabId);
+              cdp.clearTabBuffers(tabId);
+              await verifyTab();
+              rpc.check();
+              rpc.closingTab = true;
+              await chrome.tabs.remove(tabId);
+              await pushStateToHub();
+              await broadcastUiState();
+              return { closed: tabId };
+            case "read_page":
+              return await cdp.readPage(tabId, stepParams);
+            case "get_page_text":
+              return await cdp.getPageText(tabId);
+            case "find_elements":
+              return await cdp.findElements(tabId, stepParams.query);
+            case "screenshot":
+              return await cdp.screenshot(tabId, stepParams);
+            case "zoom_screenshot":
+              return await cdp.zoomScreenshot(tabId, stepParams);
+            case "navigate":
+              return await cdp.navigate(tabId, agentMeta, {
+                ...stepParams,
+                extraBlockedDomains: state.settings.blockedDomains,
+              });
+            case "click":
+              return await cdp.click(tabId, agentMeta, { ...stepParams, allowSensitive: userApprovedSensitive, strict });
+            case "hover":
+              return await cdp.hover(tabId, agentMeta, { ...stepParams, allowSensitive: userApprovedSensitive, strict });
+            case "drag":
+              return await cdp.drag(tabId, agentMeta, { ...stepParams, allowSensitive: userApprovedSensitive, strict });
+            case "wait":
+              return await cdp.wait(tabId, stepParams);
+            case "type_text":
+              return await cdp.typeText(tabId, agentMeta, { ...stepParams, allowSensitive: userApprovedSensitive, strict });
+            case "press_key":
+              return await cdp.pressKey(tabId, agentMeta, { ...stepParams, allowSensitive: userApprovedSensitive, strict });
+            case "scroll":
+              return await cdp.scroll(tabId, agentMeta, stepParams);
+            case "form_input":
+              return await cdp.formInput(tabId, agentMeta, { ...stepParams, allowSensitive: userApprovedSensitive, strict });
+            case "handle_dialog":
+              return await cdp.handleDialog(tabId, agentMeta, stepParams);
+            case "read_console_messages":
+              await cdp.ensureAttached(tabId);
+              return cdp.readConsoleMessages(tabId, stepParams);
+            case "read_network_requests":
+              await cdp.ensureAttached(tabId);
+              return cdp.readNetworkRequests(tabId, stepParams);
+            case "javascript_eval":
+              return await cdp.javascriptEval(tabId, stepParams.expression);
+            default:
+              throw new Error(`Unsupported tool '${stepTool}'`);
+          }
+        } finally {
+          scheduleOverlayIdle(tabId, agentMeta);
+        }
+      }, rpc);
+
+      if (stepTool === "navigate") {
+        await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
+      } else if (INTERACTIVE_NAV_TOOLS.has(stepTool)) {
+        const freshTab = await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
+        const freshUrl = freshTab.url || "";
+        if (!isBlankOrNewTabUrl(freshUrl)) {
+          if (isFileUrl(freshUrl) && !(await canAccessFileUrls())) {
             await cdp.detachTab(tabId);
             cdp.clearTabBuffers(tabId);
-            await rpc.verifyTab();
-            rpc.check();
-            rpc.closingTab = true;
-            await chrome.tabs.remove(tabId);
-            await pushStateToHub();
-            await broadcastUiState();
-            return { closed: tabId };
-          case "read_page":
-            return await cdp.readPage(tabId, params);
-          case "get_page_text":
-            return await cdp.getPageText(tabId);
-          case "find_elements":
-            return await cdp.findElements(tabId, params.query);
-          case "screenshot":
-            return await cdp.screenshot(tabId, params);
-          case "zoom_screenshot":
-            return await cdp.zoomScreenshot(tabId, params);
-          case "navigate":
-            return await cdp.navigate(tabId, agentMeta, {
-              ...params,
-              extraBlockedDomains: state.settings.blockedDomains,
-            });
-          case "click":
-            return await cdp.click(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive, strict });
-          case "hover":
-            return await cdp.hover(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive, strict });
-          case "drag":
-            return await cdp.drag(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive, strict });
-          case "wait":
-            return await cdp.wait(tabId, params);
-          case "type_text":
-            return await cdp.typeText(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive, strict });
-          case "press_key":
-            return await cdp.pressKey(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive, strict });
-          case "scroll":
-            return await cdp.scroll(tabId, agentMeta, params);
-          case "form_input":
-            return await cdp.formInput(tabId, agentMeta, { ...params, allowSensitive: userApprovedSensitive, strict });
-          case "read_console_messages":
-            await cdp.ensureAttached(tabId);
-            return cdp.readConsoleMessages(tabId, params);
-          case "read_network_requests":
-            await cdp.ensureAttached(tabId);
-            return cdp.readNetworkRequests(tabId, params);
-          case "javascript_eval":
-            return await cdp.javascriptEval(tabId, params.expression);
-          default:
-            throw new Error(`Unsupported tool '${tool}'`);
+            await clearOverlayState(tabId, { notify: "clear" });
+            throw new Error(`Navigation landed on blocked destination (${FILE_ACCESS_HINT}); debugger detached.`);
+          }
+          const check = checkUrlAllowed(freshUrl, state.settings.blockedDomains, { allowFileScheme: true });
+          if (!check.allowed) {
+            await cdp.detachTab(tabId);
+            cdp.clearTabBuffers(tabId);
+            await clearOverlayState(tabId, { notify: "clear" });
+            throw new Error(`Navigation landed on blocked destination (${check.reason}); debugger detached.`);
+          }
         }
-      } finally {
-        scheduleOverlayIdle(tabId, agentMeta);
+        if (authorizationOrigin(freshUrl) !== expectedOrigin && result && typeof result === "object") {
+          result.navigated = true;
+          result.url = scrubUrl(freshUrl);
+        }
+      } else if (stepTool !== "tabs_close") {
+        await verifyTab();
       }
-    }, rpc);
+      rpc.check();
+      if (audit) {
+        addAudit({
+          agent: agentId,
+          tool: stepTool,
+          status: "ok",
+          detail: summarizeParams(stepTool, stepParams, probe).slice(0, 160),
+        });
+      }
+      return result;
+    };
 
-    if (tool === "navigate") await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
-    else if (tool !== "tabs_close") await rpc.verifyTab();
-    rpc.check();
-    addAudit({
-      agent: agentId,
-      tool,
-      status: "ok",
-      detail: summarizeParams(tool, params, probe).slice(0, 160),
-    });
-    return result;
+    if (tool === "batch") {
+      if (state.paused) {
+        throw new Error("Device is PAUSED via Kill/Pause switch.");
+      }
+      const validation = validateBatchSteps(params.steps, tabId);
+      if (!validation.ok) {
+        throw new Error(validation.error);
+      }
+      const steps = validation.steps;
+      const stopOnNav = params.stop_on_navigation !== false;
+      const initialTab = await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
+      let batchExpectedUrl = initialTab.url || "";
+      let prevStepWasNav = false;
+      const results = [];
+      let usedBudget = 0;
+      let batchOutputTruncated = false;
+
+      const settleAndStopOnNavigation = async (completedCount, fallbackUrl = "") => {
+        let settledTab = await chrome.tabs.get(tabId).catch(() => null);
+        const deadline = Date.now() + 3000;
+        while (settledTab?.status === "loading" && Date.now() < deadline) {
+          rpc.check();
+          await withAbort(new Promise((r) => setTimeout(r, 100)), rpc.signal);
+          settledTab = await chrome.tabs.get(tabId).catch(() => null);
+        }
+        const verifiedTab = await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
+        const finalUrl = verifiedTab.url || settledTab?.url || fallbackUrl || "";
+        addAudit({ agent: agentId, tool, status: "ok", detail: `stopped after step ${completedCount}/${steps.length} (navigated)` });
+        return {
+          ok: true,
+          stopped_early: true,
+          stopped_reason: "navigation",
+          navigated_to: scrubUrl(finalUrl),
+          completed_steps: completedCount,
+          total_steps: steps.length,
+          ...(batchOutputTruncated ? { output_truncated: true } : {}),
+          hint: "Page navigated during batch; call read_page before continuing.",
+          results,
+        };
+      };
+
+      for (let i = 0; i < steps.length; i++) {
+        rpc.check();
+        const step = steps[i];
+        const openDlgBefore = cdp.getOpenDialog(tabId);
+        if (openDlgBefore && step.tool !== "handle_dialog") {
+          addAudit({ agent: agentId, tool, status: "ok", detail: `stopped at step ${i + 1}/${steps.length} (dialog open)` });
+          return {
+            ok: false,
+            stopped_reason: "dialog_opened",
+            completed_steps: i,
+            total_steps: steps.length,
+            failed_step: i,
+            failed_tool: step.tool,
+            open_dialog: cdp.formatDialogNotice(openDlgBefore),
+            ...(batchOutputTruncated ? { output_truncated: true } : {}),
+            results,
+          };
+        }
+
+        const beforeTab = await tabGroups.assertTabOptedIn(agentId, tabId, agentMeta);
+        const beforeUrl = beforeTab.url || "";
+        if (i > 0 && stopOnNav) {
+          if (beforeTab.status === "loading" || (beforeUrl && batchExpectedUrl && beforeUrl !== batchExpectedUrl)) {
+            return await settleAndStopOnNavigation(i, beforeUrl);
+          }
+        }
+
+        // Charge rate limiter per mutating step inside batch (read-only steps charge 0)
+        if (MUTATING_TOOLS.has(step.tool) && !rateLimiter.allow(agentId)) {
+          await setPaused(true, `Circuit breaker tripped: ${agentMeta.name} exceeded 30 actions/min`);
+          return {
+            ok: false,
+            completed_steps: i,
+            total_steps: steps.length,
+            failed_step: i,
+            failed_tool: step.tool,
+            error: `Circuit breaker tripped for ${agentMeta.name}; browser paused automatically.`,
+            ...(batchOutputTruncated ? { output_truncated: true } : {}),
+            results,
+          };
+        }
+
+        let stepResult;
+        try {
+          stepResult = await executeTabTool(
+            step.tool,
+            { ...step.params, tab_id: tabId },
+            {
+              overlayLabel: `${agentMeta.name}: batch ${i + 1}/${steps.length} (${step.tool})`,
+              audit: false,
+              expectedUrl: stopOnNav && step.tool !== "navigate" ? batchExpectedUrl : null,
+            }
+          );
+        } catch (err) {
+          addAudit({
+            agent: agentId,
+            tool,
+            status: "error",
+            detail: `step ${i + 1}/${steps.length} (${step.tool}): ${String(err?.message || err).slice(0, 100)}`,
+          });
+          return {
+            ok: false,
+            completed_steps: i,
+            total_steps: steps.length,
+            failed_step: i,
+            failed_tool: step.tool,
+            error: String(err?.message || err),
+            ...(batchOutputTruncated ? { output_truncated: true } : {}),
+            results,
+          };
+        }
+        const fitted = fitStepResultToBudget(stepResult, Math.max(0, MAX_BATCH_OUTPUT_CHARS - usedBudget));
+        usedBudget += fitted.used;
+        if (fitted.truncated) batchOutputTruncated = true;
+        results.push({
+          step: i,
+          tool: step.tool,
+          ...(fitted.truncated ? { truncated: true } : {}),
+          result: fitted.value,
+        });
+
+        const afterTab = await chrome.tabs.get(tabId).catch(() => null);
+        const afterUrl = afterTab?.url || "";
+        prevStepWasNav = step.tool === "navigate";
+
+        if (i + 1 < steps.length) {
+          const openDlgAfter = cdp.getOpenDialog(tabId);
+          if (openDlgAfter && steps[i + 1].tool !== "handle_dialog") {
+            addAudit({ agent: agentId, tool, status: "ok", detail: `stopped after step ${i + 1}/${steps.length} (dialog opened)` });
+            return {
+              ok: true,
+              stopped_early: true,
+              stopped_reason: "dialog_opened",
+              completed_steps: i + 1,
+              total_steps: steps.length,
+              open_dialog: cdp.formatDialogNotice(openDlgAfter),
+              ...(batchOutputTruncated ? { output_truncated: true } : {}),
+              results,
+            };
+          }
+
+          if (!prevStepWasNav && stopOnNav) {
+            const urlChanged = Boolean(afterUrl && beforeUrl && afterUrl !== beforeUrl);
+            if (stepResult?.navigated || urlChanged || afterTab?.status === "loading") {
+              return await settleAndStopOnNavigation(i + 1, afterUrl || stepResult?.url || "");
+            }
+          }
+        }
+        if (afterUrl) {
+          batchExpectedUrl = afterUrl;
+        }
+      }
+
+      addAudit({ agent: agentId, tool, status: "ok", detail: `${steps.length}/${steps.length} steps` });
+      return {
+        ok: true,
+        completed_steps: steps.length,
+        total_steps: steps.length,
+        ...(batchOutputTruncated ? { output_truncated: true } : {}),
+        results,
+      };
+    }
+
+    return await executeTabTool(tool, params);
   }
 }
 

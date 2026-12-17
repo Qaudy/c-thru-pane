@@ -460,13 +460,16 @@ class ActionRateLimiter:
         self.max_actions_per_minute = max_actions_per_minute
         self._events: dict[str, deque[float]] = defaultdict(deque)
 
-    def allow(self, key: str, now: float | None = None) -> bool:
+    def allow(self, key: str, now: float | None = None, cost: int = 1) -> bool:
+        if cost <= 0:
+            return True
         t = time.monotonic() if now is None else now
         q = self._events[key]
         cutoff = t - 60.0
         while q and q[0] < cutoff:
             q.popleft()
-        if len(q) >= self.max_actions_per_minute:
+        if len(q) + cost > self.max_actions_per_minute:
             return False
-        q.append(t)
+        for _ in range(cost):
+            q.append(t)
         return True

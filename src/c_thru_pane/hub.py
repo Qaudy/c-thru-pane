@@ -729,22 +729,43 @@ class BridgeHub:
             raise HubError(
                 f"Device '{conn.device_id}' is currently PAUSED via the browser's Kill/Pause switch."
             )
-        if tool in MUTATING_TOOLS:
+        if tool == "batch":
+            steps = params.get("steps") or []
+            mutating_cost = sum(
+                1 for s in steps if isinstance(s, dict) and s.get("tool") in MUTATING_TOOLS
+            )
+            if mutating_cost > 0:
+                limiter_key = f"{conn.device_id}:{agent_id}"
+                if not self.action_limiter.allow(limiter_key, cost=mutating_cost):
+                    raise HubError(
+                        f"Rate limit exceeded for {agent_id} on '{conn.device_id}'. Pausing to prevent runaway loop."
+                    )
+        elif tool in MUTATING_TOOLS:
             limiter_key = f"{conn.device_id}:{agent_id}"
             if not self.action_limiter.allow(limiter_key):
                 raise HubError(
                     f"Rate limit exceeded for {agent_id} on '{conn.device_id}'. Pausing to prevent runaway loop."
                 )
 
-        # Defense-in-depth URL validation before sending to browser
+        # Defense-in-depth URL validation before sending to browser (including nested batch navigations)
+        nav_urls: list[str] = []
         if tool in {"navigate", "tabs_create"}:
             url = params.get("url")
-            if url and str(url).lower() not in {"back", "forward", "reload"}:
+            if url:
+                nav_urls.append(str(url))
+        elif tool == "batch":
+            for step in params.get("steps") or []:
+                if isinstance(step, dict) and step.get("tool") == "navigate":
+                    step_params = step.get("params") or {}
+                    if isinstance(step_params, dict) and step_params.get("url"):
+                        nav_urls.append(str(step_params["url"]))
+        for url in nav_urls:
+            if url.lower() not in {"back", "forward", "reload"}:
                 allowed, reason = check_url_allowed(
-                    str(url), tuple(self.store.config.extra_blocked_domains)
+                    url, tuple(self.store.config.extra_blocked_domains)
                 )
                 if not allowed:
-                    self._audit("url_blocked", device_id=conn.device_id, agent_id=agent_id, url=scrub_url_secrets(str(url)))
+                    self._audit("url_blocked", device_id=conn.device_id, agent_id=agent_id, url=scrub_url_secrets(url))
                     raise HubError(f"Blocked by Pi security policy: {reason}")
 
         req_id = uuid.uuid4().hex
@@ -970,10 +991,88 @@ class BridgeHub:
                     meta["url"] = scrub_url_secrets(meta["url"])
                 combined = f"{json.dumps(meta)}\n\n{result['text']}" if meta else result["text"]
                 body = frame_untrusted_browser_data(tool_name, combined, url=page_url)
+            elif tool_name == "batch":
+                body_json = self._serialize_batch_result(result, max_chars=70_000)
+                body = frame_untrusted_browser_data(tool_name, body_json, url=page_url)
             else:
                 body = frame_untrusted_browser_data(
-                    tool_name, json.dumps(result, indent=2), url=page_url
+                    tool_name, json.dumps(result, indent=2, ensure_ascii=False), url=page_url
                 )
             return [{"type": "text", "text": body}]
 
-        return [{"type": "text", "text": json.dumps(result, indent=2)}]
+        return [{"type": "text", "text": json.dumps(result, indent=2, ensure_ascii=False)}]
+
+    @staticmethod
+    def _serialize_batch_result(result: dict[str, Any], *, max_chars: int = 70_000) -> str:
+        """Serialize batch output with ensure_ascii=False and a structured budget so JSON is never cut mid-document."""
+        raw = json.dumps(result, indent=2, ensure_ascii=False)
+        if len(raw) <= max_chars:
+            return raw
+        trimmed = dict(result)
+        trimmed["output_truncated"] = True
+        # Bound any oversized top-level string fields (e.g. error, navigated_to, hint)
+        for key, val in list(trimmed.items()):
+            if isinstance(val, str) and len(val) > 2_000:
+                trimmed[key] = val[:2_000] + "...[TRUNCATED]"
+        raw = json.dumps(trimmed, indent=2, ensure_ascii=False)
+        if len(raw) <= max_chars:
+            return raw
+        steps = trimmed.get("results")
+        if isinstance(steps, list):
+            per_step_cap = max(500, (max_chars - 4_000) // max(len(steps), 1))
+            new_steps: list[Any] = []
+            for entry in steps:
+                if not isinstance(entry, dict):
+                    new_steps.append(entry)
+                    continue
+                entry_copy = dict(entry)
+                res_obj = entry_copy.get("result")
+                if isinstance(res_obj, dict):
+                    res_copy = dict(res_obj)
+                    for field in ("text", "preview"):
+                        if isinstance(res_copy.get(field), str) and len(res_copy[field]) > per_step_cap:
+                            res_copy[field] = res_copy[field][:per_step_cap] + "\n...[TRUNCATED IN BATCH]"
+                            res_copy["truncated"] = True
+                            entry_copy["truncated"] = True
+                    entry_copy["result"] = res_copy
+                new_steps.append(entry_copy)
+            trimmed["results"] = new_steps
+            raw = json.dumps(trimmed, indent=2, ensure_ascii=False)
+            if len(raw) <= max_chars:
+                return raw
+            # Final fallback: replace bulky step payloads with compact status summaries
+            compact_steps = []
+            for entry in new_steps:
+                if isinstance(entry, dict):
+                    res_obj = entry.get("result")
+                    compact_steps.append(
+                        {
+                            "step": entry.get("step"),
+                            "tool": entry.get("tool"),
+                            "truncated": True,
+                            "ok": bool(res_obj.get("ok", True)) if isinstance(res_obj, dict) else True,
+                        }
+                    )
+                else:
+                    compact_steps.append(entry)
+            trimmed["results"] = compact_steps
+            raw = json.dumps(trimmed, indent=2, ensure_ascii=False)
+            if len(raw) <= max_chars:
+                return raw
+        # Absolute guarantee: never exceed max_chars even with unexpected oversized nested objects
+        err_cap = max(0, max_chars - 250)
+        minimal: dict[str, Any] = {
+            "ok": bool(trimmed.get("ok", False)),
+            "completed_steps": trimmed.get("completed_steps", 0),
+            "total_steps": trimmed.get("total_steps", 0),
+            "output_truncated": True,
+        }
+        if trimmed.get("stopped_reason"):
+            minimal["stopped_reason"] = str(trimmed["stopped_reason"])[:80]
+        if trimmed.get("error") and err_cap > 0:
+            minimal["error"] = str(trimmed["error"])[:err_cap]
+        out = json.dumps(minimal, indent=2, ensure_ascii=False)
+        if len(out) > max_chars and "error" in minimal:
+            minimal.pop("error", None)
+            out = json.dumps(minimal, indent=2, ensure_ascii=False)
+        return out

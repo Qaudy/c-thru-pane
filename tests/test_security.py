@@ -328,6 +328,103 @@ def test_v013_tool_schemas_and_sets():
     assert validate_tool_arguments("zoom_screenshot", {"ref": "e7"})[0] is False
     assert validate_tool_arguments("zoom_screenshot", {"tab_id": 1, "bogus": 1})[0] is False
 
+    # handle_dialog
+    assert "handle_dialog" in MUTATING_TOOLS
+    assert "handle_dialog" in UNTRUSTED_OUTPUT_TOOLS
+    assert validate_tool_arguments("handle_dialog", {"tab_id": 1})[0] is True
+    assert validate_tool_arguments("handle_dialog", {"tab_id": 1, "accept": False})[0] is True
+    assert validate_tool_arguments("handle_dialog", {"tab_id": 1, "accept": True, "prompt_text": "hello"})[0] is True
+    assert validate_tool_arguments("handle_dialog", {"accept": True})[0] is False
+    assert validate_tool_arguments("handle_dialog", {"tab_id": 1, "accept": "yes"})[0] is False
+    assert validate_tool_arguments("handle_dialog", {"tab_id": 1, "accept": None})[0] is False
+
+    # batch
+    assert "batch" in MUTATING_TOOLS
+    assert "batch" in UNTRUSTED_OUTPUT_TOOLS
+    assert (
+        validate_tool_arguments(
+            "batch",
+            {
+                "tab_id": 1,
+                "steps": [
+                    {"tool": "click", "params": {"ref": "e1"}},
+                    {"tool": "type_text", "params": {"text": "hello", "press_enter": True}},
+                ],
+            },
+        )[0]
+        is True
+    )
+    assert validate_tool_arguments("batch", {"tab_id": 1, "steps": []})[0] is False
+    assert validate_tool_arguments("batch", {"tab_id": 1, "steps": [{"tool": "wait"}] * 16})[0] is False
+    # Nested batch and disallowed tools inside batch MUST be rejected
+    assert validate_tool_arguments("batch", {"tab_id": 1, "steps": [{"tool": "batch", "params": {"steps": []}}]})[0] is False
+    assert (
+        validate_tool_arguments(
+            "batch",
+            {"tab_id": 1, "steps": [{"tool": "javascript_eval", "params": {"expression": "1+1"}}]},
+        )[0]
+        is False
+    )
+    # Invalid sub-step params and conflicting nested tab_id are caught upfront
+    assert (
+        validate_tool_arguments(
+            "batch",
+            {"tab_id": 1, "steps": [{"tool": "wait", "params": {"seconds": 999}}]},
+        )[0]
+        is False
+    )
+    assert (
+        validate_tool_arguments(
+            "batch",
+            {"tab_id": 1, "steps": [{"tool": "click", "params": {"tab_id": 2, "ref": "e1"}}]},
+        )[0]
+        is False
+    )
+
+    # ActionRateLimiter cost accounting for batch mutating steps
+    batch_lim = ActionRateLimiter(max_actions_per_minute=20)
+    assert batch_lim.allow("dev:claude", now=100.0, cost=0) is True
+    assert batch_lim.allow("dev:claude", now=100.0, cost=15) is True
+    assert batch_lim.allow("dev:claude", now=101.0, cost=6) is False
+    assert batch_lim.allow("dev:claude", now=101.0, cost=5) is True
+
+    # Structured batch serialization keeps large Unicode outputs valid JSON within budget
+    import json
+    from c_thru_pane.hub import BridgeHub
+
+    big_batch = {
+        "ok": True,
+        "completed_steps": 2,
+        "total_steps": 2,
+        "results": [
+            {"step": 0, "tool": "read_page", "result": {"ok": True, "text": "中" * 45_000}},
+            {"step": 1, "tool": "read_page", "result": {"ok": True, "text": "文" * 45_000}},
+        ],
+    }
+    serialized = BridgeHub._serialize_batch_result(big_batch, max_chars=70_000)
+    assert len(serialized) <= 70_000
+    parsed = json.loads(serialized)
+    assert parsed["output_truncated"] is True
+    assert parsed["completed_steps"] == 2
+    assert len(parsed["results"]) == 2
+
+    # Oversized top-level error / navigated_to fields also stay strictly within budget
+    oversized_err = {
+        "ok": False,
+        "completed_steps": 0,
+        "total_steps": 1,
+        "error": "x" * 90_000,
+        "navigated_to": "https://example.com/" + "a" * 90_000,
+        "results": [],
+    }
+    serialized_err = BridgeHub._serialize_batch_result(oversized_err, max_chars=70_000)
+    assert len(serialized_err) <= 70_000
+    parsed_err = json.loads(serialized_err)
+    assert parsed_err["output_truncated"] is True
+    serialized_small = BridgeHub._serialize_batch_result(oversized_err, max_chars=1_024)
+    assert len(serialized_small) <= 1_024
+    assert json.loads(serialized_small)["output_truncated"] is True
+
 
 def test_auth_and_action_rate_limiters():
     auth_lim = AuthRateLimiter(max_failures=3, window_seconds=60.0, lockout_seconds=120.0, max_keys=4)

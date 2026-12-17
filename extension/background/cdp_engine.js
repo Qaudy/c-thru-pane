@@ -1,7 +1,7 @@
 // Non-blocking background-tab Chrome DevTools Protocol (CDP) engine.
 // NEVER steals window focus or switches the user's active tab.
 
-import { checkUrlAllowed, scrubHeaders, scrubUrl } from "../shared/policy.js";
+import { checkUrlAllowed, normalizeDialogAccept, redactTokenLike, scrubHeaders, scrubUrl } from "../shared/policy.js";
 import { extractPdfTextFromUrl } from "./pdf_extract.js";
 
 const CDP_VERSION = "1.3";
@@ -123,6 +123,14 @@ const ATTACH_TIMEOUT_MS = 8_000;
 const STALE_REF_MSG = (ref) =>
   `Element ref '${ref}' is stale or removed from the DOM. Call read_page again to refresh refs.`;
 
+class DialogOpenedError extends Error {
+  constructor(dialog) {
+    super(`Browser ${dialog?.type || "alert"} dialog opened during action.`);
+    this.name = "DialogOpenedError";
+    this.dialog = dialog;
+  }
+}
+
 export class CdpEngine {
   constructor() {
     /** @type {Set<number>} */
@@ -143,6 +151,10 @@ export class CdpEngine {
     this.refCache = new Map();
     /** @type {Map<number, { frameId: string, contextId: number }>} */
     this.isolatedWorlds = new Map();
+    /** @type {Map<number, { type: string, message: string, url: string, hasBrowserHandler: boolean, ts: number }>} */
+    this.openDialogs = new Map();
+    /** @type {Map<number, Set<(err: Error) => void>>} */
+    this.dialogWaiters = new Map();
     /** @type {Map<number, Promise<any>>} per-tab async queue */
     this.tabQueues = new Map();
 
@@ -157,6 +169,7 @@ export class CdpEngine {
         const tabId = source.tabId;
         console.debug("[C-Thru] debugger onDetach", { tabId, reason });
         this.isolatedWorlds.delete(tabId);
+        this.openDialogs.delete(tabId);
         // Chrome has already detached the old session — NEVER call detachTab() here,
         // or a delayed onDetach from a prior session will detach a newly re-attached session.
         if (this.attachedTabs.delete(tabId) && !this.attachingPromises.has(tabId)) {
@@ -183,6 +196,33 @@ export class CdpEngine {
     this.networkMap.delete(tabId);
     this.networkLogs.delete(tabId);
     this.refCache.delete(tabId);
+    this.openDialogs.delete(tabId);
+  }
+
+  getOpenDialog(tabId) {
+    return this.openDialogs.get(tabId) || null;
+  }
+
+  formatDialogNotice(dialog) {
+    if (!dialog) return null;
+    return {
+      type: dialog.type || "alert",
+      message: redactTokenLike(String(dialog.message || "")).slice(0, 1000),
+      action_required:
+        dialog.type === "prompt"
+          ? "Call handle_dialog with accept=true/false and optional prompt_text before interacting with the page."
+          : "Call handle_dialog with accept=true/false before interacting with the page.",
+    };
+  }
+
+  assertNoOpenDialog(tabId) {
+    const dlg = this.openDialogs.get(tabId);
+    if (!dlg) return;
+    const preview = redactTokenLike(String(dlg.message || "")).slice(0, 200);
+    throw new Error(
+      `Browser ${dlg.type || "alert"} dialog is open (${JSON.stringify(preview)}) and blocks page execution. ` +
+      `Call handle_dialog(tab_id=${tabId}, accept=true/false) first.`
+    );
   }
 
   /**
@@ -297,6 +337,29 @@ export class CdpEngine {
   }
 
   _handleCdpEvent(tabId, method, params) {
+    if (method === "Page.javascriptDialogOpening") {
+      const dlg = {
+        type: String(params.type || "alert"),
+        message: redactTokenLike(String(params.message || "")).slice(0, 1000),
+        url: scrubUrl(String(params.url || "")),
+        hasBrowserHandler: Boolean(params.hasBrowserHandler),
+        ts: Date.now(),
+      };
+      this.openDialogs.set(tabId, dlg);
+      const waiters = this.dialogWaiters.get(tabId);
+      if (waiters && waiters.size > 0) {
+        const err = new DialogOpenedError(dlg);
+        this.dialogWaiters.delete(tabId);
+        for (const rejectWaiter of waiters) {
+          try { rejectWaiter(err); } catch {}
+        }
+      }
+      return;
+    }
+    if (method === "Page.javascriptDialogClosed") {
+      this.openDialogs.delete(tabId);
+      return;
+    }
     if (method === "Page.frameNavigated") {
       const cached = this.isolatedWorlds.get(tabId);
       if (!params.frame?.parentId || (cached && params.frame?.id === cached.frameId)) {
@@ -462,16 +525,48 @@ export class CdpEngine {
   async send(tabId, method, params = {}) {
     await this.checkOperation(tabId);
     this.operations.get(tabId)?.check();
+    if (method !== "Page.handleJavaScriptDialog" && this.openDialogs.has(tabId)) {
+      throw new DialogOpenedError(this.openDialogs.get(tabId));
+    }
+    let rejectWaiter = null;
+    let waiters = null;
     try {
-      const res = await chrome.debugger.sendCommand({ tabId }, method, params);
+      const cmdPromise = chrome.debugger.sendCommand({ tabId }, method, params);
+      let res;
+      if (method !== "Page.handleJavaScriptDialog") {
+        // Prevent synchronous JS dialogs from deadlocking the per-tab queue
+        cmdPromise.catch(() => {});
+        const dialogInterrupt = new Promise((_, reject) => {
+          rejectWaiter = reject;
+          waiters = this.dialogWaiters.get(tabId);
+          if (!waiters) {
+            waiters = new Set();
+            this.dialogWaiters.set(tabId, waiters);
+          }
+          waiters.add(reject);
+        });
+        res = await Promise.race([cmdPromise, dialogInterrupt]);
+      } else {
+        res = await cmdPromise;
+      }
       this.operations.get(tabId)?.check();
       return res;
     } catch (err) {
+      if (err instanceof DialogOpenedError) {
+        throw err;
+      }
       if (/Debugger is not attached|Detached while handling command/i.test(String(err?.message || err || ""))) {
         this.attachedTabs.delete(tabId);
         this.isolatedWorlds.delete(tabId);
       }
       throw err;
+    } finally {
+      if (waiters && rejectWaiter) {
+        waiters.delete(rejectWaiter);
+        if (waiters.size === 0 && this.dialogWaiters.get(tabId) === waiters) {
+          this.dialogWaiters.delete(tabId);
+        }
+      }
     }
   }
 
@@ -484,6 +579,8 @@ export class CdpEngine {
 
   detachTab(tabId) {
     this.isolatedWorlds.delete(tabId);
+    this.openDialogs.delete(tabId);
+    this.dialogWaiters.delete(tabId);
     const existing = this.detachingPromises.get(tabId);
     if (existing) return existing;
     const attaching = this.attachingPromises.get(tabId);
@@ -505,8 +602,11 @@ export class CdpEngine {
       ...this.attachingPromises.keys(),
       ...this.detachingPromises.keys(),
       ...this.isolatedWorlds.keys(),
+      ...this.openDialogs.keys(),
     ]);
     this.isolatedWorlds.clear();
+    this.openDialogs.clear();
+    this.dialogWaiters.clear();
     await Promise.all(Array.from(ids, (id) => this.detachTab(id)));
   }
 
@@ -594,6 +694,7 @@ export class CdpEngine {
   }
 
   async _eval(tabId, expression, opts = {}) {
+    this.assertNoOpenDialog(tabId);
     const options = typeof opts === "boolean" ? { awaitPromise: opts } : (opts || {});
     const awaitPromise = Boolean(options.awaitPromise);
     const world = options.world === "main" ? "main" : "isolated";
@@ -759,6 +860,19 @@ export class CdpEngine {
   }
 
   async readPage(tabId, { interactive_only = false, max_depth = 15, viewport_only = true, ref = null } = {}) {
+    const openDlg = this.getOpenDialog(tabId);
+    if (openDlg) {
+      const tab = await chrome.tabs.get(tabId).catch(() => ({}));
+      const notice = this.formatDialogNotice(openDlg);
+      return {
+        url: scrubUrl(tab.url || ""),
+        title: redactTokenLike(String(tab.title || "")).slice(0, 512),
+        ref_count: 0,
+        truncated: false,
+        open_dialog: notice,
+        text: `[BROWSER ${notice.type.toUpperCase()} DIALOG OPEN: ${JSON.stringify(notice.message)} — ${notice.action_required}]`,
+      };
+    }
     const safeRootRef = ref ? String(ref).replace(/[^a-zA-Z0-9_-]/g, "") : "";
     if (ref && !safeRootRef) {
       throw new Error("Invalid ref ID");
@@ -1368,6 +1482,7 @@ export class CdpEngine {
 
   async _captureRedacted(tabId, quality, region = null) {
     await this.ensureAttached(tabId);
+    this.assertNoOpenDialog(tabId);
     try {
       await this.notifyOverlay(tabId, { type: "overlay:hide_for_shot" });
       let before;
@@ -1501,8 +1616,162 @@ export class CdpEngine {
     return this._captureRedacted(tabId, clampedQuality, { x: clipX, y: clipY, width: clipW, height: clipH });
   }
 
-  async click(tabId, agentMeta, { ref, x, y, button = "left", double_click = false, allowSensitive = false, strict = false } = {}) {
+  async _capturePageSnapshot(tabId) {
+    if (this.openDialogs.has(tabId)) return null;
+    try {
+      const snap = await this._evalIsolated(
+        tabId,
+        `(() => {
+          ${IS_SENSITIVE_FN}
+          let active = document.activeElement;
+          while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+            active = active.shadowRoot.activeElement;
+          }
+          let focused = null;
+          if (active && active !== document.body && active !== document.documentElement) {
+            const sensitive = __cthruIsSensitive(active);
+            const tag = (active.tagName || '').toLowerCase();
+            const role = active.getAttribute?.('role') || '';
+            const isEditable = Boolean(
+              active.isContentEditable ||
+              tag === 'input' ||
+              tag === 'textarea' ||
+              tag === 'select'
+            );
+            let label = '';
+            if (!sensitive) {
+              label = (
+                active.getAttribute?.('aria-label') ||
+                active.getAttribute?.('placeholder') ||
+                active.getAttribute?.('name') ||
+                (isEditable ? '' : (active.innerText || '').trim())
+              ).replace(/\\s+/g, ' ').slice(0, 80);
+            }
+            focused = {
+              tag,
+              ...(role ? { role } : {}),
+              ...(label ? { label } : {}),
+              ...(sensitive ? { sensitive: true } : {}),
+            };
+          }
+          const dialogs = document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"]').length;
+          const alerts = [];
+          for (const el of document.querySelectorAll('[role="alert"], [aria-live="assertive"], [aria-live="polite"]')) {
+            if (alerts.length >= 3) break;
+            if (__cthruIsSensitive(el)) continue;
+            let hasSensitiveChild = false;
+            for (const desc of el.querySelectorAll('*')) {
+              if (__cthruIsSensitive(desc)) {
+                hasSensitiveChild = true;
+                break;
+              }
+            }
+            if (hasSensitiveChild) continue;
+            const r = el.getBoundingClientRect?.();
+            if (!r || r.width === 0 || r.height === 0) continue;
+            const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 140);
+            if (t && !alerts.includes(t)) alerts.push(t);
+          }
+          return {
+            url: location.href,
+            title: document.title || '',
+            focused,
+            dialogs,
+            alerts,
+            elements: document.body ? document.body.getElementsByTagName('*').length : 0,
+            textLen: document.body ? (document.body.innerText || '').length : 0,
+          };
+        })()`
+      );
+      if (snap && typeof snap === "object") {
+        snap.url = scrubUrl(snap.url || "");
+        if (typeof snap.title === "string") {
+          snap.title = redactTokenLike(snap.title);
+        }
+        if (Array.isArray(snap.alerts)) {
+          snap.alerts = snap.alerts.map((a) => redactTokenLike(String(a)));
+        }
+        if (snap.focused?.label) {
+          snap.focused.label = redactTokenLike(String(snap.focused.label));
+        }
+      }
+      return snap || null;
+    } catch {
+      return null;
+    }
+  }
+
+  async _captureActionOutcome(tabId, beforeSnap, { waitMs = 80 } = {}) {
+    if (waitMs > 0 && !this.openDialogs.has(tabId)) {
+      await withAbort(
+        new Promise((r) => setTimeout(r, waitMs)),
+        this.operations.get(tabId)?.signal
+      ).catch(() => {});
+    }
+    const openDlg = this.getOpenDialog(tabId);
+    if (openDlg) {
+      return { open_dialog: this.formatDialogNotice(openDlg) };
+    }
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    const liveUrl = scrubUrl(tab?.url || "");
+    const liveTitle = redactTokenLike(String(tab?.title || "")).slice(0, 200);
+    const afterSnap = await this._capturePageSnapshot(tabId);
+
+    const outcome = {};
+    const beforeUrl = beforeSnap?.url || "";
+    const afterUrl = afterSnap?.url || liveUrl;
+    if (afterUrl && beforeUrl && afterUrl !== beforeUrl) {
+      outcome.navigated = true;
+      outcome.url = afterUrl;
+    }
+    const beforeTitle = beforeSnap?.title || "";
+    const afterTitle = afterSnap?.title || liveTitle;
+    if (afterTitle && beforeTitle && afterTitle !== beforeTitle) {
+      outcome.title = afterTitle;
+    }
+    if (afterSnap?.focused) {
+      const bf = beforeSnap?.focused;
+      const af = afterSnap.focused;
+      if (!bf || bf.tag !== af.tag || bf.role !== af.role || bf.label !== af.label) {
+        outcome.focused = af;
+      }
+    }
+    if (beforeSnap && afterSnap) {
+      const domChanges = {};
+      if (afterSnap.dialogs > beforeSnap.dialogs) {
+        domChanges.dialog_opened = true;
+      }
+      const prevAlerts = new Set(beforeSnap.alerts || []);
+      const newAlerts = (afterSnap.alerts || []).filter((a) => !prevAlerts.has(a));
+      if (newAlerts.length > 0) {
+        domChanges.alerts = newAlerts;
+      }
+      const elemDelta = afterSnap.elements - beforeSnap.elements;
+      if (Math.abs(elemDelta) >= 5) {
+        domChanges.elements_delta = elemDelta;
+      }
+      const textDelta = afterSnap.textLen - beforeSnap.textLen;
+      if (Math.abs(textDelta) >= 40) {
+        domChanges.text_delta = textDelta;
+      }
+      if (Object.keys(domChanges).length > 0) {
+        outcome.dom_changes = domChanges;
+      }
+    } else if (!afterSnap && tab && tab.status === "loading") {
+      outcome.navigated = true;
+      if (liveUrl) outcome.url = liveUrl;
+      outcome.loading = true;
+    }
+    return outcome;
+  }
+
+  async click(tabId, agentMeta, { ref, x, y, button = "left", double_click = false, allowSensitive = false, strict = false, _skipOutcome = false } = {}) {
     await this.ensureAttached(tabId);
+    const existingDialog = this.getOpenDialog(tabId);
+    if (existingDialog) {
+      return { ok: false, blocked_by_dialog: true, open_dialog: this.formatDialogNotice(existingDialog) };
+    }
+    const beforeSnap = _skipOutcome ? null : await this._capturePageSnapshot(tabId);
     let cx = Number(x);
     let cy = Number(y);
     let rect = null;
@@ -1550,27 +1819,35 @@ export class CdpEngine {
 
     const mask = BUTTON_MASKS[button] || 1;
     const clicks = double_click ? 2 : 1;
-    for (let i = 1; i <= clicks; i++) {
-      if (!allowSensitive) await this.assertSafeTarget(tabId, { x: cx, y: cy }, strict);
-      await this.send(tabId, "Input.dispatchMouseEvent", {
-        type: "mousePressed",
-        x: cx,
-        y: cy,
-        button,
-        buttons: mask,
-        clickCount: i,
-      });
-      await this.send(tabId, "Input.dispatchMouseEvent", {
-        type: "mouseReleased",
-        x: cx,
-        y: cy,
-        button,
-        buttons: 0,
-        clickCount: i,
-      });
+    try {
+      for (let i = 1; i <= clicks; i++) {
+        if (!allowSensitive) await this.assertSafeTarget(tabId, { x: cx, y: cy }, strict);
+        await this.send(tabId, "Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: cx,
+          y: cy,
+          button,
+          buttons: mask,
+          clickCount: i,
+        });
+        await this.send(tabId, "Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: cx,
+          y: cy,
+          button,
+          buttons: 0,
+          clickCount: i,
+        });
+      }
+    } catch (err) {
+      if (err instanceof DialogOpenedError) {
+        return { ok: true, clicked: label, x: Math.round(cx), y: Math.round(cy), open_dialog: this.formatDialogNotice(err.dialog) };
+      }
+      throw err;
     }
 
-    return { ok: true, clicked: label, x: Math.round(cx), y: Math.round(cy) };
+    const outcome = _skipOutcome ? {} : await this._captureActionOutcome(tabId, beforeSnap, { waitMs: 80 });
+    return { ok: true, clicked: label, x: Math.round(cx), y: Math.round(cy), ...outcome };
   }
 
   async hover(tabId, agentMeta, { ref, x, y, allowSensitive = false, strict = false } = {}) {
@@ -1736,26 +2013,48 @@ export class CdpEngine {
 
   async typeText(tabId, agentMeta, { text, ref, clear_first = false, press_enter = false, allowSensitive = false, strict = false } = {}) {
     await this.ensureAttached(tabId);
-    if (ref) await this.click(tabId, agentMeta, { ref, allowSensitive, strict });
+    const existingDialog = this.getOpenDialog(tabId);
+    if (existingDialog) {
+      return {
+        ok: false,
+        blocked_by_dialog: true,
+        typed_length: 0,
+        open_dialog: this.formatDialogNotice(existingDialog),
+      };
+    }
+    const beforeSnap = await this._capturePageSnapshot(tabId);
+    if (ref) {
+      const clickRes = await this.click(tabId, agentMeta, { ref, allowSensitive, strict, _skipOutcome: true });
+      if (clickRes?.open_dialog) {
+        return { ok: true, typed_length: 0, open_dialog: clickRes.open_dialog };
+      }
+    }
     if (clear_first) {
       if (!allowSensitive) await this.assertSafeTarget(tabId, { checkActive: true }, strict);
-      await this._evalIsolated(
-        tabId,
-        `(() => {
-          const el = document.activeElement;
-          if (!el) return;
-          if (el.isContentEditable) {
-            el.textContent = '';
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-          } else if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
-            const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-            if (setter) setter.call(el, '');
-            else el.value = '';
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-          }
-        })()`
-      );
+      try {
+        await this._evalIsolated(
+          tabId,
+          `(() => {
+            const el = document.activeElement;
+            if (!el) return;
+            if (el.isContentEditable) {
+              el.textContent = '';
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+            } else if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+              const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+              if (setter) setter.call(el, '');
+              else el.value = '';
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+          })()`
+        );
+      } catch (err) {
+        if (err instanceof DialogOpenedError) {
+          return { ok: true, typed_length: 0, open_dialog: this.formatDialogNotice(err.dialog) };
+        }
+        throw err;
+      }
     }
     const activeRect = await this._getActiveElementRect(tabId);
     this.notifyOverlay(tabId, {
@@ -1765,15 +2064,44 @@ export class CdpEngine {
       ...(activeRect ? { x: activeRect.cx, y: activeRect.cy, rect: activeRect } : {}),
     }).catch(() => {});
     if (!allowSensitive) await this.assertSafeTarget(tabId, { checkActive: true }, strict);
-    await this.send(tabId, "Input.insertText", { text: String(text || "") });
-    if (press_enter) {
-      await this.pressKey(tabId, agentMeta, { key: "Enter", allowSensitive, strict });
+    const dialogAlreadyOpen = this.openDialogs.has(tabId);
+    try {
+      await this.send(tabId, "Input.insertText", { text: String(text || "") });
+    } catch (err) {
+      if (err instanceof DialogOpenedError) {
+        if (dialogAlreadyOpen) {
+          return {
+            ok: false,
+            blocked_by_dialog: true,
+            typed_length: 0,
+            open_dialog: this.formatDialogNotice(err.dialog),
+          };
+        }
+        return {
+          ok: true,
+          interrupted_by_dialog: true,
+          open_dialog: this.formatDialogNotice(err.dialog),
+        };
+      }
+      throw err;
     }
-    return { ok: true, typed_length: String(text || "").length };
+    if (press_enter) {
+      const enterRes = await this.pressKey(tabId, agentMeta, { key: "Enter", allowSensitive, strict, _skipOutcome: true });
+      if (enterRes?.open_dialog) {
+        return { ok: true, typed_length: String(text || "").length, open_dialog: enterRes.open_dialog };
+      }
+    }
+    const outcome = await this._captureActionOutcome(tabId, beforeSnap, { waitMs: press_enter ? 80 : 40 });
+    return { ok: true, typed_length: String(text || "").length, ...outcome };
   }
 
-  async pressKey(tabId, agentMeta, { key, modifiers = [], allowSensitive = false, strict = false } = {}) {
+  async pressKey(tabId, agentMeta, { key, modifiers = [], allowSensitive = false, strict = false, _skipOutcome = false } = {}) {
     await this.ensureAttached(tabId);
+    const existingDialog = this.getOpenDialog(tabId);
+    if (existingDialog) {
+      return { ok: false, blocked_by_dialog: true, open_dialog: this.formatDialogNotice(existingDialog) };
+    }
+    const beforeSnap = _skipOutcome ? null : await this._capturePageSnapshot(tabId);
     const keyStr = String(key || "");
     if (!keyStr) throw new Error("Missing 'key' parameter.");
     let modMask = 0;
@@ -1808,26 +2136,34 @@ export class CdpEngine {
     });
 
     if (!allowSensitive) await this.assertSafeTarget(tabId, { checkActive: true }, strict);
-    // Use keyDown (plus char when printable/Enter) so form submits & newlines work cleanly
-    await this.send(tabId, "Input.dispatchKeyEvent", {
-      type: spec.text ? "keyDown" : "rawKeyDown",
-      key: keyStr,
-      code: spec.code,
-      windowsVirtualKeyCode: spec.keyCode,
-      nativeVirtualKeyCode: spec.keyCode,
-      modifiers: modMask,
-      text: spec.text,
-      unmodifiedText: spec.text,
-    });
-    await this.send(tabId, "Input.dispatchKeyEvent", {
-      type: "keyUp",
-      key: keyStr,
-      code: spec.code,
-      windowsVirtualKeyCode: spec.keyCode,
-      nativeVirtualKeyCode: spec.keyCode,
-      modifiers: modMask,
-    });
-    return { ok: true, key: keyStr, modifiers };
+    try {
+      // Use keyDown (plus char when printable/Enter) so form submits & newlines work cleanly
+      await this.send(tabId, "Input.dispatchKeyEvent", {
+        type: spec.text ? "keyDown" : "rawKeyDown",
+        key: keyStr,
+        code: spec.code,
+        windowsVirtualKeyCode: spec.keyCode,
+        nativeVirtualKeyCode: spec.keyCode,
+        modifiers: modMask,
+        text: spec.text,
+        unmodifiedText: spec.text,
+      });
+      await this.send(tabId, "Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: keyStr,
+        code: spec.code,
+        windowsVirtualKeyCode: spec.keyCode,
+        nativeVirtualKeyCode: spec.keyCode,
+        modifiers: modMask,
+      });
+    } catch (err) {
+      if (err instanceof DialogOpenedError) {
+        return { ok: true, key: keyStr, modifiers, open_dialog: this.formatDialogNotice(err.dialog) };
+      }
+      throw err;
+    }
+    const outcome = _skipOutcome ? {} : await this._captureActionOutcome(tabId, beforeSnap, { waitMs: 80 });
+    return { ok: true, key: keyStr, modifiers, ...outcome };
   }
 
   async scroll(tabId, agentMeta, { direction = "down", amount = 500, ref } = {}) {
@@ -1892,6 +2228,17 @@ export class CdpEngine {
 
   async formInput(tabId, agentMeta, { ref, value, allowSensitive = false, strict = false } = {}) {
     await this.ensureAttached(tabId);
+    const existingDialog = this.getOpenDialog(tabId);
+    if (existingDialog) {
+      return {
+        ok: false,
+        ref: String(ref || ""),
+        updated: false,
+        blocked_by_dialog: true,
+        open_dialog: this.formatDialogNotice(existingDialog),
+      };
+    }
+    const beforeSnap = await this._capturePageSnapshot(tabId);
     const info = await this.resolveRef(tabId, ref);
     if (info.sensitive && !allowSensitive) {
       throw new Error("Blocked: target form field is a sensitive password/payment field.");
@@ -1907,61 +2254,77 @@ export class CdpEngine {
     }).catch(() => {});
     const safeRef = String(ref).replace(/[^a-zA-Z0-9_-]/g, "");
     const valJson = JSON.stringify(value);
-    const result = await this._evalIsolated(
-      tabId,
-      `(() => {
-        ${REF_REGISTRY_FN}
-        ${IS_SENSITIVE_FN}
-        const el = __cthruLookupRef(${JSON.stringify(safeRef)});
-        if (!el) throw new Error(${JSON.stringify(STALE_REF_MSG(safeRef))});
-        if (!${allowSensitive} && __cthruIsSensitive(el)) throw new Error('Blocked: target is sensitive.');
-        if (${strict} && ['IFRAME', 'FRAME', 'FENCEDFRAME', 'OBJECT', 'EMBED'].includes(el.tagName)) {
-          throw new Error('Blocked: could not inspect the input target.');
-        }
-        el.focus();
-        if (!${allowSensitive} && __cthruIsSensitive(el)) throw new Error('Blocked: target is sensitive.');
-        const val = ${valJson};
-        if (el.isContentEditable) {
-          el.textContent = String(val);
-        } else if (el.type === 'checkbox' || el.type === 'radio') {
-          const checked = val === true || val === 'true' || val === 1;
-          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked')?.set;
-          if (setter) setter.call(el, checked);
-          else el.checked = checked;
-        } else if (el.tagName === 'SELECT') {
-          const strVal = String(val);
-          const normVal = strVal.trim().toLowerCase();
-          const opts = Array.from(el.options || []);
-          const exactVal = opts.find((o) => o.value === strVal);
-          const matchText = exactVal || opts.find((o) => (o.text || '').trim().toLowerCase() === normVal);
-          if (!matchText) {
-            const preview = opts.slice(0, 20).map((o) => {
-              const t = (o.text || '').trim();
-              return t && t !== o.value ? JSON.stringify(o.value) + ' (' + JSON.stringify(t) + ')' : JSON.stringify(o.value);
-            });
-            const suffix = opts.length > 20 ? ', ... (' + (opts.length - 20) + ' more)' : '';
-            throw new Error(
-              'Value ' + JSON.stringify(strVal) + ' does not match any option in <select>. Available options: ' +
-              (preview.length ? preview.join(', ') + suffix : '(none)')
-            );
+    let result;
+    const formDialogAlreadyOpen = this.openDialogs.has(tabId);
+    try {
+      result = await this._evalIsolated(
+        tabId,
+        `(() => {
+          ${REF_REGISTRY_FN}
+          ${IS_SENSITIVE_FN}
+          const el = __cthruLookupRef(${JSON.stringify(safeRef)});
+          if (!el) throw new Error(${JSON.stringify(STALE_REF_MSG(safeRef))});
+          if (!${allowSensitive} && __cthruIsSensitive(el)) throw new Error('Blocked: target is sensitive.');
+          if (${strict} && ['IFRAME', 'FRAME', 'FENCEDFRAME', 'OBJECT', 'EMBED'].includes(el.tagName)) {
+            throw new Error('Blocked: could not inspect the input target.');
           }
-          const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
-          if (setter) setter.call(el, matchText.value);
-          else el.value = matchText.value;
-        } else if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
-          const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-          const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-          if (setter) setter.call(el, String(val));
-          else el.value = String(val);
-        } else {
-          throw new Error('Element is not an editable form control');
-        }
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        return { tag: el.tagName.toLowerCase(), updated: true };
-      })()`
-    );
-    return { ok: true, ref: safeRef, ...result };
+          el.focus();
+          if (!${allowSensitive} && __cthruIsSensitive(el)) throw new Error('Blocked: target is sensitive.');
+          const val = ${valJson};
+          if (el.isContentEditable) {
+            el.textContent = String(val);
+          } else if (el.type === 'checkbox' || el.type === 'radio') {
+            const checked = val === true || val === 'true' || val === 1;
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked')?.set;
+            if (setter) setter.call(el, checked);
+            else el.checked = checked;
+          } else if (el.tagName === 'SELECT') {
+            const strVal = String(val);
+            const normVal = strVal.trim().toLowerCase();
+            const opts = Array.from(el.options || []);
+            const exactVal = opts.find((o) => o.value === strVal);
+            const matchText = exactVal || opts.find((o) => (o.text || '').trim().toLowerCase() === normVal);
+            if (!matchText) {
+              const preview = opts.slice(0, 20).map((o) => {
+                const t = (o.text || '').trim();
+                return t && t !== o.value ? JSON.stringify(o.value) + ' (' + JSON.stringify(t) + ')' : JSON.stringify(o.value);
+              });
+              const suffix = opts.length > 20 ? ', ... (' + (opts.length - 20) + ' more)' : '';
+              throw new Error(
+                'Value ' + JSON.stringify(strVal) + ' does not match any option in <select>. Available options: ' +
+                (preview.length ? preview.join(', ') + suffix : '(none)')
+              );
+            }
+            const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+            if (setter) setter.call(el, matchText.value);
+            else el.value = matchText.value;
+          } else if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+            const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+            if (setter) setter.call(el, String(val));
+            else el.value = String(val);
+          } else {
+            throw new Error('Element is not an editable form control');
+          }
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return { tag: el.tagName.toLowerCase(), updated: true };
+        })()`
+      );
+    } catch (err) {
+      if (err instanceof DialogOpenedError) {
+        return {
+          ok: !formDialogAlreadyOpen,
+          ref: safeRef,
+          updated: false,
+          ...(formDialogAlreadyOpen ? { blocked_by_dialog: true } : { interrupted_by_dialog: true }),
+          open_dialog: this.formatDialogNotice(err.dialog),
+        };
+      }
+      throw err;
+    }
+    const outcome = await this._captureActionOutcome(tabId, beforeSnap, { waitMs: 40 });
+    return { ok: true, ref: safeRef, ...result, ...outcome };
   }
 
   async navigate(tabId, agentMeta, { url, extraBlockedDomains = [] } = {}) {
@@ -2046,6 +2409,41 @@ export class CdpEngine {
     const filtered = f ? all.filter((r) => r.url.toLowerCase().includes(f)) : all;
     const n = Math.min(Math.max(Math.round(Number(limit)) || 50, 1), MAX_RING_ITEMS);
     return { requests: filtered.slice(-n) };
+  }
+
+  async handleDialog(tabId, agentMeta, { accept = true, prompt_text } = {}) {
+    const normalizedAccept = normalizeDialogAccept(accept);
+    if (normalizedAccept === null) {
+      throw new Error("handle_dialog 'accept' must be a boolean (true or false).");
+    }
+    await this.ensureAttached(tabId);
+    const dlg = this.getOpenDialog(tabId);
+    if (!dlg) {
+      throw new Error("No JavaScript dialog is currently open on this tab. Call read_page to inspect the page.");
+    }
+    await this.notifyOverlay(tabId, {
+      type: "overlay:action",
+      agent: agentMeta,
+      action: normalizedAccept ? `Accepting ${dlg.type} dialog` : `Dismissing ${dlg.type} dialog`,
+    }).catch(() => {});
+    const cdpParams = { accept: normalizedAccept };
+    if (prompt_text !== undefined && prompt_text !== null) {
+      cdpParams.promptText = String(prompt_text);
+    }
+    await this.send(tabId, "Page.handleJavaScriptDialog", cdpParams);
+    // Only clear if a new dialog didn't immediately replace the one we just handled
+    if (this.openDialogs.get(tabId) === dlg) {
+      this.openDialogs.delete(tabId);
+    }
+    const nextDlg = this.getOpenDialog(tabId);
+    return {
+      ok: true,
+      handled: true,
+      dialog_type: dlg.type,
+      accepted: normalizedAccept,
+      message: redactTokenLike(dlg.message),
+      ...(nextDlg ? { open_dialog: this.formatDialogNotice(nextDlg) } : {}),
+    };
   }
 
   async javascriptEval(tabId, expression) {

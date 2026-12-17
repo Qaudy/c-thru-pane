@@ -18,6 +18,7 @@ import {
   resolveAvailableUpdate,
   scrubHeaders,
   scrubUrl,
+  validateBatchSteps,
   validateHubUrl,
 } from "../extension/shared/policy.js";
 import { parseMarkdownBlocks } from "../extension/shared/markdown.js";
@@ -2142,6 +2143,145 @@ startxref
   } finally {
     globalThis.fetch = prevFetch;
   }
+}
+
+// Batch validation & dialog policy tests
+{
+  assert.equal(validateBatchSteps([]).ok, false);
+  assert.equal(validateBatchSteps(null).ok, false);
+  assert.equal(validateBatchSteps([{ tool: "batch", params: {} }]).ok, false);
+  assert.equal(validateBatchSteps([{ tool: "javascript_eval", params: { expression: "1" } }]).ok, false);
+  assert.equal(validateBatchSteps(Array.from({ length: 16 }, () => ({ tool: "wait" }))).ok, false);
+  assert.equal(validateBatchSteps([{ tool: "click", params: { tab_id: 2, ref: "e1" } }], 1).ok, false);
+  assert.equal(validateBatchSteps([{ tool: "handle_dialog", params: { accept: null } }], 1).ok, false);
+  const okBatch = validateBatchSteps([
+    { tool: "click", params: { ref: "e1" } },
+    { tool: "type_text", params: { text: "hi" } },
+  ], 1);
+  assert.equal(okBatch.ok, true);
+  assert.equal(okBatch.steps.length, 2);
+
+  // handle_dialog is mutating: denied in read_only, prompted in work_strict, allowed in autonomous
+  assert.equal(
+    evaluateActionPolicy({
+      tool: "handle_dialog",
+      safetyMode: "read_only",
+      paused: false,
+      currentUrl: "https://example.com",
+    }).decision,
+    "deny"
+  );
+  assert.equal(
+    evaluateActionPolicy({
+      tool: "handle_dialog",
+      safetyMode: "work_strict",
+      paused: false,
+      currentUrl: "https://example.com",
+    }).decision,
+    "prompt"
+  );
+  assert.equal(
+    evaluateActionPolicy({
+      tool: "handle_dialog",
+      safetyMode: "autonomous",
+      paused: false,
+      currentUrl: "https://example.com",
+    }).decision,
+    "allow"
+  );
+
+  // CdpEngine dialog detection, secret redaction, non-deadlocking interrupt, and sequential dialogs
+  const { api, calls } = mockBrowser();
+  const engine = new CdpEngine();
+  await engine.ensureAttached(1);
+  api.debugger.onEvent.emit(
+    { tabId: 1 },
+    "Page.javascriptDialogOpening",
+    {
+      type: "prompt",
+      message: "Enter token Bearer supersecret123",
+      defaultPrompt: "ct_live_secret_do_not_expose",
+      url: "https://example.com/items",
+    }
+  );
+  assert.equal(engine.getOpenDialog(1)?.type, "prompt");
+  const readWhileDialog = await engine.readPage(1);
+  assert.equal(readWhileDialog.open_dialog?.type, "prompt");
+  assert.equal(readWhileDialog.open_dialog?.default_prompt, undefined);
+  assert.doesNotMatch(readWhileDialog.open_dialog?.message || "", /supersecret123/);
+  await assert.rejects(engine._evalIsolated(1, "1+1"), /handle_dialog/);
+  await assert.rejects(engine.handleDialog(1, { name: "Claude", color: "#F97316" }, { accept: null }), /boolean/);
+
+  // Handling dialog 1 while dialog 2 immediately opens preserves dialog 2
+  const origSendCmd = api.debugger.sendCommand;
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Page.handleJavaScriptDialog") {
+      calls.push(["cdp", target.tabId, method, params]);
+      api.debugger.onEvent.emit(
+        { tabId: target.tabId },
+        "Page.javascriptDialogOpening",
+        { type: "alert", message: "Second alert!", url: "https://example.com/items" }
+      );
+      return {};
+    }
+    return origSendCmd(target, method, params);
+  };
+  const handled = await engine.handleDialog(1, { name: "Claude", color: "#F97316" }, { accept: true });
+  assert.equal(handled.ok, true);
+  assert.equal(handled.accepted, true);
+  assert.equal(handled.open_dialog?.message, "Second alert!");
+  assert.equal(engine.getOpenDialog(1)?.message, "Second alert!");
+
+  // Explicit detach clears dialog state
+  await engine.detachTab(1);
+  assert.equal(engine.getOpenDialog(1), null);
+
+  // Synchronous dialog opened during a pending CDP command unblocks immediately (no deadlock!)
+  await engine.ensureAttached(1);
+  const hungCmd = deferred();
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+      setTimeout(() => {
+        api.debugger.onEvent.emit(
+          { tabId: target.tabId },
+          "Page.javascriptDialogOpening",
+          { type: "alert", message: "Sync alert!", url: "https://example.com" }
+        );
+      }, 5);
+      return hungCmd.promise;
+    }
+    return origSendCmd(target, method, params);
+  };
+  const clickRes = await engine.click(1, { name: "Claude", color: "#F97316" }, { x: 10, y: 10, allowSensitive: true });
+  assert.equal(clickRes.ok, true);
+  assert.equal(clickRes.open_dialog?.type, "alert");
+  assert.equal(clickRes.open_dialog?.message, "Sync alert!");
+  hungCmd.resolve({});
+
+  // Start-of-string secret redaction
+  assert.doesNotMatch(redactTokenLike("password=demo123"), /demo123/);
+
+  // send() must immediately reject when a dialog is already open, and typeText must not send Input.insertText
+  let insertTextSent = false;
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Input.insertText") insertTextSent = true;
+    return origSendCmd(target, method, params);
+  };
+  const typedWhileDialog = await engine.typeText(1, { name: "Claude", color: "#F97316" }, { text: "hello", allowSensitive: true });
+  assert.equal(insertTextSent, false);
+  assert.equal(typedWhileDialog.ok, false);
+  assert.equal(typedWhileDialog.blocked_by_dialog, true);
+  assert.equal(typedWhileDialog.typed_length, 0);
+  assert.equal(typedWhileDialog.open_dialog?.type, "alert");
+  const typedRefWhileDialog = await engine.typeText(1, { name: "Claude", color: "#F97316" }, { ref: "e1", clear_first: true, text: "hello", allowSensitive: true });
+  assert.equal(typedRefWhileDialog.ok, false);
+  assert.equal(typedRefWhileDialog.blocked_by_dialog, true);
+  assert.equal(typedRefWhileDialog.typed_length, 0);
+  const formWhileDialog = await engine.formInput(1, { name: "Claude", color: "#F97316" }, { ref: "e1", value: "abc", allowSensitive: true });
+  assert.equal(formWhileDialog.ok, false);
+  assert.equal(formWhileDialog.updated, false);
+  assert.equal(formWhileDialog.blocked_by_dialog, true);
+  api.debugger.sendCommand = origSendCmd;
 }
 
 for (const path of await readdir(extensionRoot, { recursive: true })) {

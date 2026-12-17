@@ -60,6 +60,8 @@ function formatToolStep(rawTool) {
     press_key: "Pressed key",
     scroll: "Scrolled page",
     form_input: "Updated form field",
+    handle_dialog: "Handled dialog",
+    batch: "Ran action batch",
     wait: "Waited",
     read_console_messages: "Read console",
     read_network_requests: "Inspected network",

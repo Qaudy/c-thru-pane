@@ -1,7 +1,9 @@
 // Zero-trust policy engine enforced locally inside the browser (never blindly trusts the Pi hub)
 
 import {
+  BATCH_ALLOWED_TOOLS,
   DEFAULT_BLOCKED_DOMAINS,
+  MAX_BATCH_STEPS,
   READ_ONLY_TOOLS,
   SENSITIVE_HEADERS,
 } from "./constants.js";
@@ -17,6 +19,56 @@ export function normalizeSafetyMode(mode) {
   return typeof mode === "string" && ALLOWED_SAFETY_MODES.has(mode)
     ? mode
     : "work_strict";
+}
+
+export function normalizeDialogAccept(val) {
+  if (val === undefined) return true;
+  if (typeof val === "boolean") return val;
+  return null;
+}
+
+export function validateBatchSteps(steps, expectedTabId = undefined) {
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return { ok: false, error: "batch requires a non-empty 'steps' array." };
+  }
+  if (steps.length > MAX_BATCH_STEPS) {
+    return { ok: false, error: `batch supports at most ${MAX_BATCH_STEPS} steps per call.` };
+  }
+  const normalized = [];
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    if (!step || typeof step !== "object" || Array.isArray(step)) {
+      return { ok: false, error: `batch step ${i} must be an object with { tool, params }.` };
+    }
+    const tool = typeof step.tool === "string" ? step.tool.trim() : "";
+    if (!tool) {
+      return { ok: false, error: `batch step ${i} is missing a valid 'tool' name.` };
+    }
+    if (tool === "batch") {
+      return { ok: false, error: `batch step ${i}: nested 'batch' calls are not allowed.` };
+    }
+    if (!BATCH_ALLOWED_TOOLS.has(tool)) {
+      return {
+        ok: false,
+        error: `batch step ${i}: tool '${tool}' is not allowed inside batch. Call '${tool}' directly instead.`,
+      };
+    }
+    if (step.params !== undefined && (step.params === null || typeof step.params !== "object" || Array.isArray(step.params))) {
+      return { ok: false, error: `batch step ${i}: 'params' must be an object when provided.` };
+    }
+    const stepParams = step.params ? { ...step.params } : {};
+    if (expectedTabId !== undefined && "tab_id" in stepParams && stepParams.tab_id !== expectedTabId) {
+      return {
+        ok: false,
+        error: `batch step ${i}: nested 'tab_id' (${stepParams.tab_id}) conflicts with batch tab_id (${expectedTabId}).`,
+      };
+    }
+    if (tool === "handle_dialog" && normalizeDialogAccept(stepParams.accept) === null) {
+      return { ok: false, error: `batch step ${i}: handle_dialog 'accept' must be a boolean.` };
+    }
+    normalized.push({ tool, params: stepParams });
+  }
+  return { ok: true, steps: normalized };
 }
 
 export const MAX_STREAM_CHARS = 512 * 1024;
@@ -187,7 +239,7 @@ export function redactTokenLike(text) {
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
     .replace(/(?<![A-Za-z0-9_-])(?:ctmcp|cts|ct)_[A-Za-z0-9._-]+/gi, "[REDACTED]")
     .replace(
-      /([?&;,\s](?:access_token|refresh_token|id_token|api[_-]?key|token|secret|password|passwd|auth|authorization|session(?:_id)?|sid)=)[^&#\s]+/gi,
+      /((?:^|[?&;,\s])(?:access_token|refresh_token|id_token|api[_-]?key|token|secret|password|passwd|auth|authorization|session(?:_id)?|sid)=)[^&#\s]+/gi,
       "$1[REDACTED]"
     );
 }

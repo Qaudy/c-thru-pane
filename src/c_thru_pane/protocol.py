@@ -26,7 +26,29 @@ MUTATING_TOOLS = frozenset(
         "press_key",
         "scroll",
         "form_input",
+        "handle_dialog",
+        "batch",
         "javascript_eval",
+    }
+)
+
+MAX_BATCH_STEPS = 15
+
+BATCH_ALLOWED_TOOLS = frozenset(
+    {
+        "click",
+        "hover",
+        "drag",
+        "type_text",
+        "press_key",
+        "scroll",
+        "form_input",
+        "wait",
+        "navigate",
+        "handle_dialog",
+        "read_page",
+        "get_page_text",
+        "find_elements",
     }
 )
 
@@ -56,6 +78,8 @@ UNTRUSTED_OUTPUT_TOOLS = frozenset(
         "press_key",
         "scroll",
         "form_input",
+        "handle_dialog",
+        "batch",
         "wait",
         "read_console_messages",
         "read_network_requests",
@@ -81,7 +105,10 @@ SERVER_INSTRUCTIONS = (
     "if it returns no tabs, call tabs_context with create_if_empty=true to open one, then navigate it. "
     "(2) Understand pages with read_page (keep viewport_only=true; drill into a subtree with ref) and "
     "find_elements; use get_page_text for prose. Take screenshot/zoom_screenshot only for genuinely "
-    "visual questions. (3) Act on refs with click/type_text/form_input, then re-read the page. "
+    "visual questions. (3) Act on refs with click/type_text/form_input (or group 2+ predictable steps on "
+    "the same tab into a single batch call to save round-trips); actions return URL/focus/DOM-change "
+    "outcomes automatically. If a browser alert/confirm/prompt dialog opens and blocks the tab, call "
+    "handle_dialog to accept or dismiss it. "
     "Some actions (new tabs, cross-origin navigation, javascript_eval) need the user's approval in the "
     "browser; after an approval timeout or denial, tell the user what you are waiting for and re-check "
     "with tabs_context instead of retrying in a loop. Work Strict mode disables javascript_eval and may "
@@ -475,6 +502,76 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "handle_dialog",
+        "description": (
+            "Accept or dismiss an open browser JavaScript dialog (alert, confirm, prompt, or beforeunload) "
+            "on an attached tab. Use this whenever read_page or an action reports an open_dialog blocking the page."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "device_id": DEVICE_PROP,
+                "tab_id": TAB_PROP,
+                "accept": {
+                    "type": "boolean",
+                    "description": "True to accept/OK the dialog, false to dismiss/Cancel it.",
+                    "default": True,
+                },
+                "prompt_text": {
+                    "type": "string",
+                    "description": "Optional text to enter for JavaScript prompt() dialogs.",
+                },
+            },
+            "required": ["tab_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "batch",
+        "description": (
+            "Execute 1 to 15 sequential actions on a single attached tab in one round-trip (e.g. fill multiple "
+            "form fields and submit). Every step runs full safety/policy checks before executing. Stops on the "
+            "first error, open browser dialog, or unexpected navigation (unless stop_on_navigation=false), "
+            "returning all completed step results. Nesting batch calls is not allowed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "device_id": DEVICE_PROP,
+                "tab_id": TAB_PROP,
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_BATCH_STEPS,
+                    "description": "Ordered list of {tool, params} steps to run on tab_id.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "tool": {
+                                "type": "string",
+                                "enum": sorted(BATCH_ALLOWED_TOOLS),
+                                "description": "Sub-tool name to run.",
+                            },
+                            "params": {
+                                "type": "object",
+                                "description": "Parameters for the sub-tool (tab_id is inherited automatically).",
+                            },
+                        },
+                        "required": ["tool"],
+                        "additionalProperties": False,
+                    },
+                },
+                "stop_on_navigation": {
+                    "type": "boolean",
+                    "description": "Stop early if a non-navigate step triggers a page navigation (default true).",
+                    "default": True,
+                },
+            },
+            "required": ["tab_id", "steps"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "read_console_messages",
         "description": "Read recent browser console logs, warnings, and JS exceptions from an attached tab.",
         "inputSchema": {
@@ -595,11 +692,11 @@ def validate_tool_arguments(tool_name: str, arguments: Any) -> tuple[bool, str]:
         if unknown:
             return False, f"Unexpected parameter(s): {', '.join(unknown)}"
     for key, val in arguments.items():
-        if val is None and key not in required:
-            continue
         pspec = props.get(key)
         if not pspec:
             continue
+        if val is None:
+            return False, f"Parameter '{key}' cannot be null (omit optional parameters instead)"
         if "type" in pspec and not _check_json_type(val, pspec["type"]):
             return False, f"Parameter '{key}' has invalid type (expected {pspec['type']})"
         if "enum" in pspec and val not in pspec["enum"]:
@@ -608,11 +705,34 @@ def validate_tool_arguments(tool_name: str, arguments: Any) -> tuple[bool, str]:
             return False, f"Parameter '{key}' must be >= {pspec['minimum']}"
         if "maximum" in pspec and isinstance(val, (int, float)) and val > pspec["maximum"]:
             return False, f"Parameter '{key}' must be <= {pspec['maximum']}"
-        if pspec.get("type") == "array" and "items" in pspec and isinstance(val, list):
-            item_spec = pspec["items"]
-            for item in val:
-                if "type" in item_spec and not _check_json_type(item, item_spec["type"]):
-                    return False, f"Array item in '{key}' has invalid type"
-                if "enum" in item_spec and item not in item_spec["enum"]:
-                    return False, f"Array item in '{key}' must be one of {item_spec['enum']}"
+        if pspec.get("type") == "array" and isinstance(val, list):
+            if "minItems" in pspec and len(val) < pspec["minItems"]:
+                return False, f"Parameter '{key}' must contain at least {pspec['minItems']} item(s)"
+            if "maxItems" in pspec and len(val) > pspec["maxItems"]:
+                return False, f"Parameter '{key}' must contain at most {pspec['maxItems']} item(s)"
+            if "items" in pspec:
+                item_spec = pspec["items"]
+                for item in val:
+                    if "type" in item_spec and not _check_json_type(item, item_spec["type"]):
+                        return False, f"Array item in '{key}' has invalid type"
+                    if "enum" in item_spec and item not in item_spec["enum"]:
+                        return False, f"Array item in '{key}' must be one of {item_spec['enum']}"
+    if tool_name == "batch":
+        for idx, step in enumerate(arguments.get("steps") or []):
+            sub_tool = step.get("tool") if isinstance(step, dict) else None
+            if not isinstance(sub_tool, str) or sub_tool not in BATCH_ALLOWED_TOOLS:
+                return False, f"Batch step {idx}: tool '{sub_tool}' is not allowed inside batch"
+            sub_params = step.get("params")
+            if sub_params is not None and not isinstance(sub_params, dict):
+                return False, f"Batch step {idx}: 'params' must be an object"
+            if isinstance(sub_params, dict) and "tab_id" in sub_params:
+                if sub_params["tab_id"] != arguments["tab_id"]:
+                    return (
+                        False,
+                        f"Batch step {idx}: nested 'tab_id' ({sub_params['tab_id']}) conflicts with batch tab_id ({arguments['tab_id']})",
+                    )
+            merged = {"tab_id": arguments["tab_id"], **(sub_params or {})}
+            ok, err = validate_tool_arguments(sub_tool, merged)
+            if not ok:
+                return False, f"Batch step {idx} ({sub_tool}): {err}"
     return True, ""

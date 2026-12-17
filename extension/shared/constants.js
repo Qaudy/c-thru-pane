@@ -279,7 +279,27 @@ export const MUTATING_TOOLS = new Set([
   "press_key",
   "form_input",
   "scroll",
+  "handle_dialog",
+  "batch",
   "javascript_eval",
+]);
+
+export const MAX_BATCH_STEPS = 15;
+
+export const BATCH_ALLOWED_TOOLS = new Set([
+  "click",
+  "hover",
+  "drag",
+  "type_text",
+  "press_key",
+  "scroll",
+  "form_input",
+  "wait",
+  "navigate",
+  "handle_dialog",
+  "read_page",
+  "get_page_text",
+  "find_elements",
 ]);
 
 export const DEFAULT_BLOCKED_DOMAINS = [
