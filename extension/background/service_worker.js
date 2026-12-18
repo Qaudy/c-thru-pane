@@ -1352,6 +1352,15 @@ function summarizeParams(tool, params, probe = null) {
   if (tool === "press_key") {
     return `${(params.modifiers || []).join("+")}${params.modifiers?.length ? "+" : ""}${params.key}`;
   }
+  if (tool === "tabs_close") {
+    return "";
+  }
+  if (tool === "scroll") {
+    if (params.ref) return `scroll to ${params.ref}`;
+    const dir = params.direction || "down";
+    const amt = Number(params.amount);
+    return Number.isFinite(amt) ? `scroll ${dir} (${Math.round(amt)}px)` : `scroll ${dir}`;
+  }
   if (tool === "handle_dialog") {
     const acc = normalizeDialogAccept(params.accept);
     const verb = acc === false ? "dismiss" : "accept";
@@ -1362,7 +1371,10 @@ function summarizeParams(tool, params, probe = null) {
     const names = Array.isArray(params.steps) ? params.steps.slice(0, 4).map((s) => s?.tool).filter(Boolean) : [];
     return `batch (${count} steps${names.length ? `: ${names.join(" -> ")}${count > 4 ? " ..." : ""}` : ""})`;
   }
-  return JSON.stringify(params).slice(0, 160);
+  const rest = Object.fromEntries(
+    Object.entries(params || {}).filter(([k]) => k !== "tab_id" && k !== "device_id")
+  );
+  return Object.keys(rest).length > 0 ? JSON.stringify(rest).slice(0, 160) : "";
 }
 
 // --- Zero-Trust RPC Execution ---

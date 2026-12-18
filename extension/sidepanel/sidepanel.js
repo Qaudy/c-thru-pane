@@ -23,6 +23,8 @@ const APPROVAL_VERBS = {
   press_key: "press a key",
   scroll: "scroll the page",
   form_input: "fill a form field",
+  handle_dialog: "answer a browser dialog",
+  batch: "run a batch of actions",
   javascript_eval: "run JavaScript",
 };
 
