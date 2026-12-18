@@ -2700,18 +2700,62 @@ startxref
   assert.doesNotMatch(redactTokenLike("ctadm_1 ctdev_2 ctc_3"), /ctadm_1|ctdev_2|ctc_3/);
   assert.equal(redactTokenLike("(password=test123)"), "(password=[REDACTED])");
 
-  // readNetworkRequests filters chrome-extension:// / data: noise and omits headers by default
-  engine.networkLogs.set(1, [
-    { ts: 1, method: "GET", url: "chrome-extension://abc/content.js", type: "Script", status: 200, statusText: "OK", requestHeaders: { a: "1" }, responseHeaders: { b: "2" } },
-    { ts: 2, method: "GET", url: "https://api.example.com/v1/items", type: "Fetch", status: 200, statusText: "OK", requestHeaders: { a: "1" }, responseHeaders: { b: "2" } },
-  ]);
+  // readNetworkRequests filters chrome-extension:// / data: noise, labels redirects, omits empty statusText, and returns summary
+  engine.networkLogs.delete(1);
+  engine.networkMap.delete(1);
+  engine.collectEventsAfter.delete(1);
+  const nowSec = Date.now() / 1000;
+  api.debugger.onEvent.emit({ tabId: 1 }, "Network.requestWillBeSent", {
+    requestId: "r-ext",
+    wallTime: nowSec,
+    type: "Script",
+    request: { method: "GET", url: "chrome-extension://abc/content.js", headers: { a: "1" } },
+  });
+  api.debugger.onEvent.emit({ tabId: 1 }, "Network.requestWillBeSent", {
+    requestId: "r-redir",
+    wallTime: nowSec,
+    type: "Document",
+    request: { method: "GET", url: "https://iana.org/domains/example", headers: { a: "1" } },
+  });
+  api.debugger.onEvent.emit({ tabId: 1 }, "Network.requestWillBeSent", {
+    requestId: "r-redir",
+    wallTime: nowSec,
+    type: "Document",
+    redirectResponse: { status: 301, statusText: "", headers: { Location: "https://www.iana.org/help/example-domains" } },
+    request: { method: "GET", url: "https://www.iana.org/help/example-domains", headers: { a: "1" } },
+  });
+  api.debugger.onEvent.emit({ tabId: 1 }, "Network.responseReceived", {
+    requestId: "r-redir",
+    response: { status: 200, statusText: "", mimeType: "text/html", headers: { b: "2" } },
+  });
+  api.debugger.onEvent.emit({ tabId: 1 }, "Network.requestWillBeSent", {
+    requestId: "r-404",
+    wallTime: nowSec,
+    type: "Fetch",
+    request: { method: "GET", url: "https://www.iana.org/missing", headers: {} },
+  });
+  api.debugger.onEvent.emit({ tabId: 1 }, "Network.responseReceived", {
+    requestId: "r-404",
+    response: { status: 404, statusText: "Not Found", mimeType: "application/json", headers: {} },
+  });
+
   const netCompact = engine.readNetworkRequests(1, {});
-  assert.equal(netCompact.requests.length, 1);
-  assert.equal(netCompact.requests[0].url, "https://api.example.com/v1/items");
+  assert.deepEqual(netCompact.summary, { total: 3, returned: 3, failed: 1 });
+  assert.equal(netCompact.requests[0].status, 301);
+  assert.equal(netCompact.requests[0].redirected_to, "https://www.iana.org/help/example-domains");
+  assert.equal("statusText" in netCompact.requests[0], false);
   assert.equal(netCompact.requests[0].requestHeaders, undefined);
+  assert.equal(netCompact.requests[1].status, 200);
+  assert.equal("statusText" in netCompact.requests[1], false);
+  assert.equal(netCompact.requests[2].statusText, "Not Found");
+
+  const netFailed = engine.readNetworkRequests(1, { failed_only: true });
+  assert.deepEqual(netFailed.summary, { total: 3, returned: 1, failed: 1 });
+  assert.equal(netFailed.requests[0].url, "https://www.iana.org/missing");
+
   const netFull = engine.readNetworkRequests(1, { include_headers: true, include_internal: true });
-  assert.equal(netFull.requests.length, 2);
-  assert.deepEqual(netFull.requests[1].requestHeaders, { a: "1" });
+  assert.equal(netFull.requests.length, 4);
+  assert.deepEqual(netFull.requests[0].requestHeaders, { a: "1" });
   api.debugger.sendCommand = origSend;
 }
 

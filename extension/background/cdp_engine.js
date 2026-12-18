@@ -511,11 +511,23 @@ export class CdpEngine {
         byId = new Map();
         this.networkMap.set(tabId, byId);
       }
+      const nextUrl = scrubUrl(String(params.request?.url || ""));
+      // CDP reuses the same requestId for redirects and attaches redirectResponse to the new event.
+      // Stamp the redirect status + target URL onto the prior entry so it doesn't look like status: null.
+      if (params.redirectResponse && byId.has(params.requestId)) {
+        const prev = byId.get(params.requestId);
+        if (prev) {
+          prev.status = params.redirectResponse.status;
+          prev.statusText = params.redirectResponse.statusText || "";
+          prev.responseHeaders = scrubHeaders(params.redirectResponse.headers);
+          prev.redirected_to = nextUrl;
+        }
+      }
       const entry = {
         ts: Date.now(),
         requestId: params.requestId,
         method: params.request?.method || "GET",
-        url: scrubUrl(String(params.request?.url || "")),
+        url: nextUrl,
         type: params.type || "Other",
         requestHeaders: scrubHeaders(params.request?.headers),
         status: null,
@@ -1513,10 +1525,19 @@ export class CdpEngine {
               } else if (t === 'checkbox' || t === 'radio') {
                 extras.push('checked=' + Boolean(node.checked));
               } else if (tag === 'SELECT') {
-                const selOpt = node.options && node.selectedIndex >= 0 ? node.options[node.selectedIndex] : null;
+                const opts = Array.from(node.options || []);
+                const selOpt = node.selectedIndex >= 0 ? opts[node.selectedIndex] : null;
                 if (node.value) extras.push('value=' + JSON.stringify(String(node.value).slice(0, 80)));
                 if (selOpt && selOpt.text && selOpt.text.trim() && selOpt.text.trim() !== node.value) {
                   extras.push('selected=' + JSON.stringify(selOpt.text.trim().slice(0, 80)));
+                }
+                if (opts.length > 0) {
+                  const preview = opts.slice(0, 10).map((o) => {
+                    const t = (o.text || '').trim();
+                    return JSON.stringify((t || o.value || '').slice(0, 50));
+                  });
+                  const more = opts.length > 10 ? ', +' + (opts.length - 10) + ' more' : '';
+                  extras.push('options=[' + preview.join(', ') + more + ']');
                 }
               } else if (node.value) {
                 extras.push('value=' + JSON.stringify(String(node.value).slice(0, 80)));
@@ -3365,14 +3386,15 @@ export class CdpEngine {
 
   readNetworkRequests(
     tabId,
-    { url_filter = "", resource_types = null, include_headers = false, include_internal = false, limit = 50 } = {}
+    { url_filter = "", resource_types = null, failed_only = false, include_headers = false, include_internal = false, limit = 50 } = {}
   ) {
     const all = this.networkLogs.get(tabId) || [];
     const f = String(url_filter || "").toLowerCase();
     const typeSet = Array.isArray(resource_types) && resource_types.length > 0
       ? new Set(resource_types.map((t) => String(t).toLowerCase()))
       : null;
-    const filtered = all.filter((r) => {
+    const isFailed = (r) => Boolean(r.failed) || (typeof r.status === "number" && r.status >= 400);
+    const baseFiltered = all.filter((r) => {
       const lowUrl = String(r.url || "").toLowerCase();
       if (!include_internal && (lowUrl.startsWith("chrome-extension://") || lowUrl.startsWith("data:") || lowUrl.startsWith("blob:"))) {
         return false;
@@ -3381,6 +3403,8 @@ export class CdpEngine {
       if (typeSet && !typeSet.has(String(r.type || "").toLowerCase())) return false;
       return true;
     });
+    const failedCount = baseFiltered.filter(isFailed).length;
+    const filtered = failed_only ? baseFiltered.filter(isFailed) : baseFiltered;
     const n = Math.min(Math.max(Math.round(Number(limit)) || 50, 1), MAX_RING_ITEMS);
     const slice = filtered.slice(-n).map((r) => {
       if (include_headers) return r;
@@ -3390,12 +3414,20 @@ export class CdpEngine {
         url: r.url,
         type: r.type,
         status: r.status,
-        statusText: r.statusText,
+        ...(r.statusText ? { statusText: r.statusText } : {}),
+        ...(r.redirected_to ? { redirected_to: r.redirected_to } : {}),
         ...(r.mimeType ? { mimeType: r.mimeType } : {}),
         ...(r.failed ? { failed: true, errorText: r.errorText || "Failed" } : {}),
       };
     });
-    return { requests: slice };
+    return {
+      summary: {
+        total: baseFiltered.length,
+        returned: slice.length,
+        failed: failedCount,
+      },
+      requests: slice,
+    };
   }
 
   async handleDialog(tabId, agentMeta, { accept = true, prompt_text } = {}) {

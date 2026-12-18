@@ -991,12 +991,31 @@
       shotHidden = true;
       cancelRing();
       if (rootEl) rootEl.classList.add("shot-hidden");
+      if (host) {
+        host.style.display = "none";
+        void host.offsetHeight;
+      }
       if (shotRestoreTimer) clearTimeout(shotRestoreTimer);
       shotRestoreTimer = setTimeout(() => {
         shotRestoreTimer = null;
         shotHidden = false;
         if (rootEl) rootEl.classList.remove("shot-hidden");
+        if (host) host.style.display = "";
       }, SHOT_RESTORE_FAILSAFE_MS);
+      if (!document.hidden) {
+        let responded = false;
+        const done = () => {
+          if (responded) return;
+          responded = true;
+          try { sendResponse({ ok: true }); } catch {}
+        };
+        const fallback = setTimeout(done, 60);
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          clearTimeout(fallback);
+          done();
+        }));
+        return true;
+      }
       sendResponse({ ok: true });
       return;
     }
@@ -1008,6 +1027,7 @@
       }
       shotHidden = false;
       if (rootEl) rootEl.classList.remove("shot-hidden");
+      if (host) host.style.display = "";
       sendResponse({ ok: true });
       return;
     }

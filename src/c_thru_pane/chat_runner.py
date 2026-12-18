@@ -335,7 +335,18 @@ def build_agent_argv(
         return argv
 
     if eff_adapter == "antigravity":
-        argv = [binary, "-p", prompt, "--output-format", "stream-json", "--mode", "auto"]
+        # Scoped session-only allow-rule for C-Thru MCP tools (mirrors Claude's --allowedTools);
+        # headless `-p` mode auto-denies external MCP mutating tools without this, while C-Thru's
+        # own extension policy still enforces browser approvals and Work Strict rules.
+        argv = [
+            binary,
+            "-p",
+            prompt,
+            "--output-format",
+            "stream-json",
+            "--settings",
+            '{"permissions":{"allow":["mcp(c-thru-pane/*)"]}}',
+        ]
         if safe_model:
             argv.extend(["--model", safe_model])
         if safe_sid:

@@ -630,6 +630,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Optional list of resource types to include (e.g. ['XHR', 'Fetch', 'Document']).",
                 },
+                "failed_only": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Only return failed requests or responses with HTTP status >= 400 (default false).",
+                },
                 "include_headers": {
                     "type": "boolean",
                     "default": False,
