@@ -126,6 +126,12 @@ const ATTACH_TIMEOUT_MS = 8_000;
 const STALE_REF_MSG = (ref) =>
   `Element ref '${ref}' is stale or removed from the DOM. Call read_page again to refresh refs.`;
 
+function cleanEvalError(raw) {
+  const s = String(raw || "Evaluation error");
+  const first = s.split(/\r?\n\s+at\s+/)[0].trim();
+  return first.replace(/^Error:\s*/i, "") || s;
+}
+
 class DialogOpenedError extends Error {
   constructor(dialog) {
     super(`Browser ${dialog?.type || "alert"} dialog opened during action.`);
@@ -877,7 +883,7 @@ export class CdpEngine {
           res.exceptionDetails.exception?.description ||
           res.exceptionDetails.text ||
           "Evaluation error";
-        throw new Error(msg);
+        throw new Error(cleanEvalError(msg));
       }
       return res.result?.value;
     }
@@ -909,7 +915,7 @@ export class CdpEngine {
             res.exceptionDetails.exception?.description ||
             res.exceptionDetails.text ||
             "Evaluation error";
-          throw new Error(msg);
+          throw new Error(cleanEvalError(msg));
         }
         return res.result?.value;
       } catch (err) {
@@ -1012,7 +1018,7 @@ export class CdpEngine {
         res.exceptionDetails.exception?.description ||
         res.exceptionDetails.text ||
         "Evaluation error";
-      throw new Error(msg);
+      throw new Error(cleanEvalError(msg));
     }
     const val = res.result?.value;
     if (!val || typeof val !== "object" || val.__cthruFrameEnvelope !== true) {
@@ -1372,6 +1378,9 @@ export class CdpEngine {
         let truncated = false;
 
         function getLabel(el, interactive, directText) {
+          if (el.tagName === 'IMG') {
+            return el.getAttribute('alt') || el.getAttribute('aria-label') || el.getAttribute('title') || '';
+          }
           const explicit = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title');
           if (explicit) return explicit;
           if (el.id) {
@@ -1381,6 +1390,9 @@ export class CdpEngine {
               const lbl = scope.querySelector('label[for="' + CSS.escape(el.id) + '"]');
               if (lbl && lbl.innerText) return lbl.innerText;
             } catch {}
+          }
+          if (el.tagName === 'SELECT') {
+            return el.getAttribute('name') || '';
           }
           if (directText) return directText;
           if (interactive && el.innerText) return el.innerText;
@@ -1458,6 +1470,7 @@ export class CdpEngine {
 
           const isHeading = /^H[1-6]$/.test(tag);
           const isLandmark = ['MAIN','NAV','HEADER','FOOTER','FORM','SECTION','ARTICLE','DIALOG'].includes(tag);
+          const isNamedImg = tag === 'IMG' && Boolean(node.getAttribute('alt') || node.getAttribute('aria-label') || node.closest('figure'));
           const directText = Array.from(node.childNodes)
             .filter((n) => n.nodeType === Node.TEXT_NODE)
             .map((n) => n.textContent.trim())
@@ -1465,11 +1478,11 @@ export class CdpEngine {
             .join(' ')
             .slice(0, 140);
 
-          const shouldEmit = hasBox && inViewport && (interactive || (!INTERACTIVE_ONLY && (isHeading || isLandmark || directText)));
+          const shouldEmit = hasBox && inViewport && (interactive || isNamedImg || (!INTERACTIVE_ONLY && (isHeading || isLandmark || directText)));
           if (shouldEmit) {
             let refPart = '';
             const sensitive = __cthruIsSensitive(node);
-            if (interactive || isHeading) {
+            if (interactive || isHeading || isNamedImg) {
               const refId = REF_PREFIX + __cthruAssignRef(node);
               refs[refId] = {
                 tag: tag.toLowerCase(),
@@ -1499,6 +1512,12 @@ export class CdpEngine {
                 extras.push('SENSITIVE');
               } else if (t === 'checkbox' || t === 'radio') {
                 extras.push('checked=' + Boolean(node.checked));
+              } else if (tag === 'SELECT') {
+                const selOpt = node.options && node.selectedIndex >= 0 ? node.options[node.selectedIndex] : null;
+                if (node.value) extras.push('value=' + JSON.stringify(String(node.value).slice(0, 80)));
+                if (selOpt && selOpt.text && selOpt.text.trim() && selOpt.text.trim() !== node.value) {
+                  extras.push('selected=' + JSON.stringify(selOpt.text.trim().slice(0, 80)));
+                }
               } else if (node.value) {
                 extras.push('value=' + JSON.stringify(String(node.value).slice(0, 80)));
               }
@@ -3236,7 +3255,18 @@ export class CdpEngine {
           }
           el.dispatchEvent(new Event('input', { bubbles: true }));
           el.dispatchEvent(new Event('change', { bubbles: true }));
-          return { tag: el.tagName.toLowerCase(), updated: true };
+          const isSens = __cthruIsSensitive(el);
+          const echo = { tag: el.tagName.toLowerCase(), updated: true };
+          if (el.type === 'checkbox' || el.type === 'radio') {
+            echo.checked = Boolean(el.checked);
+          } else if (el.tagName === 'SELECT') {
+            echo.value = String(el.value || '').slice(0, 120);
+            const opt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+            if (opt && opt.text) echo.selected_text = opt.text.trim().slice(0, 120);
+          } else if (!isSens) {
+            echo.value = String(el.value || '').slice(0, 120);
+          }
+          return echo;
         })()`
       );
     } catch (err) {
@@ -3333,12 +3363,39 @@ export class CdpEngine {
     return { messages: filtered.slice(-n) };
   }
 
-  readNetworkRequests(tabId, { url_filter = "", limit = 50 } = {}) {
+  readNetworkRequests(
+    tabId,
+    { url_filter = "", resource_types = null, include_headers = false, include_internal = false, limit = 50 } = {}
+  ) {
     const all = this.networkLogs.get(tabId) || [];
     const f = String(url_filter || "").toLowerCase();
-    const filtered = f ? all.filter((r) => r.url.toLowerCase().includes(f)) : all;
+    const typeSet = Array.isArray(resource_types) && resource_types.length > 0
+      ? new Set(resource_types.map((t) => String(t).toLowerCase()))
+      : null;
+    const filtered = all.filter((r) => {
+      const lowUrl = String(r.url || "").toLowerCase();
+      if (!include_internal && (lowUrl.startsWith("chrome-extension://") || lowUrl.startsWith("data:") || lowUrl.startsWith("blob:"))) {
+        return false;
+      }
+      if (f && !lowUrl.includes(f)) return false;
+      if (typeSet && !typeSet.has(String(r.type || "").toLowerCase())) return false;
+      return true;
+    });
     const n = Math.min(Math.max(Math.round(Number(limit)) || 50, 1), MAX_RING_ITEMS);
-    return { requests: filtered.slice(-n) };
+    const slice = filtered.slice(-n).map((r) => {
+      if (include_headers) return r;
+      return {
+        ts: r.ts,
+        method: r.method,
+        url: r.url,
+        type: r.type,
+        status: r.status,
+        statusText: r.statusText,
+        ...(r.mimeType ? { mimeType: r.mimeType } : {}),
+        ...(r.failed ? { failed: true, errorText: r.errorText || "Failed" } : {}),
+      };
+    });
+    return { requests: slice };
   }
 
   async handleDialog(tabId, agentMeta, { accept = true, prompt_text } = {}) {

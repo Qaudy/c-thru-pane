@@ -335,7 +335,7 @@ def build_agent_argv(
         return argv
 
     if eff_adapter == "antigravity":
-        argv = [binary, "-p", prompt, "--output-format", "stream-json"]
+        argv = [binary, "-p", prompt, "--output-format", "stream-json", "--mode", "auto"]
         if safe_model:
             argv.extend(["--model", safe_model])
         if safe_sid:

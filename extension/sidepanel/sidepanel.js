@@ -112,8 +112,11 @@ const MODEL_PRESETS_BY_ADAPTER = {
   ],
   antigravity: [
     { id: "", label: "Default", sub: "AGY CLI default" },
-    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", sub: "Deep reasoning" },
-    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", sub: "Fast" },
+    { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Med)", sub: "Balanced" },
+    { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", sub: "Deep reasoning" },
+    { id: "gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen", sub: "Fast" },
+    { id: "claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5", sub: "Anthropic" },
+    { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5", sub: "Deep reasoning" },
   ],
   hermes: [
     { id: "", label: "Default", sub: "Profile default" },

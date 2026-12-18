@@ -2699,6 +2699,19 @@ startxref
   // All C-Thru credential prefixes redacted in JS policy too, without swallowing closing punctuation
   assert.doesNotMatch(redactTokenLike("ctadm_1 ctdev_2 ctc_3"), /ctadm_1|ctdev_2|ctc_3/);
   assert.equal(redactTokenLike("(password=test123)"), "(password=[REDACTED])");
+
+  // readNetworkRequests filters chrome-extension:// / data: noise and omits headers by default
+  engine.networkLogs.set(1, [
+    { ts: 1, method: "GET", url: "chrome-extension://abc/content.js", type: "Script", status: 200, statusText: "OK", requestHeaders: { a: "1" }, responseHeaders: { b: "2" } },
+    { ts: 2, method: "GET", url: "https://api.example.com/v1/items", type: "Fetch", status: 200, statusText: "OK", requestHeaders: { a: "1" }, responseHeaders: { b: "2" } },
+  ]);
+  const netCompact = engine.readNetworkRequests(1, {});
+  assert.equal(netCompact.requests.length, 1);
+  assert.equal(netCompact.requests[0].url, "https://api.example.com/v1/items");
+  assert.equal(netCompact.requests[0].requestHeaders, undefined);
+  const netFull = engine.readNetworkRequests(1, { include_headers: true, include_internal: true });
+  assert.equal(netFull.requests.length, 2);
+  assert.deepEqual(netFull.requests[1].requestHeaders, { a: "1" });
   api.debugger.sendCommand = origSend;
 }
 

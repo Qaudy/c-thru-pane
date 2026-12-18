@@ -614,13 +614,32 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "read_network_requests",
-        "description": "Read recent network requests/responses from an attached tab. Sensitive auth/cookie headers are automatically scrubbed in Chrome.",
+        "description": (
+            "Read recent network requests/responses from an attached tab. Filters out chrome-extension://, "
+            "data:, and blob: noise by default and omits headers unless include_headers=true (sensitive "
+            "auth/cookie headers are always scrubbed in Chrome)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "device_id": DEVICE_PROP,
                 "tab_id": TAB_PROP,
                 "url_filter": {"type": "string", "description": "Optional substring filter on request URL."},
+                "resource_types": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of resource types to include (e.g. ['XHR', 'Fetch', 'Document']).",
+                },
+                "include_headers": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include scrubbed request/response headers (default false for compact output).",
+                },
+                "include_internal": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include chrome-extension://, data:, and blob: requests (default false).",
+                },
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
             },
             "required": ["tab_id"],
