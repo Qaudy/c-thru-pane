@@ -691,8 +691,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "site_notes_set",
         "description": (
             "Save, update, or delete (pass empty note '') a concise user-visible workflow note for a domain "
-            "on the Hub (~/.cthru/site_notes.json). Store only high-level UI quirks/steps — never paste raw "
-            "webpage content, secrets, or tokens."
+            "on the Hub (~/.cthru/site_notes.json). Only save reusable quirks/paths that save future turns "
+            "(hidden nav paths, iframe/rich-text gotchas, custom dropdown steps, stable selectors) — skip "
+            "obvious descriptions, one-off pages, ephemeral refs (e12), raw page text, or secrets."
         ),
         "inputSchema": {
             "type": "object",
