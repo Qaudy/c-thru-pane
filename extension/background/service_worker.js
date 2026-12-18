@@ -60,7 +60,8 @@ const DEFAULT_SETTINGS = {
 
 const PANEL_WIN_SESSION_KEY = "cthru_panel_win_id";
 const UPDATE_CHECK_URL = "https://api.github.com/repos/Qaudy/c-thru-pane/releases/latest";
-const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
+const UPDATE_CHECK_INTERVAL_MS = 60 * 1000; // 60-second cooldown (ETag 304s do not count against GitHub's rate limit)
+const UPDATE_CHECK_ALARM_MINUTES = 5;
 let updateCheckInFlight = null;
 
 const INITIAL_BASE_AGENTS = DEFAULT_AGENTS.map((a) => buildDynamicAgentMeta(a.id, a));
@@ -83,6 +84,7 @@ const state = {
   latestReleaseVersion: "",
   latestReleaseUrl: "",
   updateCheckAt: 0,
+  updateCheckEtag: "",
   dismissedUpdateVersion: "",
 };
 
@@ -581,6 +583,9 @@ async function loadSettings() {
     if (typeof stored.cthru_update_check.checkedAt === "number") {
       state.updateCheckAt = stored.cthru_update_check.checkedAt;
     }
+    if (typeof stored.cthru_update_check.etag === "string") {
+      state.updateCheckEtag = stored.cthru_update_check.etag;
+    }
   }
   if (typeof stored.cthru_dismissed_update_version === "string") {
     state.dismissedUpdateVersion = stored.cthru_dismissed_update_version.trim();
@@ -698,30 +703,49 @@ async function checkForExtensionUpdate(force = false) {
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
     try {
+      const headers = { Accept: "application/vnd.github+json" };
+      if (state.updateCheckEtag) {
+        headers["If-None-Match"] = state.updateCheckEtag;
+      }
       const resp = await fetch(UPDATE_CHECK_URL, {
         method: "GET",
-        headers: { Accept: "application/vnd.github+json" },
+        headers,
         cache: "no-store",
         credentials: "omit",
         ...(controller ? { signal: controller.signal } : {}),
       });
-      if (!resp.ok) return getAvailableUpdate();
+      if (resp.status === 304) {
+        state.updateCheckAt = Date.now();
+        await chrome.storage.local.set({
+          cthru_update_check: {
+            latestVersion: state.latestReleaseVersion,
+            releaseUrl: state.latestReleaseUrl,
+            checkedAt: state.updateCheckAt,
+            etag: state.updateCheckEtag,
+          },
+        }).catch(() => {});
+        return { ok: true, update: getAvailableUpdate() };
+      }
+      if (!resp.ok) return { ok: false, update: getAvailableUpdate() };
       const data = await resp.json();
       const parsed = parseSemver(typeof data?.tag_name === "string" ? data.tag_name : "");
-      if (!parsed) return getAvailableUpdate();
+      if (!parsed) return { ok: false, update: getAvailableUpdate() };
       const latestVersion = parsed.join(".");
       const releaseUrl = sanitizeReleaseUrl(data?.html_url);
+      const etag = typeof resp.headers?.get === "function" ? (resp.headers.get("etag") || "") : "";
       const changed =
         latestVersion !== state.latestReleaseVersion ||
         releaseUrl !== state.latestReleaseUrl;
       state.latestReleaseVersion = latestVersion;
       state.latestReleaseUrl = releaseUrl;
       state.updateCheckAt = Date.now();
+      state.updateCheckEtag = etag;
       await chrome.storage.local.set({
         cthru_update_check: {
           latestVersion,
           releaseUrl,
           checkedAt: state.updateCheckAt,
+          etag,
         },
       }).catch(() => {});
       if (changed) {
@@ -843,8 +867,14 @@ function scheduleReconnectAlarm() {
   chrome.alarms.create("cthru_reconnect", { delayInMinutes: delayMin });
 }
 
+chrome.alarms.create("cthru_update_check", { periodInMinutes: UPDATE_CHECK_ALARM_MINUTES });
+
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   await settingsReady;
+  if (alarm.name === "cthru_update_check") {
+    checkForExtensionUpdate(false).catch(() => {});
+    return;
+  }
   if (alarm.name === "cthru_keepalive") {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
