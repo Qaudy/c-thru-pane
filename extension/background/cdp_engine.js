@@ -952,9 +952,12 @@ export class CdpEngine {
 
   _assertFramePolicyAllowed(entry, { strict = this._policy.strict, extraBlockedDomains = this._policy.extraBlockedDomains } = {}) {
     if (!entry) throw new Error("Frame reference is stale. Call read_page again.");
-    const urlCheck = checkUrlAllowed(entry.url || "", extraBlockedDomains, { allowFileScheme: true });
-    if (!urlCheck.allowed) {
-      throw new Error(`Blocked iframe destination (${urlCheck.reason}).`);
+    const isScriptFrame = entry.url === "about:blank" || entry.url === "about:srcdoc";
+    if (!isScriptFrame) {
+      const urlCheck = checkUrlAllowed(entry.url || "", extraBlockedDomains, { allowFileScheme: true });
+      if (!urlCheck.allowed) {
+        throw new Error(`Blocked iframe destination (${urlCheck.reason}).`);
+      }
     }
     if (strict) {
       if (!entry.origin || entry.origin === "null") {
@@ -1477,7 +1480,8 @@ export class CdpEngine {
               refPart = '[' + refId + '] ';
             }
             const indent = '  '.repeat(Math.min(depth, 8));
-            const label = getLabel(node, interactive, directText).replace(/\\s+/g, ' ').trim().slice(0, 120);
+            const rawLabel = getLabel(node, interactive, directText).replace(/\\s+/g, ' ').trim();
+            const label = rawLabel.length > 120 ? rawLabel.slice(0, 119) + '…' : rawLabel;
             const extras = [];
             if (tag === 'A' && node.href) {
               // Mirrors SENSITIVE_QUERY_KEYS / SENSITIVE_QUERY_SUBSTRINGS in shared/policy.js
@@ -1591,6 +1595,7 @@ export class CdpEngine {
     let totalRefs = data.ref_count || 0;
     let truncated = Boolean(data.truncated);
     let iframeCount = 0;
+    let iframeSummary = null;
 
     if (include_iframes !== false && !safeRootRef && !truncated && !data.is_pdf) {
       const topOrigin = (() => {
@@ -1617,12 +1622,15 @@ export class CdpEngine {
       for (const cf of childFrames) {
         if (frameAttempts >= MAX_IFRAMES || remainingChars < 400) break;
         const frameUrl = String(cf.url || "").trim();
-        if (!frameUrl || !/^https?:\/\//i.test(frameUrl)) continue;
-        const urlCheck = checkUrlAllowed(frameUrl, extraBlockedDomains, { allowFileScheme: true });
-        if (!urlCheck.allowed) continue;
-        let frameOrigin = "";
-        try { frameOrigin = new URL(frameUrl).origin; } catch { continue; }
-        if (strict && (!frameOrigin || frameOrigin === "null" || (topOrigin && frameOrigin !== topOrigin))) continue;
+        const isScriptFrame = frameUrl === "about:blank" || frameUrl === "about:srcdoc";
+        if (!frameUrl || (!isScriptFrame && !/^https?:\/\//i.test(frameUrl))) continue;
+        let frameOrigin = topOrigin;
+        if (!isScriptFrame) {
+          const urlCheck = checkUrlAllowed(frameUrl, extraBlockedDomains, { allowFileScheme: true });
+          if (!urlCheck.allowed) continue;
+          try { frameOrigin = new URL(frameUrl).origin; } catch { continue; }
+          if (strict && (!frameOrigin || frameOrigin === "null" || (topOrigin && frameOrigin !== topOrigin))) continue;
+        }
 
         frameAttempts += 1;
         const box = await this._getFrameViewportOffset(tabId, cf.id);
@@ -1688,16 +1696,17 @@ export class CdpEngine {
                 const style = window.getComputedStyle(node);
                 if (style && (style.display === 'none' || style.visibility === 'hidden')) return;
                 const rect = node.getBoundingClientRect();
-                const isInt = INTERACTIVE.has(tag) || Boolean(node.getAttribute('role') && ['button','link','textbox','checkbox','radio','combobox','menuitem','tab'].includes(node.getAttribute('role')));
+                const isInt = INTERACTIVE.has(tag) || Boolean(node.isContentEditable) || Boolean(node.getAttribute('role') && ['button','link','textbox','checkbox','radio','combobox','menuitem','tab'].includes(node.getAttribute('role')));
                 const sensitive = __cthruIsSensitive(node);
                 let directText = '';
                 for (const ch of node.childNodes) {
                   if (ch.nodeType === 3) directText += ch.textContent || '';
                 }
                 directText = directText.replace(/\\s+/g, ' ').trim();
-                const label = sensitive
+                const rawLabel = sensitive
                   ? '[SENSITIVE]'
-                  : (node.getAttribute('aria-label') || node.getAttribute('placeholder') || directText || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+                  : (node.getAttribute('aria-label') || node.getAttribute('placeholder') || directText || '').replace(/\\s+/g, ' ').trim();
+                const label = rawLabel.length > 120 ? rawLabel.slice(0, 119) + '…' : rawLabel;
                 if ((isInt || (!INTERACTIVE_ONLY && label)) && rect.width > 0 && rect.height > 0 && inVisibleViewport(rect)) {
                   let refPart = '';
                   if (isInt) {
@@ -1705,13 +1714,13 @@ export class CdpEngine {
                     const fullRef = ${JSON.stringify(frameKey + "_")} + localRef;
                     refs[fullRef] = {
                       tag: tag.toLowerCase(),
-                      role: node.getAttribute('role') || tag.toLowerCase(),
+                      role: node.getAttribute('role') || (node.isContentEditable ? 'textbox' : tag.toLowerCase()),
                       sensitive,
                       rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
                     };
                     refPart = '[' + fullRef + '] ';
                   }
-                  const desc = node.getAttribute('role') || tag.toLowerCase();
+                  const desc = node.getAttribute('role') || (node.isContentEditable ? 'textbox' : tag.toLowerCase());
                   const line = '  '.repeat(Math.min(depth, 6)) + refPart + desc + (label ? ' ' + JSON.stringify(label) : '');
                   if (totalChars + line.length + 1 > MAX_CHARS && lines.length > 0) {
                     trunc = true;
@@ -1754,14 +1763,17 @@ export class CdpEngine {
         // Validate live execution-context URL & security origin AFTER reading (prevents nav race & opaque origins)
         const liveUrl = String(frameRes.liveUrl || frameUrl);
         const liveOrigin = String(frameRes.liveOrigin || frameOrigin);
-        const liveCheck = checkUrlAllowed(liveUrl, extraBlockedDomains, { allowFileScheme: true });
-        if (!liveCheck.allowed) continue;
+        const liveIsScriptFrame = liveUrl === "about:blank" || liveUrl === "about:srcdoc";
+        if (!liveIsScriptFrame) {
+          const liveCheck = checkUrlAllowed(liveUrl, extraBlockedDomains, { allowFileScheme: true });
+          if (!liveCheck.allowed) continue;
+        }
         if (strict && (!liveOrigin || liveOrigin === "null" || (topOrigin && liveOrigin !== topOrigin))) continue;
 
         frameMap.set(frameKey, {
           frameId: cf.id,
           contextId: ctxId,
-          url: scrubUrl(liveUrl),
+          url: liveIsScriptFrame ? liveUrl : scrubUrl(liveUrl),
           origin: liveOrigin,
           topOrigin,
           offsetX: box.offsetX,
@@ -1781,11 +1793,19 @@ export class CdpEngine {
           });
           totalRefs += 1;
         }
-        const section = `\n\n--- [IFRAME ${frameKey}: ${scrubUrl(liveOrigin)}] ---\n${frameRes.lines.join("\n")}`;
+        const labelOrigin = liveIsScriptFrame ? `${liveUrl} (${scrubUrl(liveOrigin)})` : scrubUrl(liveOrigin);
+        const section = `\n\n--- [IFRAME ${frameKey}: ${labelOrigin}] ---\n${frameRes.lines.join("\n")}`;
         combinedText += section;
         remainingChars = Math.max(0, remainingChars - section.length);
         if (frameRes.truncated) truncated = true;
         iframeCount += 1;
+      }
+      if (childFrames.length > 0) {
+        iframeSummary = {
+          total: childFrames.length,
+          read: iframeCount,
+          skipped: Math.max(0, childFrames.length - iframeCount),
+        };
       }
     }
 
@@ -1795,6 +1815,7 @@ export class CdpEngine {
       viewport: data.viewport,
       ref_count: totalRefs,
       ...(iframeCount > 0 ? { iframe_count: iframeCount } : {}),
+      ...(iframeSummary ? { iframe_summary: iframeSummary } : {}),
       truncated,
       text: combinedText,
     };
@@ -2401,10 +2422,28 @@ export class CdpEngine {
     if (openDlg) {
       return { open_dialog: this.formatDialogNotice(openDlg) };
     }
-    const tab = await chrome.tabs.get(tabId).catch(() => null);
-    const liveUrl = scrubUrl(tab?.url || "");
+    let tab = await chrome.tabs.get(tabId).catch(() => null);
+    // If the action triggered a navigation, wait briefly (up to 1.5s) for the new page to settle so title/DOM outcomes are populated
+    if (tab?.status === "loading") {
+      const navDeadline = Date.now() + 1500;
+      while (tab?.status === "loading" && Date.now() < navDeadline && !this.openDialogs.has(tabId)) {
+        await withAbort(
+          new Promise((r) => setTimeout(r, 100)),
+          this.operations.get(tabId)?.signal
+        ).catch(() => {});
+        if (this.operations.get(tabId)?.signal?.aborted) break;
+        tab = await chrome.tabs.get(tabId).catch(() => null);
+      }
+      const postNavDlg = this.getOpenDialog(tabId);
+      if (postNavDlg) {
+        return { open_dialog: this.formatDialogNotice(postNavDlg) };
+      }
+    }
+    const rawLiveUrl = tab?.url || "";
+    const liveUrl = scrubUrl(rawLiveUrl);
     const liveTitle = redactTokenLike(String(tab?.title || "")).slice(0, 200);
-    const afterSnap = await this._capturePageSnapshot(tabId);
+    const destAllowed = !rawLiveUrl || checkUrlAllowed(rawLiveUrl, this._policy.extraBlockedDomains, { allowFileScheme: true }).allowed;
+    const afterSnap = destAllowed ? await this._capturePageSnapshot(tabId) : null;
 
     const outcome = {};
     const beforeUrl = beforeSnap?.url || "";
@@ -3089,7 +3128,22 @@ export class CdpEngine {
     }
     const pos = await this._evalIsolated(
       tabId,
-      `(() => { window.scrollBy({ left: ${dx}, top: ${dy}, behavior: 'instant' }); return { x: Math.round(window.scrollX), y: Math.round(window.scrollY) }; })()`
+      `(() => {
+        const bx = Math.round(window.scrollX);
+        const by = Math.round(window.scrollY);
+        window.scrollBy({ left: ${dx}, top: ${dy}, behavior: 'instant' });
+        const ax = Math.round(window.scrollX);
+        const ay = Math.round(window.scrollY);
+        const docEl = document.documentElement || document.body;
+        const maxY = Math.max(0, (docEl ? docEl.scrollHeight : 0) - (window.innerHeight || 0));
+        return {
+          x: ax,
+          y: ay,
+          moved: ax !== bx || ay !== by,
+          at_top: ay <= 0,
+          at_bottom: ay >= maxY - 2,
+        };
+      })()`
     );
     this._markTabAction(tabId);
     return { ok: true, scroll: pos };

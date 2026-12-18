@@ -947,7 +947,7 @@ class ConfigStore:
         cleaned = re.sub(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", r"\1 [REDACTED]", cleaned, flags=re.I)
         cleaned = re.sub(r"(?<![A-Za-z0-9_-])(?:ctmcp|ctadm|ctdev|ctc|cts|ct)_[A-Za-z0-9._-]+", "[REDACTED]", cleaned, flags=re.I)
         cleaned = re.sub(
-            r"((?:^|[?&;,\s])(?:access_token|refresh_token|id_token|api[_-]?key|token|secret|password|passwd|auth|authorization|session(?:_id)?|sid)=)[^&#\s]+",
+            r"((?:^|[?&;,\s(])(?:access_token|refresh_token|id_token|api[_-]?key|token|secret|password|passwd|auth|authorization|session(?:_id)?|sid)=)[^&#\s)\]},;'\"]+",
             r"\1[REDACTED]",
             cleaned,
             flags=re.I,

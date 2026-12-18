@@ -270,7 +270,7 @@ def test_tool_argument_schema_validation_blocks_scroll_injection():
 
 
 def test_v013_tool_schemas_and_sets():
-    assert __version__ == "0.7.1"
+    assert __version__ == "0.7.2"
 
     # MUTATING_TOOLS & UNTRUSTED_OUTPUT_TOOLS membership
     assert "hover" in MUTATING_TOOLS
@@ -453,6 +453,7 @@ def test_site_notes_store_persistence_and_redaction(tmp_path):
     assert saved["updated_by"] == "claude"
     for leaked in ("topsecret", "abcdef123", "ctadm_abc", "ctdev_def", "ctc_ghi", "ctmcp_jkl"):
         assert leaked not in saved["note"]
+    assert store.sanitize_site_note_text("check (password=demo123) done") == "check (password=[REDACTED]) done"
     fetched = store.get_site_note("app.stripe.com")
     assert fetched is not None and fetched["note"] == saved["note"]
     assert "app.stripe.com" in store.list_site_notes()

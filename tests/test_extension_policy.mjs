@@ -2479,6 +2479,7 @@ startxref
           frame: { id: "main", url: "https://app.example.com/page" },
           childFrames: [
             { frame: { id: "child-same", url: "https://app.example.com/widget" } },
+            { frame: { id: "child-blank", url: "about:blank" } },
             { frame: { id: "child-cross", url: "https://widgets.other.org/embed" } },
             { frame: { id: "child-blocked", url: "https://1password.com/vault" } },
           ],
@@ -2495,6 +2496,7 @@ startxref
       createdFrames.push(params.frameId);
       if (params.frameId === "main") return { executionContextId: 10 };
       if (params.frameId === "child-same") return { executionContextId: 21 };
+      if (params.frameId === "child-blank") return { executionContextId: 24 };
       if (params.frameId === "child-cross") return { executionContextId: 22 };
       return { executionContextId: 23 };
     }
@@ -2546,12 +2548,25 @@ startxref
           },
         };
       }
+      if (params.contextId === 24) {
+        return {
+          result: {
+            value: {
+              liveUrl: "about:blank",
+              liveOrigin: "https://app.example.com",
+              lines: ['[f2_e1] textbox "Editor Body"'],
+              refs: { f2_e1: { tag: "body", role: "textbox", sensitive: false, rect: { x: 2, y: 2, width: 200, height: 100 } } },
+              truncated: false,
+            },
+          },
+        };
+      }
       if (params.contextId === 22) {
         return {
           result: {
             value: {
-              lines: ['[f2_e1] link "Cross Origin"'],
-              refs: { f2_e1: { tag: "a", role: "link", sensitive: false, rect: { x: 5, y: 5, width: 50, height: 20 } } },
+              lines: ['[f3_e1] link "Cross Origin"'],
+              refs: { f3_e1: { tag: "a", role: "link", sensitive: false, rect: { x: 5, y: 5, width: 50, height: 20 } } },
               truncated: false,
             },
           },
@@ -2561,12 +2576,14 @@ startxref
     return origSend(target, method, params);
   };
 
-  // In work_strict mode, cross-origin and blocked iframes are skipped; same-origin iframe is read
+  // In work_strict mode, same-origin + same-origin about:blank iframes are read; cross-origin & blocked skipped
   engine.setPolicy({ strict: true, extraBlockedDomains: [] });
   createdFrames = [];
   const strictRead = await engine.readPage(1, { strict: true });
-  assert.equal(strictRead.iframe_count, 1);
+  assert.equal(strictRead.iframe_count, 2);
+  assert.deepEqual(strictRead.iframe_summary, { total: 4, read: 2, skipped: 2 });
   assert.match(strictRead.text, /\[f1_e1\] button "Inside Widget"/);
+  assert.match(strictRead.text, /Editor Body/);
   assert.doesNotMatch(strictRead.text, /Cross Origin/);
   assert.ok(!createdFrames.includes("child-blocked"));
   assert.ok(!createdFrames.includes("child-cross"));
@@ -2580,13 +2597,14 @@ startxref
   engine.setPolicy({ strict: false, extraBlockedDomains: [] });
   createdFrames = [];
   const balancedRead = await engine.readPage(1, { strict: false });
-  assert.equal(balancedRead.iframe_count, 2);
-  assert.match(balancedRead.text, /\[f2_e1\] link "Cross Origin"/);
+  assert.equal(balancedRead.iframe_count, 3);
+  assert.deepEqual(balancedRead.iframe_summary, { total: 4, read: 3, skipped: 1 });
+  assert.match(balancedRead.text, /\[f3_e1\] link "Cross Origin"/);
   assert.ok(!createdFrames.includes("child-blocked"));
 
-  // Switching back to work_strict immediately blocks cached cross-origin ref f2_e1
+  // Switching back to work_strict immediately blocks cached cross-origin ref f3_e1
   engine.setPolicy({ strict: true, extraBlockedDomains: [] });
-  await assert.rejects(engine.resolveRef(1, "f2_e1"), /Work Strict.*cross-origin/i);
+  await assert.rejects(engine.resolveRef(1, "f3_e1"), /Work Strict.*cross-origin/i);
 
   // Overlapping sibling iframe with a different frameId OR missing frameId fails closed
   api.debugger.sendCommand = async (target, method, params) => {
@@ -2678,8 +2696,9 @@ startxref
   const nextKey = engine._getOrAssignFrameKey(1, "child-new");
   assert.notEqual(nextKey, "f1");
 
-  // All C-Thru credential prefixes redacted in JS policy too
+  // All C-Thru credential prefixes redacted in JS policy too, without swallowing closing punctuation
   assert.doesNotMatch(redactTokenLike("ctadm_1 ctdev_2 ctc_3"), /ctadm_1|ctdev_2|ctc_3/);
+  assert.equal(redactTokenLike("(password=test123)"), "(password=[REDACTED])");
   api.debugger.sendCommand = origSend;
 }
 
