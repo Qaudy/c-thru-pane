@@ -209,6 +209,13 @@ export function buildDynamicAgentMeta(agentId, override = {}) {
     : builtin?.short || id.replace(/[^a-z0-9]/gi, "").slice(0, 3).toUpperCase() || "AGT";
 
   const rawAdapter = override?.adapter ?? builtin?.adapter ?? "mcp";
+  const normalizedAdapterId = (() => {
+    const a = String(rawAdapter || "").trim().toLowerCase();
+    if (["claude", "codex", "antigravity", "hermes"].includes(a)) return a;
+    if (a.startsWith("hermes") || override?.profile) return "hermes";
+    if (["claude", "codex", "antigravity", "hermes"].includes(id)) return id;
+    return a || "mcp";
+  })();
   const profile = typeof override?.profile === "string" && override.profile.trim()
     ? override.profile.trim()
     : null;
@@ -227,6 +234,7 @@ export function buildDynamicAgentMeta(agentId, override = {}) {
     chromeColor,
     chrome_color: chromeColor,
     colorId,
+    adapterId: normalizedAdapterId,
     adapter: formatAdapterLabel(rawAdapter, profile),
     profile,
     installed: typeof override?.installed === "boolean" ? override.installed : true,

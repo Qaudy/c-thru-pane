@@ -98,19 +98,20 @@ const selectedModelsByAgent = new Map(); // agentId -> model string (empty = def
 
 const MODEL_PRESETS_BY_ADAPTER = {
   claude: [
-    { id: "", label: "Default", sub: "CLI default" },
+    { id: "", label: "Default", sub: "Claude CLI default" },
     { id: "sonnet", label: "Sonnet", sub: "Fast & capable" },
     { id: "opus", label: "Opus", sub: "Deep reasoning" },
     { id: "haiku", label: "Haiku", sub: "Fastest" },
   ],
   codex: [
-    { id: "", label: "Default", sub: "CLI default" },
+    { id: "", label: "Default", sub: "Codex CLI default" },
+    { id: "gpt-6.3-astra", label: "gpt-6.3-astra", sub: "Latest" },
+    { id: "gpt-6.2-astra", label: "gpt-6.2-astra", sub: "Default Astra" },
     { id: "gpt-5.4", label: "gpt-5.4", sub: "Flagship" },
     { id: "gpt-5.3-codex", label: "gpt-5.3-codex", sub: "Coding" },
-    { id: "o3", label: "o3", sub: "Reasoning" },
   ],
   antigravity: [
-    { id: "", label: "Default", sub: "CLI default" },
+    { id: "", label: "Default", sub: "AGY CLI default" },
     { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", sub: "Deep reasoning" },
     { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", sub: "Fast" },
   ],
@@ -121,6 +122,20 @@ const MODEL_PRESETS_BY_ADAPTER = {
     { id: "nousresearch/hermes-4-70b", label: "Hermes 4 70B", sub: "Nous" },
   ],
 };
+
+function resolveAgentAdapterId(meta, agentId) {
+  if (meta?.adapterId && MODEL_PRESETS_BY_ADAPTER[meta.adapterId]) {
+    return meta.adapterId;
+  }
+  const id = String(agentId || meta?.id || "").trim().toLowerCase();
+  if (MODEL_PRESETS_BY_ADAPTER[id]) return id;
+  const label = String(meta?.adapter || "").trim().toLowerCase();
+  if (label.startsWith("hermes") || meta?.profile) return "hermes";
+  if (label.includes("claude")) return "claude";
+  if (label.includes("codex")) return "codex";
+  if (label.includes("antigravity")) return "antigravity";
+  return id;
+}
 
 function getSelectedModel(agentId) {
   return selectedModelsByAgent.get(agentId) || "";
@@ -188,7 +203,7 @@ function openModelPickerPopover() {
   if (tabPickerOpen) closeTabPickerPopover();
 
   const meta = getAgentMeta(selectedAgent);
-  const adapter = meta.adapter || selectedAgent;
+  const adapter = resolveAgentAdapterId(meta, selectedAgent);
   const presets = MODEL_PRESETS_BY_ADAPTER[adapter] || [{ id: "", label: "Default", sub: "Agent default" }];
   const currentModel = getSelectedModel(selectedAgent);
 
@@ -2692,5 +2707,6 @@ Promise.all([
     renderAll({ forceSettings: true });
   }
   renderChat();
+  updateModelPickerButton();
   updateChatComposerControls();
 });
