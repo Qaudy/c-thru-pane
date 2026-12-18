@@ -42,20 +42,22 @@ Global flag: `-v` / `--verbose` enables debug logging.
 - `admin.token` / `mcp.token` / `agent_tokens/<agent>.token` — local auth credentials
 - `agents.json` — optional custom agents, display names, and Hermes overrides
 - `chats/` — persisted side-panel transcripts (`devices/<device>/`, `shared/`, `sessions/`)
+- `site_notes.json` — hub-persisted per-domain operational notes (secret-redacted, editable in **Settings → Site Notes**)
 - `workspaces/<device>/<agent>/` — isolated CLI working directories
 - `companion.json` — saved `cthru companion` settings (browser machine)
 
 ---
 
-## MCP Toolset (23 Tools)
+## MCP Toolset (27 Tools)
 
 | Category | Tools |
 | :--- | :--- |
 | **Discovery, Wake & Chat** | `browsers_list`, `browser_wake` *(wake a closed browser via `cthru companion`)*, `chat_post` *(post into side panel + desktop notification)* |
 | **Tabs** | `tabs_context` *(supports `create_if_empty=true`)*, `tabs_create`, `tabs_close` |
-| **Reading & Vision** | `read_page` *(open Shadow DOM + `ref` drill-down + `viewport_only`)*, `get_page_text` *(supports PDFs via bundled PDF.js)*, `find_elements`, `screenshot`, `zoom_screenshot` |
-| **Interaction** | `click`, `hover`, `drag`, `type_text`, `press_key`, `scroll`, `form_input`, `navigate`, `wait` |
-| **Diagnostics & Scripting** | `read_console_messages`, `read_network_requests`, `javascript_eval` *(opt-in; disabled in Work Strict)* |
+| **Reading & Vision** | `read_page` *(open Shadow DOM, `include_iframes` with `f1_e1` refs, inline `<select>` options, `ref` drill-down, `viewport_only`)*, `get_page_text` *(supports PDFs via bundled PDF.js)*, `find_elements`, `screenshot`, `zoom_screenshot` *(overlay-free, fail-closed redaction, auto-scaled to 1568px)* |
+| **Interaction & Batching** | `click`, `hover`, `drag`, `type_text`, `press_key`, `scroll`, `form_input`, `navigate`, `wait` *(elapsed-time credit + DOM/network quiet settling)*, `handle_dialog` *(`alert` / `confirm` / `prompt` / `beforeunload`)*, `batch` *(1–15 sequential steps with per-step safety checks)* |
+| **Site Notes** | `site_notes_get`, `site_notes_set` *(hub-persisted per-domain notes with automatic secret redaction; pass empty `note` to delete)* |
+| **Diagnostics & Scripting** | `read_console_messages`, `read_network_requests` *(filters extension noise by default, labels redirects, returns `{total, returned, failed}` summary, supports `resource_types` & `failed_only`)*, `javascript_eval` *(opt-in; disabled in Work Strict)* |
 
 ---
 

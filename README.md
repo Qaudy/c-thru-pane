@@ -116,9 +116,11 @@ cthru wire             # wire MCP configs + install SKILL.md (use --no-skills to
 
 ## Side Panel Features
 
-- **See-through, non-blocking automation:** Clicks, typing, scrolls, DOM reads, and screenshots run over background CDP (`chrome.debugger`) without stealing focus or switching tabs.
+- **See-through, non-blocking automation:** Clicks, typing, scrolls, DOM reads, multi-frame iframe reads (including rich-text editors like TinyMCE/CKEditor), and overlay-free screenshots run over background CDP (`chrome.debugger`) without stealing focus or switching tabs.
+- **Batched actions, smart waits & JS dialogs:** Agents can chain up to 15 actions in a single `batch` call with per-step safety checks, settle early on DOM/network quiet via `wait`, and inspect or answer `alert` / `confirm` / `prompt` / `beforeunload` dialogs via `handle_dialog`.
+- **Per-site notes (user-editable):** Agents can save short operational notes per domain (`site_notes_get` / `site_notes_set`, stored in `~/.cthru/site_notes.json`) with automatic secret redaction; inspect, edit, or delete them anytime under **Settings → Site Notes**.
 - **Per-agent isolation & live overlays:** Attached tabs are isolated per agent in session memory by default (no unwanted Saved Tab Group bookmarks; opt into native Chrome Tab Groups anytime under **Settings → Browser Tabs → Use Chrome Tab Groups**). Active tabs show a non-interactive (`pointer-events: none`) closed Shadow DOM overlay with a gliding cursor, soft border, and top-center **Stop** notch.
-- **Element picker & model selector:** Point at any element on a page to attach its DOM context to a prompt, and switch models per agent right from the composer.
+- **Element picker, model selector & saved-chat indicators:** Point at any element on a page to attach its DOM context to a prompt, switch models per agent right from the composer, and see saved-chat and live-replying indicators in the agent switcher.
 - **Local files & PDFs:** Attach local `file://` tabs or PDFs (local or web)—C-Thru extracts full PDF text inside the extension via bundled PDF.js while keeping agent navigation and JS execution blocked on local files. *(Enable "Allow access to file URLs" on C-Thru in `chrome://extensions` for local files.)*
 - **Dark & Light themes + custom agent colors:** Switch themes under **Settings → Appearance** and customize per-agent accent colors.
 - **Terminal-to-browser messaging (`chat_post`) & persistent sessions:** Terminal agents can post updates into the side panel (with desktop notifications when closed), and chat transcripts + CLI sessions persist across Hub restarts.
@@ -146,7 +148,7 @@ Password, payment, OTP fields, and uninspectable cross-origin payment iframes **
 | :--- | :--- | :--- |
 | **How-To** | **[Running, Deployment & Startup](docs/deployment-and-startup.md)** | Tailscale / SSH / TLS proxies, Linux `systemd`, macOS `launchd`, Windows Task Scheduler, WSL2, `cthru companion` wake, Updating & Uninstalling |
 | **How-To** | **[Agents, Wiring & Hermes Setup](docs/agents-and-hermes.md)** | `cthru agents` / `cthru wire`, `SKILL.md` installation, Hermes Gateway API (`cli`/`auto`/`api`), `agents.json` overrides |
-| **Reference** | **[CLI & MCP Reference](docs/cli-and-mcp-reference.md)** | All 14 `cthru` commands & flags, environment variables, `~/.cthru` layout, all 23 MCP tools, requirements |
+| **Reference** | **[CLI & MCP Reference](docs/cli-and-mcp-reference.md)** | All 14 `cthru` commands & flags, environment variables, `~/.cthru` layout, all 27 MCP tools, requirements |
 | **Runbook** | **[Troubleshooting](docs/troubleshooting.md)** | Fixes for offline status, 401 after upgrade, Windows locks, `file://` tabs, Hermes CLI, and corrupt `state.json` |
 | **Explanation** | **[Security Architecture](SECURITY.md)** & **[Design System](DESIGN.md)** | Zero-trust threat model, vulnerability reporting, and side-panel visual design tokens |
 
