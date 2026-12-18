@@ -94,6 +94,7 @@ let popoverHighlightIndex = -1;
 let tabPickerOpen = false;
 let modelPickerOpen = false;
 let userScrolledUp = false;
+const scrollStateByAgent = new Map(); // agentId -> { scrollTop: number, nearBottom: boolean }
 const selectedModelsByAgent = new Map(); // agentId -> model string (empty = default)
 
 const MODEL_PRESETS_BY_ADAPTER = {
@@ -712,17 +713,30 @@ function toggleAgentPopover() {
 }
 
 function selectAgent(agentId) {
-  if (selectedAgent !== agentId) {
+  const sameAgent = selectedAgent === agentId;
+  const box = $("chatMessages");
+  if (!sameAgent && box) {
+    scrollStateByAgent.set(selectedAgent, {
+      scrollTop: box.scrollTop,
+      nearBottom: isChatNearBottom(box),
+    });
     pickedElement = null;
   }
   selectedAgent = agentId;
-  userScrolledUp = false;
   chrome.storage.local.set({ cthru_selected_agent: selectedAgent }).catch(() => {});
   setAgentTheme(selectedAgent);
   closeAgentPopover();
   renderTopBar();
   renderContextBar();
-  renderChat();
+  if (!sameAgent) {
+    const savedScroll = scrollStateByAgent.get(selectedAgent);
+    userScrolledUp = Boolean(savedScroll && !savedScroll.nearBottom);
+    renderChat();
+    if (savedScroll && !savedScroll.nearBottom && box) {
+      box.scrollTop = savedScroll.scrollTop;
+      updateScrollBottomBtn();
+    }
+  }
   updateChatComposerControls();
   if (activeView !== "chat") {
     switchView("chat");
@@ -2242,7 +2256,12 @@ document.addEventListener("keydown", (e) => {
 });
 
 $("chatMessages").addEventListener("scroll", () => {
-  userScrolledUp = !isChatNearBottom($("chatMessages"));
+  const box = $("chatMessages");
+  userScrolledUp = !isChatNearBottom(box);
+  scrollStateByAgent.set(selectedAgent, {
+    scrollTop: box.scrollTop,
+    nearBottom: !userScrolledUp,
+  });
   updateScrollBottomBtn();
 });
 
