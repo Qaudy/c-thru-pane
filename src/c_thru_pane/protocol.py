@@ -26,6 +26,7 @@ MUTATING_TOOLS = frozenset(
         "press_key",
         "scroll",
         "form_input",
+        "file_upload",
         "handle_dialog",
         "batch",
         "javascript_eval",
@@ -78,6 +79,7 @@ UNTRUSTED_OUTPUT_TOOLS = frozenset(
         "press_key",
         "scroll",
         "form_input",
+        "file_upload",
         "handle_dialog",
         "batch",
         "wait",
@@ -528,6 +530,62 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "file_upload",
+        "description": (
+            "Upload one or more files (base64 bytes only, never host file paths) to a <input type=\"file\"> "
+            "(by ref from read_page/find_elements, including open Shadow DOM and iframes) or a drag-and-drop "
+            "dropzone (by ref or viewport x/y coordinates). Never click native file-picker buttons because "
+            "OS dialogs are invisible to agents. Validates filename safety, <input accept>, and a 2.5 MiB total cap. "
+            "Always prompts for user confirmation in Work Strict and Home Balanced modes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "device_id": DEVICE_PROP,
+                "tab_id": TAB_PROP,
+                "ref": {
+                    "type": "string",
+                    "description": "Target <input type=\"file\"> or dropzone ref ID (e.g. 'e12' or 'f1_e3'). Mutually exclusive with x/y.",
+                },
+                "x": {
+                    "type": "number",
+                    "description": "Viewport X coordinate of a drag-and-drop zone (omit if ref is provided).",
+                },
+                "y": {
+                    "type": "number",
+                    "description": "Viewport Y coordinate of a drag-and-drop zone (omit if ref is provided).",
+                },
+                "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "description": "Files to upload (base64-encoded bytes, max 2.5 MiB total decoded).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "description": "Plain filename (no path separators or '..', max 255 chars).",
+                            },
+                            "mime_type": {
+                                "type": "string",
+                                "description": "MIME type (e.g. 'application/pdf', 'image/png'). Defaults to 'application/octet-stream'.",
+                            },
+                            "content_base64": {
+                                "type": "string",
+                                "description": "Base64-encoded file bytes.",
+                            },
+                        },
+                        "required": ["name", "content_base64"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["tab_id", "files"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "handle_dialog",
         "description": (
             "Accept or dismiss an open browser JavaScript dialog (alert, confirm, prompt, or beforeunload) "
@@ -635,6 +693,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "default": False,
                     "description": "Only return failed requests or responses with HTTP status >= 400 (default false).",
+                },
+                "current_page_only": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Only return requests from the current page navigation (default true; set false for prior pages in the same tab).",
                 },
                 "include_headers": {
                     "type": "boolean",

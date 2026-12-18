@@ -1,7 +1,7 @@
 // Shared constants and dynamic agent metadata helpers for C-Thru Pane MV3 extension
 
 export const PROTOCOL_VERSION = 1;
-export const EXTENSION_VERSION = "0.8.0";
+export const EXTENSION_VERSION = "1.0.0";
 
 export const AGENT_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 
@@ -286,6 +286,7 @@ export const MUTATING_TOOLS = new Set([
   "type_text",
   "press_key",
   "form_input",
+  "file_upload",
   "scroll",
   "handle_dialog",
   "batch",

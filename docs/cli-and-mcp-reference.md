@@ -48,16 +48,16 @@ Global flag: `-v` / `--verbose` enables debug logging.
 
 ---
 
-## MCP Toolset (27 Tools)
+## MCP Toolset (28 Tools)
 
 | Category | Tools |
 | :--- | :--- |
 | **Discovery, Wake & Chat** | `browsers_list`, `browser_wake` *(wake a closed browser via `cthru companion`)*, `chat_post` *(post into side panel + desktop notification)* |
 | **Tabs** | `tabs_context` *(supports `create_if_empty=true`)*, `tabs_create`, `tabs_close` |
 | **Reading & Vision** | `read_page` *(open Shadow DOM, `include_iframes` with `f1_e1` refs, inline `<select>` options, `ref` drill-down, `viewport_only`)*, `get_page_text` *(supports PDFs via bundled PDF.js)*, `find_elements`, `screenshot`, `zoom_screenshot` *(overlay-free, fail-closed redaction, auto-scaled to 1568px)* |
-| **Interaction & Batching** | `click`, `hover`, `drag`, `type_text`, `press_key`, `scroll`, `form_input`, `navigate`, `wait` *(elapsed-time credit + DOM/network quiet settling)*, `handle_dialog` *(`alert` / `confirm` / `prompt` / `beforeunload`)*, `batch` *(1–15 sequential steps with per-step safety checks)* |
+| **Interaction & Batching** | `click` *(background new-tab handling + `opened_tabs`)*, `hover`, `drag`, `type_text`, `press_key`, `scroll`, `form_input`, `file_upload` *(bytes-only inputs & dropzones, `accept` validation, 2.5 MiB cap, always prompts in Strict/Balanced)*, `navigate`, `wait` *(elapsed-time credit + DOM/network quiet settling)*, `handle_dialog` *(`alert` / `confirm` / `prompt` / `beforeunload`)*, `batch` *(1–15 sequential steps with per-step safety checks)* |
 | **Site Notes** | `site_notes_get`, `site_notes_set` *(hub-persisted per-domain notes with automatic secret redaction; pass empty `note` to delete)* |
-| **Diagnostics & Scripting** | `read_console_messages`, `read_network_requests` *(filters extension noise by default, labels redirects, returns `{total, returned, failed}` summary, supports `resource_types` & `failed_only`)*, `javascript_eval` *(opt-in; disabled in Work Strict)* |
+| **Diagnostics & Scripting** | `read_console_messages`, `read_network_requests` *(scoped to `current_page_only=true` by default, filters extension noise, labels redirects, returns `{total, returned, failed}` summary, supports `resource_types` & `failed_only`)*, `javascript_eval` *(opt-in; disabled in Work Strict)* |
 
 ---
 

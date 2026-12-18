@@ -1347,6 +1347,17 @@ function summarizeParams(tool, params, probe = null) {
     const preview = probe?.sensitive || probe?.status === "unknown" ? "[REDACTED]" : JSON.stringify(params.value ?? null).slice(0, 100);
     return `${probe?.label || params.ref} = ${preview}`;
   }
+  if (tool === "file_upload") {
+    const files = Array.isArray(params.files) ? params.files : [];
+    const desc = files.slice(0, 4).map((f) => {
+      const name = String(f?.name || "file").slice(0, 80);
+      const b64Len = typeof f?.content_base64 === "string" ? f.content_base64.replace(/\s+/g, "").length : 0;
+      const kb = Math.max(1, Math.round((b64Len * 3) / 4 / 1024));
+      return `${name} (~${kb} KB)`;
+    }).join(", ") + (files.length > 4 ? `, +${files.length - 4} more` : "");
+    const target = probe?.label || params.ref || (Number.isFinite(Number(params.x)) ? `dropzone (${Math.round(params.x)}, ${Math.round(params.y)})` : "target");
+    return `upload ${desc || "file(s)"} to ${target}`;
+  }
   if (tool === "click") {
     const target = probe?.label ? `${probe.label}${probe.href ? ` (${scrubUrl(probe.href)})` : ""}` : params.ref || `(${params.x}, ${params.y})`;
     return `click ${target}`;
@@ -1908,6 +1919,8 @@ async function handleRpcRequest(msg, originSocket) {
               return await cdp.scroll(tabId, agentMeta, stepParams);
             case "form_input":
               return await cdp.formInput(tabId, agentMeta, { ...stepParams, allowSensitive: userApprovedSensitive, strict });
+            case "file_upload":
+              return await cdp.fileUpload(tabId, agentMeta, stepParams);
             case "handle_dialog":
               return await cdp.handleDialog(tabId, agentMeta, stepParams);
             case "read_console_messages":

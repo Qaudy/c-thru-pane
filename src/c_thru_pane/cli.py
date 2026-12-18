@@ -582,12 +582,90 @@ def _ps_single_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _platform_label() -> str:
+    if sys.platform == "darwin":
+        return "macOS"
+    if sys.platform == "win32":
+        return "Windows"
+    if sys.platform.startswith("linux"):
+        return "Linux"
+    return sys.platform
+
+
+def _restart_hub_service() -> tuple[str, str]:
+    """Restart the OS background service for C-Thru Hub if installed & active.
+
+    Returns (status, message) where status is 'restarted', 'skipped', or 'failed'.
+    """
+    if sys.platform.startswith("linux"):
+        systemctl_bin = shutil.which("systemctl")
+        if not systemctl_bin:
+            return "skipped", "systemctl not found"
+        try:
+            active_proc = subprocess.run(
+                [systemctl_bin, "--user", "is-active", "c-thru-pane"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if active_proc.returncode == 0 and active_proc.stdout.strip() == "active":
+                restart_proc = subprocess.run(
+                    [systemctl_bin, "--user", "restart", "c-thru-pane"],
+                    check=False,
+                )
+                if restart_proc.returncode == 0:
+                    return "restarted", "Restarted systemd user service: c-thru-pane"
+                return (
+                    "failed",
+                    "Failed to restart c-thru-pane.service — run: systemctl --user restart c-thru-pane",
+                )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return "failed", f"Could not check systemd service: {exc}"
+        return "skipped", "No active systemd service (c-thru-pane)"
+
+    if sys.platform == "darwin":
+        launchctl_bin = shutil.which("launchctl")
+        plist = Path.home() / "Library" / "LaunchAgents" / "com.cthrupane.hub.plist"
+        if not launchctl_bin or not plist.exists():
+            return "skipped", "No macOS LaunchAgent installed (com.cthrupane.hub)"
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        if uid is None:
+            return "skipped", "Could not determine user UID for launchctl"
+        target = f"gui/{uid}/com.cthrupane.hub"
+        try:
+            check_proc = subprocess.run(
+                [launchctl_bin, "print", target],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if check_proc.returncode == 0:
+                kick_proc = subprocess.run(
+                    [launchctl_bin, "kickstart", "-k", target],
+                    check=False,
+                )
+                if kick_proc.returncode == 0:
+                    return "restarted", f"Restarted macOS LaunchAgent: {target}"
+                return (
+                    "failed",
+                    f"Failed to restart LaunchAgent — run: launchctl kickstart -k {target}",
+                )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return "failed", f"Could not check macOS LaunchAgent: {exc}"
+        return "skipped", "macOS LaunchAgent not currently loaded"
+
+    return "skipped", f"Manual restart if running in background ({_platform_label()})"
+
+
 def _launch_windows_self_update(
     uv_bin: str,
     repo_url: str,
     *,
     old_ext_ver: str = "",
     no_restart: bool = False,
+    no_wire: bool = False,
 ) -> int:
     """Spawn a detached PowerShell updater that waits for cthru.exe to exit before running uv."""
     import tempfile
@@ -601,6 +679,7 @@ def _launch_windows_self_update(
     script_path = Path(tempfile.gettempdir()) / f"cthru_update_{uuid.uuid4().hex}.ps1"
     pid = os.getpid()
     allow_restart = "$false" if no_restart else "$true"
+    allow_wire = "$false" if no_wire else "$true"
     script_text = "\n".join(
         [
             "$ErrorActionPreference = 'Continue'",
@@ -609,6 +688,8 @@ def _launch_windows_self_update(
             f"$repoUrl = {_ps_single_quote(repo_url)}",
             f"$oldExtVer = {_ps_single_quote(old_ext_ver)}",
             f"$allowRestart = {allow_restart}",
+            f"$allowWire = {allow_wire}",
+            "Write-Host 'C-Thru Pane Updater (Windows)' -ForegroundColor Cyan",
             "try { Wait-Process -Id $parentPid -Timeout 15 -ErrorAction SilentlyContinue } catch {}",
             "Start-Sleep -Milliseconds 300",
             "$wasTaskRunning = $false",
@@ -616,30 +697,36 @@ def _launch_windows_self_update(
             "  $task = Get-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\\' -ErrorAction SilentlyContinue",
             "  if ($task -and $task.State -eq 'Running') {",
             "    $wasTaskRunning = $true",
+            "    Write-Host '[1/3] Stopping C-Thru Hub scheduled task...'",
             "    Stop-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\\' -ErrorAction SilentlyContinue",
             "  }",
             "} catch {}",
             "Get-Process | Where-Object { $_.Path -like '*uv\\tools\\c-thru-pane*' } | Stop-Process -Force -ErrorAction SilentlyContinue",
             "Get-Process cthru -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue",
             "Start-Sleep -Milliseconds 300",
-            "Write-Host 'Updating C-Thru Hub via uv...'",
+            "Write-Host '[1/3] Upgrading C-Thru Hub via uv...'",
             "& $uvBin tool install --force --upgrade --from $repoUrl 'c-thru-pane'",
             "$rc = $LASTEXITCODE",
+            "if ($rc -eq 0 -and $allowWire) {",
+            "  Write-Host '[2/3] Refreshing wired agent skills (cthru wire)...'",
+            "  $cthruCmd = Get-Command cthru -ErrorAction SilentlyContinue",
+            "  if ($cthruCmd) { & $cthruCmd.Source wire | Out-Null }",
+            "}",
             "if ($allowRestart -and $wasTaskRunning) {",
-            "  Write-Host 'Restarting C-Thru Hub scheduled task...'",
+            "  Write-Host '[3/3] Restarting C-Thru Hub scheduled task...'",
             "  Start-ScheduledTask -TaskName 'C-Thru Hub' -TaskPath '\\' -ErrorAction SilentlyContinue",
             "}",
             "if ($rc -eq 0) {",
             "  Write-Host ''",
-            "  Write-Host 'C-Thru Hub updated.'",
+            "  Write-Host 'C-Thru Hub updated.' -ForegroundColor Green",
             "  try {",
             "    $toolPy = Join-Path $env:APPDATA 'uv\\tools\\c-thru-pane\\Scripts\\python.exe'",
             "    if (-not (Test-Path $toolPy)) { $toolPy = Join-Path $env:LOCALAPPDATA 'uv\\tools\\c-thru-pane\\Scripts\\python.exe' }",
             "    if ($oldExtVer -and (Test-Path $toolPy)) {",
             "      $newExtVer = (& $toolPy -c 'import c_thru_pane; print(c_thru_pane.__extension_version__)' 2>$null).Trim()",
             "      if ($newExtVer -and $newExtVer -ne $oldExtVer) {",
-            "        Write-Host \"Extension updated ($oldExtVer -> $newExtVer) — download c-thru-extension.zip from:\"",
-            "        Write-Host '  https://github.com/Qaudy/c-thru-pane/releases'",
+            "        Write-Host \"Extension updated ($oldExtVer -> $newExtVer) — download c-thru-extension.zip from:\" -ForegroundColor Yellow",
+            "        Write-Host \"  https://github.com/Qaudy/c-thru-pane/releases/tag/v$newExtVer\"",
             "        Write-Host 'and click Reload in chrome://extensions.'",
             "      }",
             "    }",
@@ -662,7 +749,7 @@ def _launch_windows_self_update(
 
 
 def _cmd_update(args: argparse.Namespace) -> int:
-    from . import __extension_version__
+    from . import __extension_version__, __version__
 
     repo_url = str(getattr(args, "repo_url", None) or DEFAULT_UPDATE_REPO_URL).strip()
     if not (repo_url.startswith("https://") or repo_url.startswith("git+https://")):
@@ -673,6 +760,8 @@ def _cmd_update(args: argparse.Namespace) -> int:
     project_root = _detect_project_root()
     is_git_checkout = project_root is not None and (project_root / ".git").exists()
     use_git_mode = is_git_checkout and not getattr(args, "force_tool", False)
+    no_restart = bool(getattr(args, "no_restart", False))
+    no_wire = bool(getattr(args, "no_wire", False))
 
     git_bin: str | None = None
     commands: list[list[str]] = []
@@ -691,9 +780,14 @@ def _cmd_update(args: argparse.Namespace) -> int:
         commands.append([uv_bin, "tool", "install", "--force", "--upgrade", "--from", repo_url, "c-thru-pane"])
 
     if args.dry_run:
-        print("Dry run — would execute:")
+        print(f"C-Thru Pane Updater — dry run (v{__version__} · {_platform_label()})")
+        print("Would execute:")
         for cmd in commands:
             print(f"  {' '.join(cmd)}")
+        if not no_wire:
+            print("  cthru wire   (refresh wired skills & MCP configs)")
+        if not no_restart:
+            print(f"  restart background service if active ({_platform_label()})")
         return 0
 
     if sys.platform == "win32" and not use_git_mode:
@@ -702,17 +796,25 @@ def _cmd_update(args: argparse.Namespace) -> int:
             uv_bin,
             repo_url,
             old_ext_ver=__extension_version__,
-            no_restart=bool(getattr(args, "no_restart", False)),
+            no_restart=no_restart,
+            no_wire=no_wire,
         )
 
     old_head = _git_rev_head(git_bin, project_root) if (use_git_mode and git_bin and project_root) else None
     old_ext_ver = __extension_version__
+    mode_label = "git checkout" if use_git_mode else "uv tool"
+    print(f"C-Thru Pane Updater (v{__version__} · {_platform_label()} · {mode_label})")
+    print("[1/3] Upgrading C-Thru Hub...")
 
     for cmd in commands:
-        print(f"Running: {' '.join(cmd)}")
+        print(f"  $ {' '.join(cmd)}")
         proc = subprocess.run(cmd, check=False)
         if proc.returncode != 0:
-            print(f"Update step failed with exit code {proc.returncode}.", file=sys.stderr)
+            print(f"Error: update step failed with exit code {proc.returncode}.", file=sys.stderr)
+            if use_git_mode:
+                print("Hint: commit or stash local changes, or run `git pull` manually.", file=sys.stderr)
+            else:
+                print("Hint: verify internet access and `uv --version`, then retry `cthru update`.", file=sys.stderr)
             return proc.returncode
 
     if use_git_mode and git_bin and project_root:
@@ -723,26 +825,44 @@ def _cmd_update(args: argparse.Namespace) -> int:
         new_ext_ver = _read_installed_extension_version()
         extension_updated = bool(old_ext_ver and new_ext_ver and new_ext_ver != old_ext_ver)
 
-    if sys.platform.startswith("linux") and not getattr(args, "no_restart", False):
-        systemctl_bin = shutil.which("systemctl")
-        if systemctl_bin:
-            active_proc = subprocess.run(
-                [systemctl_bin, "--user", "is-active", "c-thru-pane"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                check=False,
-            )
-            if active_proc.returncode == 0 and active_proc.stdout.strip() == "active":
-                print("Restarting systemd user service: c-thru-pane...")
-                restart_proc = subprocess.run(
-                    [systemctl_bin, "--user", "restart", "c-thru-pane"],
-                    check=False,
-                )
-                if restart_proc.returncode != 0:
-                    print("Warning: failed to restart c-thru-pane.service — run: systemctl --user restart c-thru-pane", file=sys.stderr)
+    if no_wire:
+        print("[2/3] Skipping agent skill refresh (--no-wire).")
+    else:
+        print("[2/3] Refreshing wired agent skills...")
+        wire_cmd: list[str] | None = None
+        if use_git_mode and uv_bin and project_root:
+            wire_cmd = [uv_bin, "run", "--directory", str(project_root), "cthru", "wire"]
+        else:
+            cthru_bin = shutil.which("cthru")
+            if cthru_bin:
+                wire_cmd = [cthru_bin, "wire"]
+        if wire_cmd:
+            wire_proc = subprocess.run(wire_cmd, capture_output=True, text=True, check=False)
+            if wire_proc.returncode == 0:
+                wired_count = sum(1 for ln in wire_proc.stdout.splitlines() if "[wired]" in ln)
+                if wired_count:
+                    print(f"  Refreshed {wired_count} wired target(s).")
+                else:
+                    print("  Agent skills & MCP configs already up to date.")
+            else:
+                print("  Warning: `cthru wire` failed — run `cthru wire` manually to refresh skills.", file=sys.stderr)
+        else:
+            print("  Skipped (cthru binary not on PATH; run `cthru wire` manually).")
 
-    print("\nC-Thru Hub updated.")
+    if no_restart:
+        print("[3/3] Skipping background service restart (--no-restart).")
+    else:
+        print("[3/3] Checking background service...")
+        svc_status, svc_msg = _restart_hub_service()
+        if svc_status == "failed":
+            print(f"  Warning: {svc_msg}", file=sys.stderr)
+        else:
+            print(f"  {svc_msg}")
+
+    if new_ext_ver and new_ext_ver != old_ext_ver:
+        print(f"\nC-Thru Hub updated (v{old_ext_ver} -> v{new_ext_ver}).")
+    else:
+        print("\nC-Thru Hub updated.")
     if extension_updated:
         if use_git_mode:
             print("Extension files changed — click Reload on C-Thru in chrome://extensions.")
@@ -750,7 +870,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
             print(
                 f"Extension updated ({old_ext_ver} -> {new_ext_ver}) — download c-thru-extension.zip from:"
             )
-            print("  https://github.com/Qaudy/c-thru-pane/releases")
+            print(f"  https://github.com/Qaudy/c-thru-pane/releases/tag/v{new_ext_ver}")
             print("and click Reload in chrome://extensions.")
     return 0
 
@@ -1098,10 +1218,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p_update = sub.add_parser(
         "update",
-        help="Update C-Thru Hub to the latest version and restart the service if active",
+        help="Update C-Thru Hub, refresh wired skills, and restart the background service (Linux/macOS/Windows)",
     )
     p_update.add_argument("--dry-run", action="store_true", help="Print update commands without executing")
-    p_update.add_argument("--no-restart", action="store_true", help="Skip restarting systemd --user c-thru-pane")
+    p_update.add_argument("--no-restart", action="store_true", help="Skip restarting the background Hub service")
+    p_update.add_argument("--no-wire", action="store_true", help="Skip refreshing wired agent skills via `cthru wire`")
     p_update.add_argument("--repo-url", default=DEFAULT_UPDATE_REPO_URL, help="Git HTTPS repository URL for uv tool install")
 
     args = parser.parse_args(argv)

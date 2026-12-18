@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to **C-Thru Pane** are documented here.
+
+## v1.0.0 — 2026-12-18
+
+First stable `1.0` release.
+
+### Highlights
+- **Cross-platform `cthru update`:** Works smoothly across **Linux** (`systemd --user`), **macOS** (`launchctl kickstart -k` for `com.cthrupane.hub`), and **Windows** (detached PowerShell unlock + `'C-Thru Hub'` Scheduled Task restart), automatically refreshes wired agent skills (`cthru wire`, skippable with `--no-wire`), and prints clear numbered step progress and version deltas.
+- **File uploads (`file_upload`):** Upload 1–10 files (base64 bytes only, never host file paths; 2.5 MiB total decoded cap) to `<input type="file">` (including open Shadow DOM and iframes) or drag-and-drop dropzones (`ref` or `x`/`y`). Validates plain filenames and `<input accept>`, lists available file inputs on target mismatch, and always requires explicit user approval in Work Strict and Home Balanced modes.
+- **Per-page network log scoping:** `read_network_requests` now defaults to `current_page_only=true` (tracking top-frame navigation generations and true `wallTime` request timestamps) so failures from earlier pages in the same tab do not pollute the current page's summary. Pass `current_page_only=false` to inspect earlier pages in the tab.
+- **Background new-tab clicks:** Left-clicks on `target="_blank"` links and `window.open` popups open in the background without stealing focus, auto-attach to the agent's tab group (with URL blocklist and Work Strict cross-origin checks), and return `opened_tabs: [{ tab_id, url }]` directly in the `click` result.
+- **ETag-cached GitHub Releases update checker:** Extension checks GitHub Releases using `If-None-Match` (`304 Not Modified` does not count against GitHub's rate limit) with a 60-second cooldown on side-panel open, a 5-minute background alarm, and an on-demand **Check for updates** button in Settings.
+- **Full 28-tool MCP browser suite:** Includes `batch` (1–15 steps with per-step safety checks), `handle_dialog` (`alert`/`confirm`/`prompt`/`beforeunload`), smart quiet-settling `wait`, multi-frame iframe reading (`include_iframes`, `f1_e1` refs including TinyMCE/srcdoc), hub-persisted per-site notes (`site_notes_get`/`site_notes_set` + Settings UI with secret redaction), inline `<select>` options in `read_page`, overlay-free redacted screenshots, and instant per-agent chat scroll preservation.
+- **All 4 first-class CLI adapters verified:** Claude Code, Antigravity (`agy` with scoped session-only MCP allow-rule), Codex, and Hermes (including multi-profile support).
+
+## v0.8.0 — 2026-12-18
+- Added ETag-cached 60s/5m GitHub Releases update checker and manual **Check for updates** button in Settings.
+- Added background `target="_blank"` / `window.open` click handling with `opened_tabs` and stronger `batch` steering.
+
+## v0.7.0 – v0.7.5 — 2026-12-17 – 2026-12-18
+- Implemented `batch`, `handle_dialog`, rich action outcomes, smart quiet-settling `wait`, background-tab layout nudge & 1568px screenshot scaling, multi-frame iframe reading (`f1_e1`, TinyMCE/srcdoc), and hub-persisted per-site notes (`site_notes_get`/`site_notes_set` + Settings UI).
+- Fixed `agy` headless MCP permissions (`--settings`), model selector presets, instant chat scroll preservation, overlay hiding during screenshots, inline `<select>` options, and clean redirect/summary network logs.

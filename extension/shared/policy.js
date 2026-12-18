@@ -617,7 +617,7 @@ export function evaluateActionPolicy({
     Boolean(currentHost) &&
     (approvedDomains.has(scopedKey) || approvedDomains.has(currentHost));
 
-  if (safetyMode === "home_balanced" && isApprovedDomain && tool !== "tabs_create") {
+  if (safetyMode === "home_balanced" && isApprovedDomain && tool !== "tabs_create" && tool !== "file_upload") {
     return {
       decision: "allow",
       reason: `Domain '${currentHost}' approved for ${agentId} this session.`,
@@ -631,7 +631,7 @@ export function evaluateActionPolicy({
       safetyMode === "work_strict"
         ? `Work Strict requires confirmation before '${tool}'.`
         : `Confirm '${tool}' on ${currentHost || "this tab"}.`,
-    risk: tool === "tabs_close" || tool === "navigate" ? "high" : "medium",
+    risk: tool === "tabs_close" || tool === "navigate" || tool === "file_upload" ? "high" : "medium",
   };
 }
 

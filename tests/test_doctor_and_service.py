@@ -434,3 +434,52 @@ def test_update_only_shows_extension_reload_when_extension_changed(
         ps_script.unlink(missing_ok=True)
     out_win = capsys.readouterr().out
     assert "Handing off update to PowerShell" in out_win
+
+
+def test_update_macos_launchd_and_no_wire(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    import c_thru_pane
+
+    fake_home = tmp_path / "home"
+    plist = fake_home / "Library" / "LaunchAgents" / "com.cthrupane.hub.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_text("<plist/>", encoding="utf-8")
+
+    monkeypatch.setattr(cli.Path, "home", lambda: fake_home)
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(cli, "_detect_project_root", lambda: None)
+    monkeypatch.setattr(cli, "_detect_uv_binary", lambda: "/opt/homebrew/bin/uv")
+    monkeypatch.setattr(
+        cli.shutil,
+        "which",
+        lambda name: {"launchctl": "/bin/launchctl", "cthru": "/usr/local/bin/cthru"}.get(name),
+    )
+    monkeypatch.setattr(cli, "_read_installed_extension_version", lambda: c_thru_pane.__extension_version__)
+
+    ran: list[list[str]] = []
+
+    def _fake_run(cmd, **_kw):
+        ran.append(list(cmd))
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="[wired] Claude skill\n", stderr="")
+
+    monkeypatch.setattr(cli.subprocess, "run", _fake_run)
+
+    assert cli.main(["update"]) == 0
+    out = capsys.readouterr().out
+    assert "macOS" in out
+    assert "[1/3]" in out and "[2/3]" in out and "[3/3]" in out
+    assert "Refreshed 1 wired target(s)." in out
+    assert "Restarted macOS LaunchAgent:" in out
+    assert any(c[:2] == ["/usr/local/bin/cthru", "wire"] for c in ran)
+    assert any(c[:3] == ["/bin/launchctl", "kickstart", "-k"] for c in ran)
+
+    # --no-wire skips `cthru wire`
+    ran.clear()
+    assert cli.main(["update", "--no-wire", "--no-restart"]) == 0
+    out2 = capsys.readouterr().out
+    assert "Skipping agent skill refresh" in out2
+    assert not any("wire" in c for c in ran)

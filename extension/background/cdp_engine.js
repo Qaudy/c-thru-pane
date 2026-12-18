@@ -156,6 +156,10 @@ export class CdpEngine {
     this.networkMap = new Map();
     /** @type {Map<number, Array<object>>} */
     this.networkLogs = new Map();
+    /** @type {Map<number, number>} tabId -> current top-frame navigation generation */
+    this.navGeneration = new Map();
+    /** @type {Map<number, string>} tabId -> top-level CDP frameId */
+    this.topFrameIds = new Map();
     /** @type {Map<number, Map<string, object>>} tabId -> (ref -> metadata) */
     this.refCache = new Map();
     /** @type {Map<number, { frameId: string, contextId: number }>} */
@@ -220,6 +224,8 @@ export class CdpEngine {
     this.consoleLogs.delete(tabId);
     this.networkMap.delete(tabId);
     this.networkLogs.delete(tabId);
+    this.navGeneration.delete(tabId);
+    this.topFrameIds.delete(tabId);
     this.refCache.delete(tabId);
     this.frameWorlds.delete(tabId);
     this.frameKeyCounter.delete(tabId);
@@ -437,6 +443,7 @@ export class CdpEngine {
         this.isolatedWorlds.delete(tabId);
       }
       if (!params.frame?.parentId) {
+        if (params.frame?.id) this.topFrameIds.set(tabId, params.frame.id);
         this.frameWorlds.delete(tabId);
         this.frameKeyCounter.delete(tabId);
         this.frameIdToKey.delete(tabId);
@@ -512,6 +519,17 @@ export class CdpEngine {
         this.networkMap.set(tabId, byId);
       }
       const nextUrl = scrubUrl(String(params.request?.url || ""));
+      // Advance navigation generation on new top-frame Document navigations (excluding redirects)
+      const topFrameId = this.topFrameIds.get(tabId);
+      const isTopDocNav =
+        params.type === "Document" &&
+        !params.redirectResponse &&
+        /^https?:\/\//i.test(nextUrl) &&
+        (!topFrameId || !params.frameId || params.frameId === topFrameId);
+      if (isTopDocNav) {
+        this.navGeneration.set(tabId, (this.navGeneration.get(tabId) || 0) + 1);
+      }
+      const curNavGen = this.navGeneration.get(tabId) || 0;
       // CDP reuses the same requestId for redirects and attaches redirectResponse to the new event.
       // Stamp the redirect status + target URL onto the prior entry so it doesn't look like status: null.
       if (params.redirectResponse && byId.has(params.requestId)) {
@@ -523,8 +541,10 @@ export class CdpEngine {
           prev.redirected_to = nextUrl;
         }
       }
+      const startTs = Number.isFinite(params.wallTime) ? Math.round(params.wallTime * 1000) : Date.now();
       const entry = {
-        ts: Date.now(),
+        ts: startTs,
+        navGen: curNavGen,
         requestId: params.requestId,
         method: params.request?.method || "GET",
         url: nextUrl,
@@ -3379,6 +3399,216 @@ export class CdpEngine {
     return { ok: true, ref: safeRef, ...result, ...outcome };
   }
 
+  async fileUpload(tabId, agentMeta, { ref, x, y, files } = {}) {
+    await this.ensureAttached(tabId);
+    const existingDialog = this.getOpenDialog(tabId);
+    if (existingDialog) {
+      return { ok: false, blocked_by_dialog: true, open_dialog: this.formatDialogNotice(existingDialog) };
+    }
+    const hasRef = typeof ref === "string" && ref.trim().length > 0;
+    const hasCoords = x !== undefined || y !== undefined;
+    if (hasRef && hasCoords) {
+      throw new Error("Provide either 'ref' OR 'x'/'y' coordinates for file_upload, not both.");
+    }
+    if (!hasRef && !hasCoords) {
+      throw new Error("Provide either 'ref' (file input or dropzone) or viewport 'x'/'y' coordinates for file_upload.");
+    }
+    if (hasCoords) {
+      const cx = Number(x);
+      const cy = Number(y);
+      if (!Number.isFinite(cx) || !Number.isFinite(cy)) {
+        throw new Error("Provide valid numeric 'x' and 'y' viewport coordinates for file_upload.");
+      }
+      await this._assertCoordsInViewport(tabId, cx, cy);
+    }
+    if (!Array.isArray(files) || files.length === 0 || files.length > 10) {
+      throw new Error("file_upload requires 1 to 10 file objects in 'files'.");
+    }
+
+    const MAX_TOTAL_BYTES = 2_621_440; // 2.5 MiB decoded cap (safely under 4 MiB WS payload cap)
+    let totalBytes = 0;
+    const normalizedFiles = [];
+    for (const item of files) {
+      if (!item || typeof item !== "object") {
+        throw new Error("Each entry in 'files' must be an object with 'name' and 'content_base64'.");
+      }
+      const name = String(item.name || "").trim();
+      if (
+        !name ||
+        name.length > 255 ||
+        name === "." ||
+        name === ".." ||
+        name.includes("..") ||
+        /[\\/\0\r\n]/.test(name)
+      ) {
+        throw new Error(
+          `Invalid filename ${JSON.stringify(name)}. Use a plain filename without path separators or '..' (host paths are not allowed).`
+        );
+      }
+      if (typeof item.content_base64 !== "string") {
+        throw new Error(`Missing 'content_base64' string for file ${JSON.stringify(name)}.`);
+      }
+      const cleanedB64 = item.content_base64.replace(/\s+/g, "");
+      if (cleanedB64.length % 4 === 1 || /[^A-Za-z0-9+/=]/.test(cleanedB64)) {
+        throw new Error(`Invalid base64 payload for file ${JSON.stringify(name)}.`);
+      }
+      const pad = cleanedB64.endsWith("==") ? 2 : cleanedB64.endsWith("=") ? 1 : 0;
+      const decodedBytes = Math.max(0, Math.floor((cleanedB64.length * 3) / 4) - pad);
+      totalBytes += decodedBytes;
+      if (totalBytes > MAX_TOTAL_BYTES) {
+        throw new Error(
+          `Total upload size exceeds the 2.5 MiB limit (${Math.round(totalBytes / 1024)} KB > ${Math.round(MAX_TOTAL_BYTES / 1024)} KB).`
+        );
+      }
+      const mimeType = typeof item.mime_type === "string" && item.mime_type.trim()
+        ? item.mime_type.trim().slice(0, 120)
+        : "application/octet-stream";
+      normalizedFiles.push({
+        name,
+        mime_type: mimeType,
+        content_base64: cleanedB64,
+        bytes: decodedBytes,
+      });
+    }
+
+    const beforeSnap = await this._capturePageSnapshot(tabId);
+    const { rawRef: safeRef, frameKey, localRef } = hasRef ? this._parseRef(ref) : { rawRef: "", frameKey: null, localRef: "" };
+    const namesLabel = normalizedFiles.map((f) => f.name).slice(0, 2).join(", ") + (normalizedFiles.length > 2 ? ` +${normalizedFiles.length - 2}` : "");
+    await this.notifyOverlay(tabId, {
+      type: "overlay:action",
+      agent: agentMeta,
+      action: `Uploading ${namesLabel}`,
+      ...(hasCoords ? { x: Math.round(Number(x)), y: Math.round(Number(y)) } : {}),
+    });
+
+    const uploadResult = await this._evalInFrame(
+      tabId,
+      frameKey,
+      `(() => {
+        ${REF_REGISTRY_FN}
+        const filesSpec = ${JSON.stringify(normalizedFiles)};
+        const hasRef = ${JSON.stringify(hasRef)};
+        const localRef = ${JSON.stringify(localRef)};
+        const cx = ${hasCoords ? Number(x) : 0};
+        const cy = ${hasCoords ? Number(y) : 0};
+
+        function listFileInputs() {
+          const out = [];
+          const walk = (root) => {
+            for (const el of root.querySelectorAll('*')) {
+              if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'file') {
+                const r = __cthruAssignRef(el);
+                out.push({
+                  ref: ${JSON.stringify(frameKey ? frameKey + "_" : "")} + r,
+                  accept: el.getAttribute('accept') || '',
+                  multiple: Boolean(el.multiple),
+                });
+                if (out.length >= 5) return;
+              }
+              if (el.shadowRoot) walk(el.shadowRoot);
+            }
+          };
+          walk(document);
+          return out;
+        }
+
+        function matchesAccept(acceptAttr, fileName, mime) {
+          if (!acceptAttr || !acceptAttr.trim()) return true;
+          const tokens = acceptAttr.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+          if (tokens.length === 0) return true;
+          const lowName = fileName.toLowerCase();
+          const lowMime = (mime || '').toLowerCase();
+          return tokens.some((tok) => {
+            if (tok === '*' || tok === '*/*') return true;
+            if (tok.startsWith('.')) return lowName.endsWith(tok);
+            if (tok.endsWith('/*')) return lowMime.startsWith(tok.slice(0, -1));
+            return lowMime === tok;
+          });
+        }
+
+        const dt = new DataTransfer();
+        const uploadedMeta = [];
+        for (const f of filesSpec) {
+          const bin = atob(f.content_base64);
+          const arr = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+          const fileObj = new File([arr], f.name, { type: f.mime_type, lastModified: Date.now() });
+          dt.items.add(fileObj);
+          uploadedMeta.push({ name: f.name, mime_type: f.mime_type, bytes: arr.length });
+        }
+
+        let target = null;
+        if (hasRef) {
+          target = __cthruLookupRef(localRef);
+          if (!target) throw new Error('Stale element ref. Call read_page again.');
+        } else {
+          target = document.elementFromPoint(cx, cy);
+          if (!target) throw new Error('No element found at dropzone coordinates (' + Math.round(cx) + ', ' + Math.round(cy) + ').');
+        }
+
+        const isFileInput = target.tagName === 'INPUT' && (target.type || '').toLowerCase() === 'file';
+        if (isFileInput) {
+          if (!target.multiple && filesSpec.length > 1) {
+            throw new Error('Target <input type="file"> only accepts a single file (received ' + filesSpec.length + ').');
+          }
+          const acceptAttr = target.getAttribute('accept') || '';
+          if (acceptAttr.trim()) {
+            for (const f of filesSpec) {
+              if (!matchesAccept(acceptAttr, f.name, f.mime_type)) {
+                throw new Error('File ' + JSON.stringify(f.name) + ' (' + f.mime_type + ') does not match <input accept=' + JSON.stringify(acceptAttr) + '>.');
+              }
+            }
+          }
+          target.files = dt.files;
+          try { target.focus(); } catch {}
+          target.dispatchEvent(new Event('input', { bubbles: true }));
+          target.dispatchEvent(new Event('change', { bubbles: true }));
+          return {
+            mode: 'file_input',
+            target_tag: 'input',
+            uploaded: uploadedMeta,
+            input_file_count: target.files ? target.files.length : uploadedMeta.length,
+          };
+        }
+
+        // If caller passed a ref to an unsupported non-file <input> or <select>/<textarea>, fail clearly with available file inputs
+        if (hasRef && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA')) {
+          const available = listFileInputs();
+          const hint = available.length > 0
+            ? ' Available <input type="file"> elements: ' + available.map((a) => a.ref + (a.accept ? ' (accept=' + a.accept + ')' : '')).join(', ')
+            : ' No <input type="file"> elements found in this frame; try targeting a dropzone by ref or x/y coordinates.';
+          throw new Error('Element <' + target.tagName.toLowerCase() + '> is not a file input or dropzone.' + hint);
+        }
+
+        // Dropzone path (coordinate or container ref)
+        for (const evName of ['dragenter', 'dragover', 'drop']) {
+          const ev = new DragEvent(evName, {
+            bubbles: true,
+            cancelable: true,
+            dataTransfer: dt,
+            clientX: hasCoords ? cx : 0,
+            clientY: hasCoords ? cy : 0,
+          });
+          target.dispatchEvent(ev);
+        }
+        return {
+          mode: 'dropzone',
+          target_tag: target.tagName.toLowerCase(),
+          uploaded: uploadedMeta,
+        };
+      })()`
+    );
+
+    const outcome = await this._captureActionOutcome(tabId, beforeSnap, { waitMs: 80 });
+    this._markTabAction(tabId);
+    return {
+      ok: true,
+      ...(hasRef ? { ref: safeRef } : { x: Math.round(Number(x)), y: Math.round(Number(y)) }),
+      ...uploadResult,
+      ...outcome,
+    };
+  }
+
   async navigate(tabId, agentMeta, { url, extraBlockedDomains = [] } = {}) {
     const low = String(url || "").toLowerCase();
     await this.notifyOverlay(tabId, {
@@ -3458,15 +3688,19 @@ export class CdpEngine {
 
   readNetworkRequests(
     tabId,
-    { url_filter = "", resource_types = null, failed_only = false, include_headers = false, include_internal = false, limit = 50 } = {}
+    { url_filter = "", resource_types = null, failed_only = false, current_page_only = true, include_headers = false, include_internal = false, limit = 50 } = {}
   ) {
     const all = this.networkLogs.get(tabId) || [];
+    const curNavGen = this.navGeneration.get(tabId) || 0;
     const f = String(url_filter || "").toLowerCase();
     const typeSet = Array.isArray(resource_types) && resource_types.length > 0
       ? new Set(resource_types.map((t) => String(t).toLowerCase()))
       : null;
     const isFailed = (r) => Boolean(r.failed) || (typeof r.status === "number" && r.status >= 400);
     const baseFiltered = all.filter((r) => {
+      if (current_page_only && typeof r.navGen === "number" && r.navGen !== curNavGen) {
+        return false;
+      }
       const lowUrl = String(r.url || "").toLowerCase();
       if (!include_internal && (lowUrl.startsWith("chrome-extension://") || lowUrl.startsWith("data:") || lowUrl.startsWith("blob:"))) {
         return false;

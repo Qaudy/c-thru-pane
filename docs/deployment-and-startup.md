@@ -170,9 +170,10 @@ cthru companion install-startup
 cthru update
 ```
 
-- **Linux:** pulls/upgrades the Hub, restarts `c-thru-pane.service` if active, and prints an extension reload notice only when extension files changed.
-- **macOS:** upgrades the Hub; if using the LaunchAgent, run `launchctl kickstart -k "gui/$(id -u)/com.cthrupane.hub"`.
-- **Windows:** hands off to a temporary PowerShell updater so `cthru.exe` unlocks cleanly, stops and restarts the `'C-Thru Hub'` Scheduled Task if running, and notifies you if the extension version changed.
+- **Linux:** pulls/upgrades the Hub, refreshes wired agent skills (`cthru wire`), restarts `c-thru-pane.service` if active, and notifies you if the extension changed.
+- **macOS:** pulls/upgrades the Hub, refreshes wired agent skills (`cthru wire`), restarts the `com.cthrupane.hub` LaunchAgent via `launchctl kickstart -k` if loaded, and notifies you if the extension changed.
+- **Windows:** hands off to a temporary PowerShell updater so `cthru.exe` unlocks cleanly, refreshes wired skills, stops and restarts the `'C-Thru Hub'` Scheduled Task if running, and notifies you if the extension version changed.
+- Pass `--no-wire` to skip skill refresh, `--no-restart` to skip service restart, or `--dry-run` to preview commands.
 
 ### Uninstall
 

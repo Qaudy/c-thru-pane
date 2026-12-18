@@ -2753,9 +2753,57 @@ startxref
   assert.deepEqual(netFailed.summary, { total: 3, returned: 1, failed: 1 });
   assert.equal(netFailed.requests[0].url, "https://www.iana.org/missing");
 
-  const netFull = engine.readNetworkRequests(1, { include_headers: true, include_internal: true });
+  const netFull = engine.readNetworkRequests(1, { include_headers: true, include_internal: true, current_page_only: false });
   assert.equal(netFull.requests.length, 4);
   assert.deepEqual(netFull.requests[0].requestHeaders, { a: "1" });
+
+  // Navigation generation scoping: navigating to a new Document excludes prior page failures when current_page_only=true
+  api.debugger.onEvent.emit({ tabId: 1 }, "Network.requestWillBeSent", {
+    requestId: "r-page2",
+    wallTime: nowSec + 5,
+    type: "Document",
+    request: { method: "GET", url: "https://example.org/next", headers: {} },
+  });
+  api.debugger.onEvent.emit({ tabId: 1 }, "Network.responseReceived", {
+    requestId: "r-page2",
+    response: { status: 200, statusText: "", mimeType: "text/html", headers: {} },
+  });
+  const netCurPage = engine.readNetworkRequests(1, {});
+  assert.deepEqual(netCurPage.summary, { total: 1, returned: 1, failed: 0 });
+  assert.equal(netCurPage.requests[0].url, "https://example.org/next");
+  const netAllPages = engine.readNetworkRequests(1, { current_page_only: false });
+  assert.equal(netAllPages.summary.failed, 1);
+
+  // file_upload policy: always prompts in work_strict and home_balanced (even on approved domain), blocked in read_only
+  assert.equal(
+    evaluateActionPolicy({
+      tool: "file_upload",
+      safetyMode: "home_balanced",
+      currentUrl: "https://app.example.com/upload",
+      approvedDomains: new Set(["claude:app.example.com"]),
+      agentId: "claude",
+    }).decision,
+    "prompt"
+  );
+  assert.equal(
+    evaluateActionPolicy({
+      tool: "file_upload",
+      safetyMode: "read_only",
+      currentUrl: "https://app.example.com/upload",
+      approvedDomains: new Set(["claude:app.example.com"]),
+      agentId: "claude",
+    }).decision,
+    "deny"
+  );
+  // file_upload validation: rejects host path traversal and both ref+x/y
+  await assert.rejects(
+    engine.fileUpload(1, { id: "claude", name: "Claude" }, { ref: "e1", x: 10, y: 10, files: [{ name: "a.txt", content_base64: "YQ==" }] }),
+    /not both/i
+  );
+  await assert.rejects(
+    engine.fileUpload(1, { id: "claude", name: "Claude" }, { ref: "e1", files: [{ name: "../etc/passwd", content_base64: "YQ==" }] }),
+    /Invalid filename/i
+  );
 
   // CdpEngine.click installs and cleans up the _blank interceptor and returns _interceptedNewTabUrls
   let blankInstalled = false;
