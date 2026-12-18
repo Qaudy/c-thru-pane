@@ -94,6 +94,7 @@ let popoverHighlightIndex = -1;
 let tabPickerOpen = false;
 let modelPickerOpen = false;
 let userScrolledUp = false;
+let isRestoringScroll = false;
 const scrollStateByAgent = new Map(); // agentId -> { scrollTop: number, nearBottom: boolean }
 const selectedModelsByAgent = new Map(); // agentId -> model string (empty = default)
 
@@ -575,7 +576,7 @@ function scrollChatToBottom({ force = false, smooth = false } = {}) {
   if (smooth) {
     box.scrollTo({ top: box.scrollHeight, behavior: "smooth" });
   } else {
-    box.scrollTop = box.scrollHeight;
+    box.scrollTo({ top: box.scrollHeight, behavior: "instant" });
   }
   updateScrollBottomBtn();
 }
@@ -728,19 +729,26 @@ function selectAgent(agentId) {
   closeAgentPopover();
   renderTopBar();
   renderContextBar();
-  if (!sameAgent) {
-    const savedScroll = scrollStateByAgent.get(selectedAgent);
-    userScrolledUp = Boolean(savedScroll && !savedScroll.nearBottom);
-    renderChat();
-    if (savedScroll && !savedScroll.nearBottom && box) {
-      box.scrollTop = savedScroll.scrollTop;
-      updateScrollBottomBtn();
-    }
-  }
-  updateChatComposerControls();
   if (activeView !== "chat") {
     switchView("chat");
   }
+  if (!sameAgent) {
+    const savedScroll = scrollStateByAgent.get(selectedAgent);
+    userScrolledUp = Boolean(savedScroll && !savedScroll.nearBottom);
+    isRestoringScroll = true;
+    try {
+      renderChat();
+      if (savedScroll && !savedScroll.nearBottom && box) {
+        box.scrollTo({ top: savedScroll.scrollTop, behavior: "instant" });
+        updateScrollBottomBtn();
+      }
+    } finally {
+      requestAnimationFrame(() => {
+        isRestoringScroll = false;
+      });
+    }
+  }
+  updateChatComposerControls();
 }
 
 // --- Renderers (strictly textContent / safe DOM nodes) ---
@@ -2256,6 +2264,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 $("chatMessages").addEventListener("scroll", () => {
+  if (isRestoringScroll) return;
   const box = $("chatMessages");
   userScrolledUp = !isChatNearBottom(box);
   scrollStateByAgent.set(selectedAgent, {
