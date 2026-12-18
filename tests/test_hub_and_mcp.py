@@ -1320,4 +1320,17 @@ async def test_mcp_protocol_negotiation_ws_version_and_chat_post_delivery(tmp_pa
         assert payload["saved_on_hub"] is True
         assert payload["delivered_live"] is False
         assert "Saved safely" in store.load_chat_history("home")["claude"][-1]["text"]
+
+        # 4. site_notes_set persists, broadcasts site_notes_sync to connected WS devices, and site_notes_get reads it back
+        set_res = await hub.execute_mcp_tool(
+            "claude",
+            "site_notes_set",
+            {"domain": "example.com", "note": "Click Export -> CSV"},
+        )
+        assert "Click Export -> CSV" in set_res[0]["text"]
+        sync_msg = await ws.receive_json(timeout=2)
+        assert sync_msg["type"] == "site_notes_sync"
+        assert sync_msg["site_notes"]["example.com"]["note"] == "Click Export -> CSV"
+        get_res = await hub.execute_mcp_tool("claude", "site_notes_get", {"domain": "example.com"})
+        assert "Click Export -> CSV" in get_res[0]["text"]
         await ws.close()

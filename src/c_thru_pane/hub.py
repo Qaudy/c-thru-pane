@@ -1076,7 +1076,7 @@ class BridgeHub:
             {"type": "site_notes_sync", "site_notes": self.store.list_site_notes()},
             ensure_ascii=False,
         )
-        for conn in list(self._devices.values()):
+        for conn in list(self.devices.values()):
             try:
                 await conn.ws.send_str(payload)
             except Exception:
