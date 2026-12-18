@@ -60,7 +60,7 @@ const DEFAULT_SETTINGS = {
 
 const PANEL_WIN_SESSION_KEY = "cthru_panel_win_id";
 const UPDATE_CHECK_URL = "https://api.github.com/repos/Qaudy/c-thru-pane/releases/latest";
-const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
 let updateCheckInFlight = null;
 
 const INITIAL_BASE_AGENTS = DEFAULT_AGENTS.map((a) => buildDynamicAgentMeta(a.id, a));
@@ -727,16 +727,18 @@ async function checkForExtensionUpdate(force = false) {
       if (changed) {
         await broadcastUiState();
       }
+      return { ok: true, update: getAvailableUpdate() };
     } catch {
       // Offline, rate-limited, or timeout: fail silently without disrupting the user.
+      return { ok: false, update: getAvailableUpdate() };
     } finally {
       if (timer) clearTimeout(timer);
       updateCheckInFlight = null;
     }
-    return getAvailableUpdate();
   })();
 
-  return updateCheckInFlight;
+  const result = await updateCheckInFlight;
+  return force ? result : result?.update ?? getAvailableUpdate();
 }
 
 async function buildUiStateSnapshot() {
@@ -2198,6 +2200,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         await broadcastUiState();
         sendResponse({ ok: true, state: await buildUiStateSnapshot() });
+        return;
+      }
+
+      case "ui:check_update": {
+        const res = await checkForExtensionUpdate(true);
+        const reached = Boolean(res?.ok);
+        // Clear any previous dismissal when the user explicitly checks and an update is available
+        const rawUpdate = resolveAvailableUpdate({
+          currentVersion: EXTENSION_VERSION,
+          latestReleaseVersion: state.latestReleaseVersion,
+          hubVersion: state.hubVersion,
+          releaseUrl: state.latestReleaseUrl,
+          dismissedVersion: "",
+        });
+        if (rawUpdate && state.dismissedUpdateVersion) {
+          state.dismissedUpdateVersion = "";
+          await chrome.storage.local.remove("cthru_dismissed_update_version").catch(() => {});
+        }
+        await broadcastUiState();
+        sendResponse({
+          ok: true,
+          reached,
+          currentVersion: EXTENSION_VERSION,
+          latestVersion: state.latestReleaseVersion || "",
+          updateAvailable: getAvailableUpdate(),
+          state: await buildUiStateSnapshot(),
+        });
         return;
       }
 

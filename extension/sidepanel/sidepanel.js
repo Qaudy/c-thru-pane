@@ -888,6 +888,10 @@ function renderUpdateBanner() {
   const banner = $("updateBanner");
   const textEl = $("updateBannerText");
   const linkEl = $("updateBannerLink");
+  const verEl = $("extensionVersionLabel");
+  if (verEl && currentState?.extensionVersion) {
+    verEl.textContent = `v${currentState.extensionVersion}`;
+  }
   if (!banner || !textEl || !linkEl) return;
   const info = currentState?.updateAvailable;
   if (info && typeof info.version === "string" && info.version) {
@@ -2322,6 +2326,33 @@ $("updateDismissBtn")?.addEventListener("click", async () => {
     currentState = { ...currentState, updateAvailable: null };
   }
   await sendBg({ type: "ui:dismiss_update", version });
+});
+
+$("checkUpdateBtn")?.addEventListener("click", async () => {
+  const btn = $("checkUpdateBtn");
+  const statusEl = $("checkUpdateStatus");
+  if (btn) btn.disabled = true;
+  if (statusEl) statusEl.textContent = "Checking GitHub Releases…";
+  try {
+    const res = await sendBg({ type: "ui:check_update" });
+    if (res?.state) {
+      currentState = res.state;
+      renderUpdateBanner();
+    }
+    if (statusEl) {
+      if (res?.updateAvailable?.version) {
+        statusEl.textContent = `Update v${res.updateAvailable.version} available`;
+      } else if (res?.reached) {
+        statusEl.textContent = `Up to date (v${res.currentVersion || currentState?.extensionVersion || ""})`;
+      } else {
+        statusEl.textContent = "Could not reach GitHub Releases";
+      }
+    }
+  } catch {
+    if (statusEl) statusEl.textContent = "Could not reach GitHub Releases";
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 });
 
 $("attachTabBtn").addEventListener("click", (e) => {
