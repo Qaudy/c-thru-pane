@@ -2610,6 +2610,51 @@ export class CdpEngine {
     const targetFrameKey = ref ? this._parseRef(ref).frameKey : null;
     const mask = BUTTON_MASKS[button] || 1;
     const clicks = double_click ? 2 : 1;
+    const interceptBlank = button === "left";
+    let interceptedNewTabUrls = [];
+    if (interceptBlank) {
+      await this._evalInFrame(
+        tabId,
+        targetFrameKey,
+        `(() => {
+          if (window.__cthruBlankGuard) {
+            window.removeEventListener('click', window.__cthruBlankGuard, true);
+          }
+          window.__cthruBlankUrls = [];
+          const guard = (ev) => {
+            if (!ev.isTrusted || ev.defaultPrevented) return;
+            const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target];
+            let anchor = null;
+            for (const node of path) {
+              if (!node || node.nodeType !== 1) continue;
+              const tag = node.tagName;
+              if (tag === 'A' && node.getAttribute('href')) { anchor = node; break; }
+              if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'VIDEO' || tag === 'AUDIO' || node.isContentEditable) {
+                return;
+              }
+            }
+            if (!anchor || anchor.hasAttribute('download')) return;
+            const rawTarget = (anchor.getAttribute('target') || '').trim().toLowerCase();
+            if (!rawTarget || rawTarget === '_self' || rawTarget === '_parent' || rawTarget === '_top') return;
+            if (rawTarget !== '_blank') {
+              try {
+                if (document.querySelector('iframe[name=' + JSON.stringify(rawTarget) + ']')) return;
+              } catch {}
+            }
+            const href = String(anchor.href || '');
+            if (!/^https?:\\/\\//i.test(href)) return;
+            ev.preventDefault();
+            if (window.__cthruBlankUrls.length < 3 && !window.__cthruBlankUrls.includes(href)) {
+              window.__cthruBlankUrls.push(href);
+            }
+          };
+          window.__cthruBlankGuard = guard;
+          window.addEventListener('click', guard, true);
+          return true;
+        })()`,
+        { noRetry: true }
+      ).catch(() => {});
+    }
     try {
       for (let i = 1; i <= clicks; i++) {
         if (targetFrameKey) {
@@ -2639,11 +2684,38 @@ export class CdpEngine {
         return { ok: true, clicked: label, x: Math.round(cx), y: Math.round(cy), open_dialog: this.formatDialogNotice(err.dialog) };
       }
       throw err;
+    } finally {
+      if (interceptBlank) {
+        const urls = await this._evalInFrame(
+          tabId,
+          targetFrameKey,
+          `(() => {
+            if (window.__cthruBlankGuard) {
+              window.removeEventListener('click', window.__cthruBlankGuard, true);
+              delete window.__cthruBlankGuard;
+            }
+            const out = Array.isArray(window.__cthruBlankUrls) ? window.__cthruBlankUrls.slice(0, 3) : [];
+            delete window.__cthruBlankUrls;
+            return out;
+          })()`,
+          { noRetry: true }
+        ).catch(() => []);
+        if (Array.isArray(urls) && urls.length > 0) {
+          interceptedNewTabUrls = urls.filter((u) => typeof u === "string" && /^https?:\/\//i.test(u));
+        }
+      }
     }
 
     const outcome = _skipOutcome ? {} : await this._captureActionOutcome(tabId, beforeSnap, { waitMs: 80 });
     this._markTabAction(tabId);
-    return { ok: true, clicked: label, x: Math.round(cx), y: Math.round(cy), ...outcome };
+    return {
+      ok: true,
+      clicked: label,
+      x: Math.round(cx),
+      y: Math.round(cy),
+      ...outcome,
+      ...(interceptedNewTabUrls.length > 0 ? { _interceptedNewTabUrls: interceptedNewTabUrls } : {}),
+    };
   }
 
   async hover(tabId, agentMeta, { ref, x, y, allowSensitive = false, strict = false } = {}) {

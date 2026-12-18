@@ -670,7 +670,7 @@ function mockBrowser({ mode = "work_strict", autoDiscardable = true, session = {
       },
     },
     tabs: {
-      onRemoved: event(), onUpdated: event(),
+      onCreated: event(), onRemoved: event(), onUpdated: event(),
       async create(options) {
         calls.push(["tab:create", options]);
         const id = Math.max(...tabs.keys()) + 1;
@@ -2756,6 +2756,34 @@ startxref
   const netFull = engine.readNetworkRequests(1, { include_headers: true, include_internal: true });
   assert.equal(netFull.requests.length, 4);
   assert.deepEqual(netFull.requests[0].requestHeaders, { a: "1" });
+
+  // CdpEngine.click installs and cleans up the _blank interceptor and returns _interceptedNewTabUrls
+  let blankInstalled = false;
+  let blankCleaned = false;
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Runtime.evaluate") {
+      const expr = String(params.expression || "");
+      if (expr.includes("window.__cthruBlankGuard = guard")) {
+        blankInstalled = true;
+        return { result: { value: true } };
+      }
+      if (expr.includes("delete window.__cthruBlankGuard")) {
+        blankCleaned = true;
+        return { result: { value: ["https://www.iana.org/help/example-domains", "javascript:alert(1)"] } };
+      }
+      if (expr.includes("window.innerWidth")) {
+        return { result: { value: { w: 1200, h: 800 } } };
+      }
+      if (expr.includes("elementFromPoint")) {
+        return { result: { value: { status: "known", sensitive: false, label: "Learn more" } } };
+      }
+    }
+    return origSend(target, method, params);
+  };
+  const clickOut = await engine.click(1, { id: "claude", name: "Claude" }, { x: 100, y: 100, _skipOutcome: true });
+  assert.equal(blankInstalled, true);
+  assert.equal(blankCleaned, true);
+  assert.deepEqual(clickOut._interceptedNewTabUrls, ["https://www.iana.org/help/example-domains"]);
   api.debugger.sendCommand = origSend;
 }
 

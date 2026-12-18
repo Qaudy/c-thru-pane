@@ -107,10 +107,10 @@ SERVER_INSTRUCTIONS = (
     "if it returns no tabs, call tabs_context with create_if_empty=true to open one, then navigate it. "
     "(2) Understand pages with read_page (keep viewport_only=true; drill into a subtree with ref) and "
     "find_elements; use get_page_text for prose. Take screenshot/zoom_screenshot only for genuinely "
-    "visual questions. (3) Act on refs with click/type_text/form_input (or group 2+ predictable steps on "
-    "the same tab into a single batch call to save round-trips); actions return URL/focus/DOM-change "
-    "outcomes automatically. If a browser alert/confirm/prompt dialog opens and blocks the tab, call "
-    "handle_dialog to accept or dismiss it. "
+    "visual questions. (3) Prefer batch over single tool calls whenever you can predict 2+ sequential steps on "
+    "the same tab (e.g. click->type_text->press_key, multi-field form_input + submit, or navigate->read_page); "
+    "batching is much faster. Actions return URL/focus/DOM-change/opened_tabs outcomes automatically. If a "
+    "browser alert/confirm/prompt dialog opens and blocks the tab, call handle_dialog to accept or dismiss it. "
     "Some actions (new tabs, cross-origin navigation, javascript_eval) need the user's approval in the "
     "browser; after an approval timeout or denial, tell the user what you are waiting for and re-check "
     "with tabs_context instead of retrying in a loop. Work Strict mode disables javascript_eval and may "
@@ -555,10 +555,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "batch",
         "description": (
-            "Execute 1 to 15 sequential actions on a single attached tab in one round-trip (e.g. fill multiple "
-            "form fields and submit). Every step runs full safety/policy checks before executing. Stops on the "
-            "first error, open browser dialog, or unexpected navigation (unless stop_on_navigation=false), "
-            "returning all completed step results. Nesting batch calls is not allowed."
+            "Prefer this tool whenever you can predict 2+ sequential steps on a single attached tab (e.g. "
+            "click->type_text->press_key, multi-field form_input + submit, or navigate->read_page). Runs 1 to 15 "
+            "steps in one round-trip with full safety/policy checks before every step. Stops on the first error, "
+            "open browser dialog, or unexpected navigation (unless stop_on_navigation=false), returning all "
+            "completed step results. Nesting batch calls is not allowed."
         ),
         "inputSchema": {
             "type": "object",

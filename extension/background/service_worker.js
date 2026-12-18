@@ -1833,8 +1833,37 @@ async function handleRpcRequest(msg, originSocket) {
                 ...stepParams,
                 extraBlockedDomains: state.settings.blockedDomains,
               });
-            case "click":
-              return await cdp.click(tabId, agentMeta, { ...stepParams, allowSensitive: userApprovedSensitive, strict });
+            case "click": {
+              const clickTrack = { agentId, agentMeta, openedTabs: [] };
+              activeClicksByTab.set(tabId, clickTrack);
+              let clickRes;
+              try {
+                clickRes = await cdp.click(tabId, agentMeta, { ...stepParams, allowSensitive: userApprovedSensitive, strict });
+              } finally {
+                activeClicksByTab.delete(tabId);
+              }
+              const interceptedUrls = Array.isArray(clickRes?._interceptedNewTabUrls)
+                ? clickRes._interceptedNewTabUrls
+                : [];
+              if (clickRes && "_interceptedNewTabUrls" in clickRes) {
+                delete clickRes._interceptedNewTabUrls;
+              }
+              if (interceptedUrls.length > 0 || clickTrack.openedTabs.length > 0) {
+                const tabExtras = await handleClickOpenedTabs(tabId, agentId, agentMeta, {
+                  strict,
+                  interceptedUrls,
+                  createdTabs: clickTrack.openedTabs,
+                });
+                if (tabExtras.opened_tabs.length > 0) {
+                  clickRes.opened_tabs = tabExtras.opened_tabs;
+                  clickRes.hint = "Link opened in background tab(s) attached to your group; pass tab_id to interact with it.";
+                }
+                if (tabExtras.blocked_new_tabs.length > 0) {
+                  clickRes.blocked_new_tabs = tabExtras.blocked_new_tabs;
+                }
+              }
+              return clickRes;
+            }
             case "hover":
               return await cdp.hover(tabId, agentMeta, { ...stepParams, allowSensitive: userApprovedSensitive, strict });
             case "drag":
@@ -2124,6 +2153,93 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (changeInfo.groupId !== undefined || changeInfo.title !== undefined || changeInfo.url !== undefined) {
     scheduleTabSync();
   }
+});
+
+const activeClicksByTab = new Map(); // sourceTabId -> { agentId, agentMeta, openedTabs: [{ id, url }] }
+
+async function handleClickOpenedTabs(sourceTabId, agentId, agentMeta, { strict, interceptedUrls = [], createdTabs = [] }) {
+  const srcTab = await chrome.tabs.get(sourceTabId).catch(() => null);
+  const srcOrigin = (() => {
+    try { return new URL(srcTab?.url || "").origin; } catch { return ""; }
+  })();
+  const opened_tabs = [];
+  const blocked_new_tabs = [];
+  let attachedAny = false;
+
+  for (const rawUrl of interceptedUrls.slice(0, 3)) {
+    const check = checkUrlAllowed(rawUrl, state.settings.blockedDomains);
+    if (!check.allowed) {
+      blocked_new_tabs.push({ url: scrubUrl(rawUrl), reason: check.reason });
+      continue;
+    }
+    const targetOrigin = (() => {
+      try { return new URL(rawUrl).origin; } catch { return ""; }
+    })();
+    if (strict && srcOrigin && targetOrigin && targetOrigin !== srcOrigin) {
+      blocked_new_tabs.push({
+        url: scrubUrl(rawUrl),
+        reason: "Cross-origin new tab requires approval in Work Strict mode. Call tabs_create(url=...) to request approval.",
+      });
+      continue;
+    }
+    try {
+      const newTab = await tabGroups.createBackgroundTab(
+        agentId,
+        rawUrl,
+        srcTab?.windowId ?? null,
+        agentMeta
+      );
+      attachedAny = true;
+      opened_tabs.push({ tab_id: newTab.id, url: scrubUrl(rawUrl) });
+    } catch (err) {
+      blocked_new_tabs.push({ url: scrubUrl(rawUrl), reason: err?.message || "Failed to open background tab" });
+    }
+  }
+
+  for (const created of createdTabs.slice(0, 3)) {
+    if (!Number.isInteger(created?.id)) continue;
+    const live = await chrome.tabs.get(created.id).catch(() => null);
+    if (!live) continue;
+    const liveUrl = live.pendingUrl || live.url || created.url || "";
+    const isBlank = !liveUrl || liveUrl === "about:blank";
+    if (!isBlank) {
+      const check = checkUrlAllowed(liveUrl, state.settings.blockedDomains);
+      if (!check.allowed) {
+        blocked_new_tabs.push({ tab_id: live.id, url: scrubUrl(liveUrl), reason: check.reason });
+        continue;
+      }
+      const targetOrigin = (() => {
+        try { return new URL(liveUrl).origin; } catch { return ""; }
+      })();
+      if (strict && srcOrigin && targetOrigin && targetOrigin !== srcOrigin) {
+        blocked_new_tabs.push({
+          tab_id: live.id,
+          url: scrubUrl(liveUrl),
+          reason: "Cross-origin popup was not auto-attached in Work Strict mode.",
+        });
+        continue;
+      }
+    }
+    try {
+      await tabGroups.attachTab(agentId, live.id, agentMeta);
+      attachedAny = true;
+      opened_tabs.push({ tab_id: live.id, url: scrubUrl(liveUrl || "about:blank") });
+    } catch {
+      // Tab may have closed immediately
+    }
+  }
+
+  if (attachedAny) {
+    await broadcastUiState();
+  }
+  return { opened_tabs, blocked_new_tabs };
+}
+
+chrome.tabs.onCreated?.addListener((tab) => {
+  if (!tab || !Number.isInteger(tab.openerTabId)) return;
+  const active = activeClicksByTab.get(tab.openerTabId);
+  if (!active || active.openedTabs.length >= 3) return;
+  active.openedTabs.push({ id: tab.id, url: tab.pendingUrl || tab.url || "" });
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
