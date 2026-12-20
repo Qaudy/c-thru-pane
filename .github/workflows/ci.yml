@@ -24,6 +24,9 @@ jobs:
       - name: Install Python dependencies
         run: uv sync --extra dev
 
+      - name: Lint Python (ruff)
+        run: uv run ruff check src tests
+
       - name: Run pytest
         run: uv run pytest -q
 
@@ -38,6 +41,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Lint extension (ESLint, correctness rules in eslint.config.mjs)
+        run: npx --yes eslint@10.17.0 extension
 
       - name: Run extension policy unit tests
         run: node tests/test_extension_policy.mjs

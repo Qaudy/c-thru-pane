@@ -483,3 +483,19 @@ def test_update_macos_launchd_and_no_wire(
     out2 = capsys.readouterr().out
     assert "Skipping agent skill refresh" in out2
     assert not any("wire" in c for c in ran)
+
+
+def test_corrupt_config_prints_error_instead_of_crashing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    # Regression: the error path used default_config_dir() without importing it (NameError).
+    def broken_store(*_args, **_kwargs):
+        raise json.JSONDecodeError("Expecting value", "", 0)
+
+    monkeypatch.setattr(cli, "ConfigStore", broken_store)
+    monkeypatch.setenv("CTHRU_HOME", str(tmp_path))
+    rc = cli.main(["status"])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "failed to load C-Thru config" in err
+    assert str(tmp_path / "state.json") in err

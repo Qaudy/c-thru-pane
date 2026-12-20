@@ -1196,7 +1196,7 @@ function renderSiteNotes() {
     delBtn.addEventListener("click", async () => {
       const res = await sendBg({ type: "ui:site_notes_delete", domain });
       if (!res?.ok) {
-        showToast(res?.error || "Could not delete site note.", "error");
+        showLocalError(res?.error || "Could not delete site note.");
       }
     });
 
@@ -1222,17 +1222,17 @@ $("saveSiteNoteBtn")?.addEventListener("click", async () => {
   const domain = (domInput?.value || "").trim();
   const note = (textInput?.value || "").trim();
   if (!domain) {
-    showToast("Enter a domain first (e.g. example.com).", "error");
+    showLocalError("Enter a domain first (e.g. example.com).");
     return;
   }
   const res = await sendBg({ type: "ui:site_notes_set", domain, note });
   if (!res?.ok) {
-    showToast(res?.error || "Could not save site note.", "error");
+    showLocalError(res?.error || "Could not save site note.");
     return;
   }
   if (domInput) domInput.value = "";
   if (textInput) textInput.value = "";
-  showToast(note ? `Saved note for ${domain}` : `Cleared note for ${domain}`);
+  flashSavedToast("siteNotesSavedToast", note ? "Saved" : "Cleared");
 });
 
 function renderApprovals() {

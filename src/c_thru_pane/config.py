@@ -15,6 +15,8 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Iterator
 
+from .security import generate_token, hash_token, normalize_agent_id, validate_device_id, validate_session_id, verify_token
+
 logger = logging.getLogger("c_thru_pane.config")
 
 try:
@@ -26,8 +28,6 @@ try:
     import msvcrt
 except ImportError:  # POSIX
     msvcrt = None  # type: ignore[assignment]
-
-from .security import generate_token, hash_token, normalize_agent_id, validate_device_id, validate_session_id, verify_token
 
 LAST_SEEN_WRITE_INTERVAL = 60.0
 CHAT_HISTORY_SCOPES = frozenset({"device", "shared"})

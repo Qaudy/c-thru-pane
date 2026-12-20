@@ -1083,12 +1083,12 @@ async function connectToHub({ reconnect = false } = {}) {
       if (state.wsStatus === "connected") {
         handleRpcRequest(msg, socket);
       } else if (msg.id) {
-        sendSocketJson(socket, {
+        socket.send(JSON.stringify({
           type: "rpc_result",
           id: msg.id,
           ok: false,
           error: "Extension is still completing connection handshake; retry.",
-        });
+        }));
       }
     } else if (msg.type === "chat_event") {
       const agentId = chatAgentForRequest(msg.request_id);

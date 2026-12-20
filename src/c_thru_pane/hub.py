@@ -15,7 +15,7 @@ from aiohttp import web
 
 from .agents import AgentSpec, discover_agents, resolve_agent_spec
 from .config import CompanionRecord, ConfigStore, DeviceRecord
-from .protocol import BROWSER_NAMES, MUTATING_TOOLS, RAW_OUTPUT_TOOLS, UNTRUSTED_OUTPUT_TOOLS
+from .protocol import BROWSER_NAMES, MUTATING_TOOLS, RAW_OUTPUT_TOOLS
 from .security import (
     ActionRateLimiter,
     check_url_allowed,
@@ -1127,9 +1127,9 @@ class BridgeHub:
                 res_obj = entry_copy.get("result")
                 if isinstance(res_obj, dict):
                     res_copy = dict(res_obj)
-                    for field in ("text", "preview"):
-                        if isinstance(res_copy.get(field), str) and len(res_copy[field]) > per_step_cap:
-                            res_copy[field] = res_copy[field][:per_step_cap] + "\n...[TRUNCATED IN BATCH]"
+                    for key in ("text", "preview"):
+                        if isinstance(res_copy.get(key), str) and len(res_copy[key]) > per_step_cap:
+                            res_copy[key] = res_copy[key][:per_step_cap] + "\n...[TRUNCATED IN BATCH]"
                             res_copy["truncated"] = True
                             entry_copy["truncated"] = True
                     entry_copy["result"] = res_copy

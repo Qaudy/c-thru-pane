@@ -923,18 +923,18 @@ def render_config_snippets(
     sections = [
         f"=== Tailscale Serve (run once on Pi) ===\n"
         f"tailscale serve --bg --https=8765 http://127.0.0.1:{ws_port}",
-        f"=== One-Command Auto-Wiring (recommended) ===\n"
-        f"cthru wire            # wires all detected Antigravity/Claude/Codex/Hermes + profiles (stdio)\n"
-        f"cthru wire --dry-run  # preview changes without writing files",
-        f"=== Claude Code (~/.claude.json or project .mcp.json) ===\n"
+        "=== One-Command Auto-Wiring (recommended) ===\n"
+        "cthru wire            # wires all detected Antigravity/Claude/Codex/Hermes + profiles (stdio)\n"
+        "cthru wire --dry-run  # preview changes without writing files",
+        "=== Claude Code (~/.claude.json or project .mcp.json) ===\n"
         + update_claude_json(
             None, agent_id="claude", transport="stdio", cthru_bin=cmd, mcp_port=port, mcp_token=None
         ).strip(),
-        f"=== Codex (~/.codex/config.toml) ===\n"
+        "=== Codex (~/.codex/config.toml) ===\n"
         + update_codex_toml(
             None, agent_id="codex", transport="stdio", cthru_bin=cmd, mcp_port=port, mcp_token=None
         ).strip(),
-        f"=== Hermes (~/.hermes/config.yaml) ===\n"
+        "=== Hermes (~/.hermes/config.yaml) ===\n"
         + update_hermes_yaml(
             None, agent_id="hermes", transport="stdio", cthru_bin=cmd, mcp_port=port, mcp_token=None
         ).strip(),
@@ -955,7 +955,7 @@ def render_config_snippets(
             )
 
     sections.append(
-        f"=== Antigravity (~/.gemini/config/mcp_config.json) ===\n"
+        "=== Antigravity (~/.gemini/config/mcp_config.json) ===\n"
         + update_antigravity_json(
             None, agent_id="antigravity", transport="stdio", cthru_bin=cmd, mcp_port=port, mcp_token=None
         ).strip()

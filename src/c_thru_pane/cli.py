@@ -33,7 +33,7 @@ from .chat_runner import (
 )
 from .companion import CompanionSettings, install_companion_startup, run_companion
 from .protocol import BROWSER_NAMES
-from .config import ConfigStore
+from .config import ConfigStore, default_config_dir
 from .hub import BridgeHub
 from .mcp_server import build_mcp_app
 from .security import normalize_agent_id, validate_device_id
@@ -683,7 +683,6 @@ def _launch_windows_self_update(
         return 1
 
     ps_bin = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
-    from .config import default_config_dir
     runtime_dir = default_config_dir() / "runtime"
     try:
         runtime_dir.mkdir(parents=True, exist_ok=True)

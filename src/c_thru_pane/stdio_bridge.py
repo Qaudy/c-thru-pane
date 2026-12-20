@@ -95,11 +95,11 @@ async def run_stdio_bridge(
                 if isinstance(msg, dict) and msg.get("method") == "initialize" and isinstance(msg.get("params"), dict):
                     last_init_params = msg["params"]
 
-                async def _post_once(sid: str | None):
+                async def _post_once(sid: str | None, payload=msg):
                     req_headers = dict(headers)
                     if sid:
                         req_headers["Mcp-Session-Id"] = sid
-                    async with http.post(url, json=msg, headers=req_headers) as resp:
+                    async with http.post(url, json=payload, headers=req_headers) as resp:
                         return resp.status, resp.headers.get("Mcp-Session-Id"), (await resp.text()).strip()
 
                 try:
