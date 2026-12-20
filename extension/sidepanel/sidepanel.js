@@ -229,11 +229,10 @@ function positionModelPickerPopover() {
   const btn = $("modelPickerBtn");
   const pop = $("modelPickerPopover");
   if (!btn || !pop) return;
-  const composer = document.querySelector(".chat-composer-shell") || btn;
+  const composer = $("chatForm") || document.querySelector(".composer-shell") || btn;
   const composerRect = composer.getBoundingClientRect();
-  const btnRect = btn.getBoundingClientRect();
-  const popWidth = Math.min(264, window.innerWidth - 16);
-  const left = Math.max(8, Math.min(btnRect.left - 12, window.innerWidth - popWidth - 8));
+  const popWidth = Math.min(256, Math.max(200, composerRect.width));
+  const left = Math.max(8, Math.min(composerRect.left, window.innerWidth - popWidth - 8));
   const bottom = Math.max(8, window.innerHeight - composerRect.top + 8);
   pop.style.width = `${Math.round(popWidth)}px`;
   pop.style.left = `${Math.round(left)}px`;
@@ -298,9 +297,6 @@ function openModelPickerPopover() {
     });
     list.appendChild(item);
   }
-
-  const customInput = $("customModelInput");
-  if (customInput) customInput.value = currentModel;
 
   positionModelPickerPopover();
   pop.classList.remove("hidden");
@@ -2414,13 +2410,6 @@ $("modelPickerBtn")?.addEventListener("click", (e) => {
   e.stopPropagation();
   if (modelPickerOpen) closeModelPickerPopover();
   else openModelPickerPopover();
-});
-
-$("customModelForm")?.addEventListener("submit", (e) => {
-  e.preventDefault();
-  const val = ($("customModelInput")?.value || "").trim();
-  setSelectedModel(selectedAgent, val);
-  closeModelPickerPopover();
 });
 
 $("pickElemBtn").addEventListener("click", async () => {

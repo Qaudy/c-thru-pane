@@ -2425,7 +2425,7 @@ textarea:focus-visible {
 }
 
 .model-picker-popover {
-  width: 264px;
+  width: 256px;
 }
 
 .model-picker-popover .popover-list {
@@ -2442,15 +2442,6 @@ textarea:focus-visible {
 
 .model-picker-popover .agent-option-sub {
   font-size: 11px;
-}
-
-.model-custom-form {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 4px 2px;
-  margin-top: 4px;
-  border-top: 1px solid var(--border);
 }
 
 .model-custom-input {
