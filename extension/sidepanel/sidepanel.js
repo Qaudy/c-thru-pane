@@ -148,8 +148,38 @@ function getSelectedModel(agentId) {
   return selectedModelsByAgent.get(agentId) || "";
 }
 
-function formatModelShortLabel(modelId) {
+function getAgentModelOptions(meta, agentId) {
+  const adapter = resolveAgentAdapterId(meta, agentId);
+  const defaultSub = meta?.defaultModel
+    ? meta.defaultModel.split("/").pop()
+    : (MODEL_PRESETS_BY_ADAPTER[adapter]?.[0]?.sub || "CLI default");
+  const defaultOpt = { id: "", label: "Default", sub: defaultSub };
+
+  if (Array.isArray(meta?.models) && meta.models.length > 0) {
+    const dynamic = meta.models
+      .filter((m) => m && typeof m.id === "string" && m.id.trim())
+      .map((m) => ({
+        id: m.id.trim(),
+        label: String(m.label || m.id).trim(),
+        sub: typeof m.sub === "string" ? m.sub.trim() : "",
+      }));
+    if (dynamic.length > 0) {
+      return [defaultOpt, ...dynamic];
+    }
+  }
+  const fallback = MODEL_PRESETS_BY_ADAPTER[adapter] || [defaultOpt];
+  return [defaultOpt, ...fallback.filter((o) => o.id)];
+}
+
+function formatModelShortLabel(modelId, meta = null, agentId = selectedAgent) {
   if (!modelId) return "Default";
+  if (meta) {
+    const opts = getAgentModelOptions(meta, agentId);
+    const match = opts.find((o) => o.id === modelId);
+    if (match && match.label) {
+      return match.label.length > 20 ? `${match.label.slice(0, 19)}…` : match.label;
+    }
+  }
   const slash = modelId.lastIndexOf("/");
   const base = slash >= 0 ? modelId.slice(slash + 1) : modelId;
   return base.length > 18 ? `${base.slice(0, 17)}…` : base;
@@ -159,9 +189,16 @@ function updateModelPickerButton() {
   const lbl = $("modelPickerLabel");
   const btn = $("modelPickerBtn");
   if (!lbl || !btn) return;
+  const meta = getAgentMeta(selectedAgent);
   const cur = getSelectedModel(selectedAgent);
-  lbl.textContent = formatModelShortLabel(cur);
-  btn.title = cur ? `Model: ${cur}` : "Select model for this agent (Default)";
+  lbl.textContent = formatModelShortLabel(cur, meta, selectedAgent);
+  if (cur) {
+    btn.title = `Model: ${cur}`;
+  } else if (meta?.defaultModel) {
+    btn.title = `Default model: ${meta.defaultModel}`;
+  } else {
+    btn.title = "Select model for this agent (Default)";
+  }
 }
 
 function setSelectedModel(agentId, modelId) {
@@ -192,10 +229,13 @@ function positionModelPickerPopover() {
   const btn = $("modelPickerBtn");
   const pop = $("modelPickerPopover");
   if (!btn || !pop) return;
-  const rect = btn.getBoundingClientRect();
-  const popWidth = 244;
-  const left = Math.max(8, Math.min(rect.left, window.innerWidth - popWidth - 8));
-  const bottom = Math.max(8, window.innerHeight - rect.top + 8);
+  const composer = document.querySelector(".chat-composer-shell") || btn;
+  const composerRect = composer.getBoundingClientRect();
+  const btnRect = btn.getBoundingClientRect();
+  const popWidth = Math.min(264, window.innerWidth - 16);
+  const left = Math.max(8, Math.min(btnRect.left - 12, window.innerWidth - popWidth - 8));
+  const bottom = Math.max(8, window.innerHeight - composerRect.top + 8);
+  pop.style.width = `${Math.round(popWidth)}px`;
   pop.style.left = `${Math.round(left)}px`;
   pop.style.top = "auto";
   pop.style.bottom = `${Math.round(bottom)}px`;
@@ -210,12 +250,10 @@ function openModelPickerPopover() {
   if (tabPickerOpen) closeTabPickerPopover();
 
   const meta = getAgentMeta(selectedAgent);
-  const adapter = resolveAgentAdapterId(meta, selectedAgent);
-  const presets = MODEL_PRESETS_BY_ADAPTER[adapter] || [{ id: "", label: "Default", sub: "Agent default" }];
+  const options = [...getAgentModelOptions(meta, selectedAgent)];
   const currentModel = getSelectedModel(selectedAgent);
 
   list.replaceChildren();
-  const options = [...presets];
   if (currentModel && !options.some((o) => o.id === currentModel)) {
     options.push({ id: currentModel, label: currentModel, sub: "Custom" });
   }

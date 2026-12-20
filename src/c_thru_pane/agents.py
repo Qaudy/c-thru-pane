@@ -8,6 +8,9 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import time
+import tomllib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
@@ -63,7 +66,8 @@ class AgentSpec:
 
     def to_wire_dict(self) -> dict[str, Any]:
         """Serialize for WebSocket `auth_ok.agents` and `/internal/status` payloads."""
-        return {
+        default_model, models = discover_agent_models(self)
+        payload: dict[str, Any] = {
             "id": self.id,
             "name": self.name,
             "color": self.color,
@@ -73,6 +77,11 @@ class AgentSpec:
             "profile": self.profile,
             "installed": self.installed,
         }
+        if default_model:
+            payload["default_model"] = default_model
+        if models:
+            payload["models"] = models
+        return payload
 
     def to_agent_meta(self) -> dict[str, Any]:
         """Serialize for `rpc_request.agent_meta` sent to the browser extension."""
@@ -83,6 +92,145 @@ class AgentSpec:
             "btn_bg": self.btn_bg,
             "chrome_color": self.chrome_color,
         }
+
+
+_MODEL_CACHE_TTL_S = 300.0
+_model_cache: dict[tuple[str, str], tuple[float, str | None, list[dict[str, str]]]] = {}
+
+
+def _read_hermes_profile_model(profile: str | None) -> tuple[str | None, str | None]:
+    """Read top-level `model.default` and `model.provider` from Hermes config.yaml without PyYAML."""
+    base = Path.home() / ".hermes"
+    cfg_path = (base / "profiles" / profile / "config.yaml") if profile else (base / "config.yaml")
+    if not cfg_path.is_file():
+        return None, None
+    try:
+        lines = cfg_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None, None
+    in_model = False
+    default_model: str | None = None
+    provider: str | None = None
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            in_model = stripped == "model:"
+            continue
+        if in_model and indent <= 2:
+            if stripped.startswith("default:"):
+                val = stripped.split(":", 1)[1].strip().strip("\"'")
+                if val:
+                    default_model = val[:128]
+            elif stripped.startswith("provider:"):
+                val = stripped.split(":", 1)[1].strip().strip("\"'")
+                if val:
+                    provider = val[:64]
+    return default_model, provider
+
+
+def discover_agent_models(spec: AgentSpec) -> tuple[str | None, list[dict[str, str]]]:
+    """Discover real available models & configured default for an agent (cached 5 min)."""
+    adapter = (spec.adapter or "").strip().lower()
+    if adapter not in CHAT_ADAPTERS:
+        return None, []
+    cache_key = (adapter, spec.profile or "")
+    now = time.monotonic()
+    cached = _model_cache.get(cache_key)
+    if cached and now - cached[0] < _MODEL_CACHE_TTL_S:
+        return cached[1], cached[2]
+
+    default_model: str | None = None
+    models: list[dict[str, str]] = []
+
+    if adapter == "claude":
+        settings_path = Path.home() / ".claude" / "settings.json"
+        if settings_path.is_file():
+            try:
+                data = json.loads(settings_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("model"), str) and data["model"].strip():
+                    default_model = data["model"].strip()[:128]
+            except (OSError, json.JSONDecodeError):
+                pass
+        models = [
+            {"id": "opus", "label": "Opus", "sub": "Deep reasoning"},
+            {"id": "sonnet", "label": "Sonnet", "sub": "Fast & capable"},
+            {"id": "haiku", "label": "Haiku", "sub": "Fastest"},
+        ]
+        if default_model and not any(m["id"] == default_model for m in models):
+            models.insert(0, {"id": default_model, "label": default_model, "sub": "Configured"})
+
+    elif adapter == "codex":
+        cfg_path = Path.home() / ".codex" / "config.toml"
+        if cfg_path.is_file():
+            try:
+                cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(cfg.get("model"), str) and cfg["model"].strip():
+                    default_model = cfg["model"].strip()[:128]
+            except (OSError, tomllib.TOMLDecodeError):
+                pass
+        cache_path = Path.home() / ".codex" / "models_cache.json"
+        if cache_path.is_file():
+            try:
+                raw = json.loads(cache_path.read_text(encoding="utf-8"))
+                entries = raw.get("models", []) if isinstance(raw, dict) else []
+                for item in entries:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("visibility") not in ("list", None):
+                        continue
+                    slug = str(item.get("slug") or "").strip()
+                    if not slug:
+                        continue
+                    disp = str(item.get("display_name") or slug).strip()
+                    sub = "Default" if slug == default_model else ""
+                    models.append({"id": slug[:128], "label": disp[:64], "sub": sub})
+                    if len(models) >= 25:
+                        break
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    elif adapter == "antigravity":
+        agy_bin = spec.binary or shutil.which("agy")
+        if agy_bin:
+            try:
+                proc = subprocess.run(
+                    [agy_bin, "models"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    for line in proc.stdout.splitlines():
+                        if "\t" not in line:
+                            continue
+                        mid, mlabel = line.split("\t", 1)
+                        mid = mid.strip()
+                        mlabel = mlabel.strip()
+                        if not mid or not mlabel:
+                            continue
+                        models.append({"id": mid[:128], "label": mlabel[:64], "sub": ""})
+                        if len(models) >= 30:
+                            break
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    elif adapter == "hermes":
+        prof_model, prof_provider = _read_hermes_profile_model(spec.profile)
+        default_model = spec.api_model or prof_model
+        if default_model:
+            models.append({
+                "id": default_model,
+                "label": default_model.rsplit("/", 1)[-1][:48],
+                "sub": prof_provider or "Profile default",
+            })
+
+    _model_cache[cache_key] = (now, default_model, models)
+    return default_model, models
 
 
 BUILTIN_SPECS: dict[str, AgentSpec] = {

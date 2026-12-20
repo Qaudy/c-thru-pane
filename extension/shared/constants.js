@@ -238,6 +238,8 @@ export function buildDynamicAgentMeta(agentId, override = {}) {
     adapter: formatAdapterLabel(rawAdapter, profile),
     profile,
     installed: typeof override?.installed === "boolean" ? override.installed : true,
+    defaultModel: typeof override?.default_model === "string" ? override.default_model : "",
+    models: Array.isArray(override?.models) ? override.models : null,
   };
 }
 
