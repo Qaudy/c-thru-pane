@@ -2593,9 +2593,11 @@ textarea:focus-visible {
   display: flex;
   align-items: center;
 }
-.wordmark { gap: 7px; font-size: 23px; font-weight: 700; letter-spacing: -.06em; }
+.topbar { height: 46px; } /* DESIGN.md: 46px header */
+.wordmark { gap: 7px; font-size: 18px; font-weight: 700; letter-spacing: -.04em; }
+.wordmark img { width: 20px; height: 20px; }
 .connection-status { gap: 4px; font-size: 11px; color: var(--muted); }
-.topbar-right > .icon-btn { width: 40px; height: 44px; }
+.topbar-right > .icon-btn { width: 32px; height: 32px; border-radius: 7px; }
 .topbar-right > [aria-current="page"] { background: var(--surface-elevated); color: var(--text); }
 .agent-context { flex: none; justify-content: space-between; padding: 10px 16px; border-bottom: 1px solid var(--border); gap: 8px; }
 .agent-context .agent-switcher, #attachTabBtn {
@@ -2631,10 +2633,15 @@ textarea:focus-visible {
   border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
   color: var(--danger);
 }
-.pane-title { margin: 12px 16px 6px; font-size: 23px; letter-spacing: -.04em; }
-.settings-form { padding: 8px 14px 16px; gap: 8px; }
-.flat-section { background: var(--surface); border: 1px solid var(--border); border-radius: 9px; }
-.flat-section:last-child { border-bottom: 1px solid var(--border); }
+.pane-title { margin: 12px 16px 2px; font-size: 16px; font-weight: 600; line-height: 1.35; letter-spacing: -.01em; }
+/* DESIGN.md: flat hairline sections, never cards around the cards inside them */
+.settings-form { padding: 0 0 16px; gap: 0; }
+.flat-section { background: none; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; }
+.flat-section:last-child { border-bottom: 0; }
+/* Connection card: the status line wraps instead of truncating ("Connected · s…") in narrow panels */
+.conn-card { flex-wrap: wrap; row-gap: 8px; }
+.conn-card-main { flex: 1 1 170px; }
+.conn-card-title { white-space: normal; overflow-wrap: anywhere; }
 #panelTheme, #panelTheme::picker(select) { appearance: base-select; }
 #panelTheme, #panelTheme::picker(select) { border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); padding: 7px 10px; }
 #panelTheme option { padding: 6px; }
