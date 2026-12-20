@@ -2,6 +2,20 @@
 
 All notable changes to **C-Thru Pane** are documented here.
 
+## v1.0.2 — 2026-12-21
+
+### Added
+- **Turn-finished notifications:** when a side-panel chat turn finishes or fails while the panel is closed, C-Thru shows a desktop notification with the start of the reply (or the error). Clicking it opens the panel. Cancelled turns stay silent.
+- **Lint gates in CI:** `ruff` (correctness rules) for the Hub and ESLint (`eslint.config.mjs`) for the extension now run on every push and pull request.
+
+### Fixed
+- A corrupt or unreadable config made every `cthru` command crash with `NameError` instead of reporting which file failed to load.
+- A browser tool call that arrived while the extension was still finishing its Hub handshake could hang until the agent's timeout instead of being told to retry.
+- Saving or deleting a site note in Settings failed silently; errors now show in the panel's error banner and a successful save shows "Saved".
+
+### Changed
+- Side panel: 46px header, flat hairline Settings sections instead of cards within cards, smaller page titles, and a connection status that wraps instead of truncating in narrow panels.
+
 ## v1.0.1 — 2026-12-20
 
 Security hardening release addressing all findings from the `v1.0.0` security sweep.
