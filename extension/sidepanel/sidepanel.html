@@ -171,12 +171,17 @@
                   id="modeBadgeBtn"
                   class="mode-text-btn"
                   type="button"
-                  title="Safety mode — click to configure"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
+                  title="Switch safety mode"
                 >
                   <svg class="icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
                   </svg>
                   <span id="modeBadge">Strict</span>
+                  <svg class="icon" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                  </svg>
                 </button>
 
                 <span class="composer-divider" aria-hidden="true"></span>
@@ -529,6 +534,16 @@
         </span>
       </div>
       <div id="modelPickerList" class="popover-list"></div>
+    </div>
+
+    <!-- Floating Safety Mode Picker Popover (anchored cleanly above the composer) -->
+    <div id="modePickerPopover" class="agent-popover model-picker-popover hidden" role="menu" aria-label="Select safety mode">
+      <div class="popover-header">
+        <span class="popover-header-left">
+          <span>Safety mode</span>
+        </span>
+      </div>
+      <div id="modePickerList" class="popover-list"></div>
     </div>
   </div>
 

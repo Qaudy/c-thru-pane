@@ -95,6 +95,7 @@ let popoverOpen = false;
 let popoverHighlightIndex = -1;
 let tabPickerOpen = false;
 let modelPickerOpen = false;
+let modePickerOpen = false;
 let userScrolledUp = false;
 let isRestoringScroll = false;
 const scrollStateByAgent = new Map(); // agentId -> { scrollTop: number, nearBottom: boolean }
@@ -247,6 +248,7 @@ function openModelPickerPopover() {
   if (!pop || !btn || !list) return;
   if (popoverOpen) closeAgentPopover();
   if (tabPickerOpen) closeTabPickerPopover();
+  if (modePickerOpen) closeModePickerPopover();
 
   const meta = getAgentMeta(selectedAgent);
   const options = [...getAgentModelOptions(meta, selectedAgent)];
@@ -302,6 +304,98 @@ function openModelPickerPopover() {
   pop.classList.remove("hidden");
   btn.setAttribute("aria-expanded", "true");
   modelPickerOpen = true;
+}
+
+const MODE_PICKER_OPTIONS = [
+  { id: "work_strict", label: "Work Strict", sub: "Prompt every click, type & nav · JS eval off" },
+  { id: "home_balanced", label: "Balanced", sub: "Approve each site once · cross-origin prompts" },
+  { id: "autonomous", label: "Autonomous", sub: "Auto-allow on opted-in tabs · JS eval prompts" },
+  { id: "read_only", label: "Read-Only", sub: "Inspect & read only · clicks & typing blocked" },
+];
+
+function closeModePickerPopover() {
+  const pop = $("modePickerPopover");
+  const btn = $("modeBadgeBtn");
+  if (!pop || !btn) return;
+  pop.classList.add("hidden");
+  btn.setAttribute("aria-expanded", "false");
+  modePickerOpen = false;
+}
+
+function positionModePickerPopover() {
+  const btn = $("modeBadgeBtn");
+  const pop = $("modePickerPopover");
+  if (!btn || !pop) return;
+  const composer = $("chatForm") || document.querySelector(".composer-shell") || btn;
+  const composerRect = composer.getBoundingClientRect();
+  const popWidth = Math.min(268, Math.max(210, composerRect.width));
+  const left = Math.max(8, Math.min(composerRect.left, window.innerWidth - popWidth - 8));
+  const bottom = Math.max(8, window.innerHeight - composerRect.top + 8);
+  pop.style.width = `${Math.round(popWidth)}px`;
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = "auto";
+  pop.style.bottom = `${Math.round(bottom)}px`;
+}
+
+function openModePickerPopover() {
+  const pop = $("modePickerPopover");
+  const btn = $("modeBadgeBtn");
+  const list = $("modePickerList");
+  if (!pop || !btn || !list) return;
+  if (popoverOpen) closeAgentPopover();
+  if (tabPickerOpen) closeTabPickerPopover();
+  if (modelPickerOpen) closeModelPickerPopover();
+
+  const currentMode = currentState?.settings?.safetyMode || "work_strict";
+  list.replaceChildren();
+  for (const opt of MODE_PICKER_OPTIONS) {
+    const isSelected = opt.id === currentMode;
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = `agent-option${isSelected ? " selected" : ""}`;
+    item.setAttribute("role", "menuitemradio");
+    item.setAttribute("aria-checked", String(isSelected));
+
+    const left = document.createElement("div");
+    left.className = "agent-option-left";
+    const textWrap = document.createElement("div");
+    textWrap.className = "agent-option-text";
+    const nameEl = document.createElement("span");
+    nameEl.className = "agent-option-name";
+    nameEl.textContent = opt.label;
+    const subEl = document.createElement("span");
+    subEl.className = "agent-option-sub";
+    subEl.textContent = opt.sub;
+    textWrap.append(nameEl, subEl);
+    left.appendChild(textWrap);
+
+    const right = document.createElement("div");
+    right.className = "agent-option-right";
+    if (isSelected) {
+      const chk = document.createElement("span");
+      chk.className = "agent-option-check";
+      chk.appendChild(createSvgIcon("check", 13));
+      right.appendChild(chk);
+    }
+
+    item.append(left, right);
+    item.addEventListener("click", async () => {
+      closeModePickerPopover();
+      if (opt.id === currentMode) return;
+      const res = await sendBg({ type: "ui:save_settings", settings: { safetyMode: opt.id } });
+      if (res?.state) {
+        currentState = res.state;
+        renderTopBar();
+        renderSettings({ force: true });
+      }
+    });
+    list.appendChild(item);
+  }
+
+  positionModePickerPopover();
+  pop.classList.remove("hidden");
+  btn.setAttribute("aria-expanded", "true");
+  modePickerOpen = true;
 }
 
 const IS_MAC =
@@ -663,6 +757,7 @@ function switchView(nextView, section = "settings") {
   closeAgentPopover();
   closeTabPickerPopover();
   closeModelPickerPopover();
+  closeModePickerPopover();
   const inDrawer = nextView === "drawer";
   $("resetChatBtn").classList.toggle("hidden", inDrawer);
   $("view-chat").classList.toggle("active", !inDrawer);
@@ -720,6 +815,7 @@ function updatePopoverHighlight(shouldScroll = true) {
 function openAgentPopover() {
   closeTabPickerPopover();
   closeModelPickerPopover();
+  closeModePickerPopover();
   const pop = $("agentPopover");
   const btn = $("agentSwitcherBtn");
   const agents = getAgentsList();
@@ -852,7 +948,7 @@ function renderTopBar() {
   const modeKey = settings.safetyMode || "work_strict";
   const mode = SAFETY_MODES[modeKey] || SAFETY_MODES.work_strict;
   $("modeBadge").textContent = SHORT_MODE_LABELS[modeKey] || mode.label;
-  $("modeBadgeBtn").title = `${mode.label}: ${mode.description} (click to configure)`;
+  $("modeBadgeBtn").title = `${mode.label}: ${mode.description} (click to switch)`;
 
   const settingsConnMeta = $("settingsConnMeta");
   const connStatusCard = $("connStatusCard");
@@ -2256,6 +2352,13 @@ document.addEventListener("click", (e) => {
       closeModelPickerPopover();
     }
   }
+  if (modePickerOpen) {
+    const mPop = $("modePickerPopover");
+    const mBtn = $("modeBadgeBtn");
+    if (mPop && mBtn && !mPop.contains(e.target) && !mBtn.contains(e.target)) {
+      closeModePickerPopover();
+    }
+  }
 });
 
 document.addEventListener("keydown", (e) => {
@@ -2269,6 +2372,12 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     closeModelPickerPopover();
     $("modelPickerBtn")?.focus();
+    return;
+  }
+  if (modePickerOpen && e.key === "Escape") {
+    e.preventDefault();
+    closeModePickerPopover();
+    $("modeBadgeBtn")?.focus();
     return;
   }
   if (tabPickerOpen && e.key === "Escape") {
@@ -2343,9 +2452,10 @@ $("approvalJumpBtn").addEventListener("click", () => switchView("chat"));
 
 $("activityNavBtn").addEventListener("click", () => switchView("drawer", "activity"));
 
-$("modeBadgeBtn").addEventListener("click", () => {
-  switchView("drawer", "settings");
-  $("safetyModeGroup")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+$("modeBadgeBtn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  if (modePickerOpen) closeModePickerPopover();
+  else openModePickerPopover();
 });
 
 $("errorDismissBtn").addEventListener("click", () => {
