@@ -943,11 +943,23 @@ class ConfigStore:
         if not cleaned:
             return ""
         # Redact credential/token patterns before saving to disk
+        cleaned = re.sub(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            "[REDACTED_PRIVATE_KEY]",
+            cleaned,
+            flags=re.I,
+        )
         cleaned = re.sub(r"([a-z][a-z0-9+.-]*://)([^/\s@]+)@", r"\1[REDACTED]@", cleaned, flags=re.I)
         cleaned = re.sub(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", r"\1 [REDACTED]", cleaned, flags=re.I)
         cleaned = re.sub(r"(?<![A-Za-z0-9_-])(?:ctmcp|ctadm|ctdev|ctc|cts|ct)_[A-Za-z0-9._-]+", "[REDACTED]", cleaned, flags=re.I)
+        # Common token formats: JWT, AWS Access Key, GitHub, OpenAI/Anthropic, Slack
+        cleaned = re.sub(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b", "[REDACTED]", cleaned)
+        cleaned = re.sub(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "[REDACTED]", cleaned)
+        cleaned = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b", "[REDACTED]", cleaned)
+        cleaned = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b", "[REDACTED]", cleaned)
+        # Key=value, key: value, and JSON "key": "value" (with optional whitespace & quotes; idempotent on [REDACTED])
         cleaned = re.sub(
-            r"((?:^|[?&;,\s(])(?:access_token|refresh_token|id_token|api[_-]?key|token|secret|password|passwd|auth|authorization|session(?:_id)?|sid)=)[^&#\s)\]},;'\"]+",
+            r"""((?:^|[?&;,\s({\[])["']?(?:access_token|refresh_token|id_token|api[_-]?key|token|secret|password|passwd|auth|authorization|session(?:_id)?|sid)["']?\s*[:=]\s*)(?!\[REDACTED\])(?:"[^"\r\n]*"|'[^'\r\n]*'|[^&#\s)\]},;'"]+)""",
             r"\1[REDACTED]",
             cleaned,
             flags=re.I,
@@ -982,8 +994,11 @@ class ConfigStore:
                     updated_at = 0.0
             except (TypeError, ValueError, OverflowError):
                 updated_at = 0.0
+            sanitized = self.sanitize_site_note_text(note_text)
+            if not sanitized:
+                continue
             out[dom] = {
-                "note": note_text[: self.MAX_SITE_NOTE_CHARS],
+                "note": sanitized,
                 "updated_at": updated_at,
                 "updated_by": str(v.get("updated_by") or "user")[:32],
             }

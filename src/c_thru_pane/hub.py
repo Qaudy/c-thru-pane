@@ -859,6 +859,18 @@ class BridgeHub:
             return [{"type": "text", "text": body}]
 
         if tool_name == "site_notes_set":
+            # Respect Pause / Read-Only mode on the active/locked browser device
+            target_dev_id = locked_device_id or default_device_id
+            check_conns = (
+                [self.devices[target_dev_id]]
+                if target_dev_id and target_dev_id in self.devices
+                else list(self.devices.values())
+            )
+            for conn in check_conns:
+                if conn.paused:
+                    raise HubError("Blocked: agents are currently paused in the browser.")
+                if conn.safety_mode == "read_only":
+                    raise HubError("Blocked: site_notes_set is disabled in Read-Only safety mode.")
             try:
                 dom = self.store.normalize_site_domain(str(args.get("domain") or ""))
             except ValueError as exc:
@@ -868,6 +880,12 @@ class BridgeHub:
             )
             if not allowed:
                 raise HubError(f"Blocked by Pi security policy: {reason}")
+            existing = self.store.get_site_note(dom)
+            if existing and existing.get("updated_by") == "user" and clean_agent != "user":
+                raise HubError(
+                    f"Cannot overwrite or delete user-authored site note for '{dom}'. "
+                    "Ask the user to edit it in Settings -> Site Notes."
+                )
             try:
                 saved = self.store.set_site_note(
                     dom,

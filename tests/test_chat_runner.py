@@ -86,8 +86,11 @@ def test_build_agent_argv_no_shell_or_flag_injection(tmp_path: Path):
     )
     assert "--conversation" in agy_resume and "conv_9" in agy_resume
     assert "--settings" in agy_resume
-    assert '{"permissions":{"allow":["mcp(c-thru-pane/*)"]}}' in agy_resume
+    assert str(mcp_cfg) in agy_resume
     assert "--dangerously-skip-permissions" not in agy_resume
+    # Without mcp_config_path, falls back to inline JSON allow-rule
+    agy_inline = build_agent_argv("antigravity", "/bin/agy", "next")
+    assert '{"permissions":{"allow":["mcp(c-thru-pane/*)"]}}' in agy_inline
 
     codex_resume = build_agent_argv(
         "codex", "/bin/codex", "next", mcp_config_path=mcp_cfg, session_id="thr_7"

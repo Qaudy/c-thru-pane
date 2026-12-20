@@ -1351,9 +1351,10 @@ function summarizeParams(tool, params, probe = null) {
     const files = Array.isArray(params.files) ? params.files : [];
     const desc = files.slice(0, 4).map((f) => {
       const name = String(f?.name || "file").slice(0, 80);
+      const mime = typeof f?.mime_type === "string" && f.mime_type.trim() ? f.mime_type.trim().slice(0, 60) : "application/octet-stream";
       const b64Len = typeof f?.content_base64 === "string" ? f.content_base64.replace(/\s+/g, "").length : 0;
       const kb = Math.max(1, Math.round((b64Len * 3) / 4 / 1024));
-      return `${name} (~${kb} KB)`;
+      return `${name} (${mime}, ~${kb} KB)`;
     }).join(", ") + (files.length > 4 ? `, +${files.length - 4} more` : "");
     const target = probe?.label || params.ref || (Number.isFinite(Number(params.x)) ? `dropzone (${Math.round(params.x)}, ${Math.round(params.y)})` : "target");
     return `upload ${desc || "file(s)"} to ${target}`;
@@ -1422,7 +1423,7 @@ function summarizeParams(tool, params, probe = null) {
 
 // --- Zero-Trust RPC Execution ---
 
-const SENSITIVE_TARGET_TOOLS = new Set(["click", "hover", "drag", "type_text", "form_input", "press_key"]);
+const SENSITIVE_TARGET_TOOLS = new Set(["click", "hover", "drag", "type_text", "form_input", "file_upload", "press_key"]);
 
 function isCrossOriginNavigation(tool, currentUrl, targetUrl) {
   if (tool !== "navigate" || !targetUrl) return false;
@@ -1667,7 +1668,7 @@ async function handleRpcRequest(msg, originSocket) {
     }
     rpc.tabId = tabId;
 
-    const INTERACTIVE_NAV_TOOLS = new Set(["click", "press_key", "type_text", "form_input", "handle_dialog"]);
+    const INTERACTIVE_NAV_TOOLS = new Set(["click", "press_key", "type_text", "form_input", "file_upload", "handle_dialog"]);
     const MAX_BATCH_OUTPUT_CHARS = 48_000;
     const fitStepResultToBudget = (stepResult, remainingChars) => {
       const serialized = JSON.stringify(stepResult);
@@ -1755,8 +1756,8 @@ async function handleRpcRequest(msg, originSocket) {
         }
         return cdp.probeSensitiveTarget(tabId, {
           ref: stepTool === "press_key" ? undefined : stepParams.ref,
-          x: stepTool === "click" || stepTool === "hover" ? stepParams.x : undefined,
-          y: stepTool === "click" || stepTool === "hover" ? stepParams.y : undefined,
+          x: stepTool === "click" || stepTool === "hover" || stepTool === "file_upload" ? stepParams.x : undefined,
+          y: stepTool === "click" || stepTool === "hover" || stepTool === "file_upload" ? stepParams.y : undefined,
           checkActive: stepTool === "press_key" || (stepTool === "type_text" && !stepParams.ref),
         });
       };
@@ -1810,6 +1811,7 @@ async function handleRpcRequest(msg, originSocket) {
             stepTool !== "javascript_eval" &&
             stepTool !== "navigate" &&
             stepTool !== "tabs_close" &&
+            stepTool !== "file_upload" &&
             !probe.sensitive && probe.status !== "unknown" &&
             state.settings.safetyMode === "home_balanced",
         }, rpc);
@@ -1820,7 +1822,7 @@ async function handleRpcRequest(msg, originSocket) {
         rpc.check();
         userApprovedSensitive = Boolean(probe?.sensitive || probe?.status === "unknown");
         if (outcome.allowDomain && domain && !probe.sensitive && probe.status !== "unknown" &&
-            safetyMode === "home_balanced" && !["javascript_eval", "navigate", "tabs_close"].includes(stepTool)) {
+            safetyMode === "home_balanced" && !["javascript_eval", "navigate", "tabs_close", "file_upload"].includes(stepTool)) {
           allowDomain = domain;
         }
       }
@@ -1891,7 +1893,7 @@ async function handleRpcRequest(msg, originSocket) {
               }
               if (interceptedUrls.length > 0 || clickTrack.openedTabs.length > 0) {
                 const tabExtras = await handleClickOpenedTabs(tabId, agentId, agentMeta, {
-                  strict,
+                  safetyMode,
                   interceptedUrls,
                   createdTabs: clickTrack.openedTabs,
                 });
@@ -1920,7 +1922,7 @@ async function handleRpcRequest(msg, originSocket) {
             case "form_input":
               return await cdp.formInput(tabId, agentMeta, { ...stepParams, allowSensitive: userApprovedSensitive, strict });
             case "file_upload":
-              return await cdp.fileUpload(tabId, agentMeta, stepParams);
+              return await cdp.fileUpload(tabId, agentMeta, { ...stepParams, allowSensitive: userApprovedSensitive, strict });
             case "handle_dialog":
               return await cdp.handleDialog(tabId, agentMeta, stepParams);
             case "read_console_messages":
@@ -2200,11 +2202,14 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
 const activeClicksByTab = new Map(); // sourceTabId -> { agentId, agentMeta, openedTabs: [{ id, url }] }
 
-async function handleClickOpenedTabs(sourceTabId, agentId, agentMeta, { strict, interceptedUrls = [], createdTabs = [] }) {
+async function handleClickOpenedTabs(sourceTabId, agentId, agentMeta, { safetyMode = "work_strict", interceptedUrls = [], createdTabs = [] }) {
   const srcTab = await chrome.tabs.get(sourceTabId).catch(() => null);
   const srcOrigin = (() => {
     try { return new URL(srcTab?.url || "").origin; } catch { return ""; }
   })();
+  const requireSameOrigin = safetyMode !== "autonomous";
+  const isCrossOriginOrOpaque = (targetOrigin) =>
+    !srcOrigin || srcOrigin === "null" || !targetOrigin || targetOrigin === "null" || targetOrigin !== srcOrigin;
   const opened_tabs = [];
   const blocked_new_tabs = [];
   let attachedAny = false;
@@ -2218,10 +2223,10 @@ async function handleClickOpenedTabs(sourceTabId, agentId, agentMeta, { strict, 
     const targetOrigin = (() => {
       try { return new URL(rawUrl).origin; } catch { return ""; }
     })();
-    if (strict && srcOrigin && targetOrigin && targetOrigin !== srcOrigin) {
+    if (requireSameOrigin && isCrossOriginOrOpaque(targetOrigin)) {
       blocked_new_tabs.push({
         url: scrubUrl(rawUrl),
-        reason: "Cross-origin new tab requires approval in Work Strict mode. Call tabs_create(url=...) to request approval.",
+        reason: "Cross-origin new tab requires user approval. Call tabs_create(url=...) to request approval.",
       });
       continue;
     }
@@ -2245,7 +2250,16 @@ async function handleClickOpenedTabs(sourceTabId, agentId, agentMeta, { strict, 
     if (!live) continue;
     const liveUrl = live.pendingUrl || live.url || created.url || "";
     const isBlank = !liveUrl || liveUrl === "about:blank";
-    if (!isBlank) {
+    if (isBlank) {
+      if (requireSameOrigin) {
+        blocked_new_tabs.push({
+          tab_id: live.id,
+          url: "about:blank",
+          reason: "Blank/delayed popup was not auto-attached outside Autonomous mode.",
+        });
+        continue;
+      }
+    } else {
       const check = checkUrlAllowed(liveUrl, state.settings.blockedDomains);
       if (!check.allowed) {
         blocked_new_tabs.push({ tab_id: live.id, url: scrubUrl(liveUrl), reason: check.reason });
@@ -2254,11 +2268,11 @@ async function handleClickOpenedTabs(sourceTabId, agentId, agentMeta, { strict, 
       const targetOrigin = (() => {
         try { return new URL(liveUrl).origin; } catch { return ""; }
       })();
-      if (strict && srcOrigin && targetOrigin && targetOrigin !== srcOrigin) {
+      if (requireSameOrigin && isCrossOriginOrOpaque(targetOrigin)) {
         blocked_new_tabs.push({
           tab_id: live.id,
           url: scrubUrl(liveUrl),
-          reason: "Cross-origin popup was not auto-attached in Work Strict mode.",
+          reason: "Cross-origin popup was not auto-attached without user approval.",
         });
         continue;
       }

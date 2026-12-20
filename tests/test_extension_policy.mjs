@@ -2795,7 +2795,17 @@ startxref
     }).decision,
     "deny"
   );
-  // file_upload validation: rejects host path traversal and both ref+x/y
+  // file_upload validation: rejects host path traversal, file:// tabs, mid-string '=' base64, and both ref+x/y
+  assert.equal(
+    evaluateActionPolicy({
+      tool: "file_upload",
+      safetyMode: "autonomous",
+      currentUrl: "file:///tmp/index.html",
+      approvedDomains: new Set(),
+      agentId: "claude",
+    }).decision,
+    "deny"
+  );
   await assert.rejects(
     engine.fileUpload(1, { id: "claude", name: "Claude" }, { ref: "e1", x: 10, y: 10, files: [{ name: "a.txt", content_base64: "YQ==" }] }),
     /not both/i
@@ -2803,6 +2813,10 @@ startxref
   await assert.rejects(
     engine.fileUpload(1, { id: "claude", name: "Claude" }, { ref: "e1", files: [{ name: "../etc/passwd", content_base64: "YQ==" }] }),
     /Invalid filename/i
+  );
+  await assert.rejects(
+    engine.fileUpload(1, { id: "claude", name: "Claude" }, { ref: "e1", files: [{ name: "a.txt", content_base64: "YQ=a" }] }),
+    /Invalid base64/i
   );
 
   // CdpEngine.click installs and cleans up the _blank interceptor and returns _interceptedNewTabUrls

@@ -270,7 +270,7 @@ def test_tool_argument_schema_validation_blocks_scroll_injection():
 
 
 def test_v013_tool_schemas_and_sets():
-    assert __version__ == "1.0.0"
+    assert __version__ == "1.0.1"
 
     # MUTATING_TOOLS & UNTRUSTED_OUTPUT_TOOLS membership
     assert "hover" in MUTATING_TOOLS
@@ -832,3 +832,50 @@ def test_python_and_extension_constants_parity() -> None:
     assert all_tool_names == (set(RAW_OUTPUT_TOOLS) | set(UNTRUSTED_OUTPUT_TOOLS) | {"screenshot", "zoom_screenshot"})
     # Every browser-dispatched mutating tool in Python is also in JS MUTATING_TOOLS
     assert set(MUTATING_TOOLS).issubset(_extract_js_strings("MUTATING_TOOLS"))
+
+
+def test_site_note_secret_redaction_and_user_note_protection(tmp_path: Path) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from c_thru_pane.config import ConfigStore
+    from c_thru_pane.hub import BridgeHub, HubError
+
+    store = ConfigStore(config_dir=tmp_path)
+    # Quoted, spaced, colon/JSON, JWT, AWS, GitHub, OpenAI, Slack, and PEM secrets are all redacted
+    raw = (
+        'password="hunter2" api_key = \'secret_xyz\' {"token": "abc123"} '
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c "
+        "AKIAIOSFODNN7EXAMPLE ghp_1234567890abcdef1234567890abcdef1234 "
+        "sk-proj-1234567890abcdef1234567890 xoxb-1234567890-abcdef "
+        "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBg==\n-----END PRIVATE KEY-----"
+    )
+    sanitized = store.sanitize_site_note_text(raw)
+    for leaked in (
+        "hunter2",
+        "secret_xyz",
+        "abc123",
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        "AKIAIOSFODNN7EXAMPLE",
+        "ghp_1234567890abcdef1234567890abcdef1234",
+        "sk-proj-1234567890abcdef1234567890",
+        "xoxb-1234567890-abcdef",
+        "MIIBVQIBADANBg==",
+    ):
+        assert leaked not in sanitized
+
+    # User-authored notes cannot be silently overwritten or deleted by agents; paused / read_only blocks writes
+    store.set_site_note("app.example.com", "User curated workflow", updated_by="user")
+    hub = BridgeHub(store)
+    with pytest.raises(HubError, match="user-authored"):
+        asyncio.run(hub.execute_mcp_tool("claude", "site_notes_set", {"domain": "app.example.com", "note": ""}))
+
+    hub.devices["dev1"] = SimpleNamespace(
+        device_id="dev1", label="Dev1", ws=None, paused=True, safety_mode="home_balanced"
+    )
+    with pytest.raises(HubError, match="paused"):
+        asyncio.run(hub.execute_mcp_tool("claude", "site_notes_set", {"domain": "other.example.com", "note": "hi"}))
+
+    hub.devices["dev1"].paused = False
+    hub.devices["dev1"].safety_mode = "read_only"
+    with pytest.raises(HubError, match="Read-Only"):
+        asyncio.run(hub.execute_mcp_tool("claude", "site_notes_set", {"domain": "other.example.com", "note": "hi"}))

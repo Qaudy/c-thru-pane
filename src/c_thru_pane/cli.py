@@ -579,7 +579,11 @@ def _read_installed_extension_version() -> str | None:
 
 
 def _ps_single_quote(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
+    # PowerShell treats ASCII ' and Unicode curly single quotes (\u2018-\u201b) as delimiters
+    escaped = value
+    for q in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
+        escaped = escaped.replace(q, q + q)
+    return "'" + escaped + "'"
 
 
 def _platform_label() -> str:
@@ -671,12 +675,22 @@ def _launch_windows_self_update(
     import tempfile
     import uuid
 
-    if any(ch.isspace() or ch in "'\"`$;|&<>()\r\n" for ch in repo_url):
+    if (
+        not repo_url.isascii()
+        or any(ord(ch) < 0x21 or ord(ch) > 0x7E or ch in "'\"`$;|&<>()" for ch in repo_url)
+    ):
         print("Error: --repo-url contains disallowed characters.", file=sys.stderr)
         return 1
 
     ps_bin = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
-    script_path = Path(tempfile.gettempdir()) / f"cthru_update_{uuid.uuid4().hex}.ps1"
+    from .config import default_config_dir
+    runtime_dir = default_config_dir() / "runtime"
+    try:
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        script_dir = runtime_dir
+    except OSError:
+        script_dir = Path(tempfile.gettempdir())
+    script_path = script_dir / f"cthru_update_{uuid.uuid4().hex}.ps1"
     pid = os.getpid()
     allow_restart = "$false" if no_restart else "$true"
     allow_wire = "$false" if no_wire else "$true"
@@ -709,7 +723,7 @@ def _launch_windows_self_update(
             "$rc = $LASTEXITCODE",
             "if ($rc -eq 0 -and $allowWire) {",
             "  Write-Host '[2/3] Refreshing wired agent skills (cthru wire)...'",
-            "  $cthruCmd = Get-Command cthru -ErrorAction SilentlyContinue",
+            "  $cthruCmd = Get-Command -CommandType Application cthru -ErrorAction SilentlyContinue",
             "  if ($cthruCmd) { & $cthruCmd.Source wire | Out-Null }",
             "}",
             "if ($allowRestart -and $wasTaskRunning) {",
@@ -739,7 +753,13 @@ def _launch_windows_self_update(
             "",
         ]
     )
-    script_path.write_text(script_text, encoding="utf-8")
+    fd = os.open(str(script_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(script_text)
+    except Exception:
+        script_path.unlink(missing_ok=True)
+        raise
     subprocess.Popen(
         [ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
         close_fds=True,

@@ -2,6 +2,16 @@
 
 All notable changes to **C-Thru Pane** are documented here.
 
+## v1.0.1 — 2026-12-20
+
+Security hardening release addressing all findings from the `v1.0.0` security sweep.
+
+### Security Fixes
+- **Fail-closed cross-origin & `about:blank` new-tab clicks:** `handleClickOpenedTabs` now enforces same-origin checks in both `Work Strict` and `Home Balanced` (never auto-opening/auto-attaching cross-origin or opaque-origin `_blank` / `window.open` tabs without user approval) and refuses to auto-attach delayed `about:blank` popups outside `Autonomous` mode.
+- **`file_upload` safety parity:** Wired `file_upload` into `SENSITIVE_TARGET_TOOLS`, `assertSafeTarget`, `INTERACTIVE_NAV_TOOLS`, `canAllowDomain` exclusions, and `file://` denial; added `mime_type` to approval summaries and strict base64 padding validation.
+- **`site_notes_set` policy & secret redaction:** Enforced browser Pause / `Read-Only` checks on agent `site_notes_set`, protected user-authored (`updated_by="user"`) notes from agent overwrite/deletion, and expanded `sanitize_site_note_text` (idempotently on write and load) to redact quoted/JSON/colon secrets, JWTs, AWS, GitHub, OpenAI/Anthropic, Slack tokens, and PEM private keys.
+- **Windows compatibility & updater hardening:** Antigravity (`agy`) now passes `--settings` via a private `0600` per-turn file in `runtime/` (compatible with Windows `.cmd`/`.bat` shims); Windows `cthru update` enforces printable-ASCII `--repo-url`, escapes Unicode single quotes, creates its temp `.ps1` exclusively in private `runtime/`, and resolves `cthru` via `Get-Command -CommandType Application`.
+
 ## v1.0.0 — 2026-12-18
 
 First stable `1.0` release.

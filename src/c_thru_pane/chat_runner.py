@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import os
+import secrets
 import shutil
 import signal
 import subprocess
@@ -338,6 +339,13 @@ def build_agent_argv(
         # Scoped session-only allow-rule for C-Thru MCP tools (mirrors Claude's --allowedTools);
         # headless `-p` mode auto-denies external MCP mutating tools without this, while C-Thru's
         # own extension policy still enforces browser approvals and Work Strict rules.
+        # Prefer a private JSON file path (mcp_config_path) so Windows .cmd/.bat shims never see
+        # shell metacharacters like `(` or `"` on argv.
+        settings_arg = (
+            str(mcp_config_path)
+            if mcp_config_path is not None
+            else '{"permissions":{"allow":["mcp(c-thru-pane/*)"]}}'
+        )
         argv = [
             binary,
             "-p",
@@ -345,7 +353,7 @@ def build_agent_argv(
             "--output-format",
             "stream-json",
             "--settings",
-            '{"permissions":{"allow":["mcp(c-thru-pane/*)"]}}',
+            settings_arg,
         ]
         if safe_model:
             argv.extend(["--model", safe_model])
@@ -1066,6 +1074,19 @@ class AgentChatRunner:
                 mcp_port=self.mcp_port,
                 mcp_token=turn.scoped_token,
             )
+        elif spec.adapter == "antigravity":
+            # Write scoped session-only MCP allow-rule to a private 0600 file in runtime/
+            # so Windows .cmd/.bat shims receive a clean file path without metacharacters.
+            runtime_dir = self.store.ensure_runtime_dir()
+            agy_cfg = runtime_dir / f"agy-settings-{secrets.token_hex(8)}.json"
+            fd = os.open(str(agy_cfg), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump({"permissions": {"allow": ["mcp(c-thru-pane/*)"]}}, fh)
+            except Exception:
+                agy_cfg.unlink(missing_ok=True)
+                raise
+            turn.mcp_cfg = agy_cfg
 
         argv = build_agent_argv(
             agent_id,

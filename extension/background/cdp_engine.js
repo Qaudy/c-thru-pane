@@ -3399,7 +3399,7 @@ export class CdpEngine {
     return { ok: true, ref: safeRef, ...result, ...outcome };
   }
 
-  async fileUpload(tabId, agentMeta, { ref, x, y, files } = {}) {
+  async fileUpload(tabId, agentMeta, { ref, x, y, files, allowSensitive = false, strict = false } = {}) {
     await this.ensureAttached(tabId);
     const existingDialog = this.getOpenDialog(tabId);
     if (existingDialog) {
@@ -3420,6 +3420,9 @@ export class CdpEngine {
         throw new Error("Provide valid numeric 'x' and 'y' viewport coordinates for file_upload.");
       }
       await this._assertCoordsInViewport(tabId, cx, cy);
+      if (!allowSensitive) {
+        await this.assertSafeTarget(tabId, { x: cx, y: cy }, strict);
+      }
     }
     if (!Array.isArray(files) || files.length === 0 || files.length > 10) {
       throw new Error("file_upload requires 1 to 10 file objects in 'files'.");
@@ -3449,7 +3452,7 @@ export class CdpEngine {
         throw new Error(`Missing 'content_base64' string for file ${JSON.stringify(name)}.`);
       }
       const cleanedB64 = item.content_base64.replace(/\s+/g, "");
-      if (cleanedB64.length % 4 === 1 || /[^A-Za-z0-9+/=]/.test(cleanedB64)) {
+      if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(cleanedB64)) {
         throw new Error(`Invalid base64 payload for file ${JSON.stringify(name)}.`);
       }
       const pad = cleanedB64.endsWith("==") ? 2 : cleanedB64.endsWith("=") ? 1 : 0;
@@ -3571,8 +3574,8 @@ export class CdpEngine {
           };
         }
 
-        // If caller passed a ref to an unsupported non-file <input> or <select>/<textarea>, fail clearly with available file inputs
-        if (hasRef && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA')) {
+        // If target is an unsupported non-file <input> or <select>/<textarea> (by ref or coords), fail clearly with available file inputs
+        if (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA') {
           const available = listFileInputs();
           const hint = available.length > 0
             ? ' Available <input type="file"> elements: ' + available.map((a) => a.ref + (a.accept ? ' (accept=' + a.accept + ')' : '')).join(', ')

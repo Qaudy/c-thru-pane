@@ -515,6 +515,14 @@ export function evaluateActionPolicy({
     };
   }
 
+  if (tool === "file_upload" && isFileUrl(currentUrl)) {
+    return {
+      decision: "deny",
+      reason: "file_upload is disabled on local file:// tabs.",
+      risk: "high",
+    };
+  }
+
   if (tool === "javascript_eval") {
     if (isFileUrl(currentUrl)) {
       return {
