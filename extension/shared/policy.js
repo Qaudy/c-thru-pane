@@ -101,6 +101,7 @@ const HIGH_RISK_NOTIFICATION_TOOLS = new Set([
   "javascript_eval",
   "type_text",
   "form_input",
+  "file_upload",
 ]);
 
 export function isHighRiskApprovalNotification(record) {

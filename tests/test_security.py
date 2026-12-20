@@ -863,11 +863,12 @@ def test_site_note_secret_redaction_and_user_note_protection(tmp_path: Path) -> 
     ):
         assert leaked not in sanitized
 
-    # User-authored notes cannot be silently overwritten or deleted by agents; paused / read_only blocks writes
+    # User-authored notes cannot be silently overwritten or deleted by any MCP agent (even slug 'user'); paused / read_only blocks writes
     store.set_site_note("app.example.com", "User curated workflow", updated_by="user")
     hub = BridgeHub(store)
-    with pytest.raises(HubError, match="user-authored"):
-        asyncio.run(hub.execute_mcp_tool("claude", "site_notes_set", {"domain": "app.example.com", "note": ""}))
+    for caller in ("claude", "user"):
+        with pytest.raises(HubError, match="user-authored"):
+            asyncio.run(hub.execute_mcp_tool(caller, "site_notes_set", {"domain": "app.example.com", "note": ""}))
 
     hub.devices["dev1"] = SimpleNamespace(
         device_id="dev1", label="Dev1", ws=None, paused=True, safety_mode="home_balanced"

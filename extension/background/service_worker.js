@@ -1830,6 +1830,16 @@ async function handleRpcRequest(msg, originSocket) {
       const result = await cdp.enqueueTab(tabId, async () => {
         const liveProbe = await preflight();
         checkProbe(liveProbe);
+        if (
+          policy.decision === "prompt" &&
+          SENSITIVE_TARGET_TOOLS.has(stepTool) &&
+          probe?.status === "known" &&
+          (liveProbe?.status !== "known" ||
+            (probe.label || "") !== (liveProbe?.label || "") ||
+            (probe.href || "") !== (liveProbe?.href || ""))
+        ) {
+          throw new Error("Aborted: target element changed after user approval. Please re-read the page and retry.");
+        }
         rpc.check();
         try {
           await markOverlayBusy(tabId, agentMeta, busyLabel);

@@ -2795,6 +2795,8 @@ startxref
     }).decision,
     "deny"
   );
+  // file_upload is high-risk for OS notifications (requires opening side panel, never 1-click Allow)
+  assert.equal(isHighRiskApprovalNotification({ tool: "file_upload", sensitive: false }), true);
   // file_upload validation: rejects host path traversal, file:// tabs, mid-string '=' base64, and both ref+x/y
   assert.equal(
     evaluateActionPolicy({

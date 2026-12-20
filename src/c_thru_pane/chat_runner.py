@@ -61,7 +61,7 @@ BINARY_NAMES: dict[str, str] = dict(ADAPTER_BINARIES)
 
 def uses_stdin_prompt(adapter: str) -> bool:
     """True when the CLI adapter reads the prompt from stdin rather than argv."""
-    return adapter.strip().lower() in ("claude", "codex", "hermes")
+    return adapter.strip().lower() in ("antigravity", "claude", "codex", "hermes")
 
 
 def _read_dotenv_key(env_path: Path, key: str) -> str | None:
@@ -337,10 +337,10 @@ def build_agent_argv(
 
     if eff_adapter == "antigravity":
         # Scoped session-only allow-rule for C-Thru MCP tools (mirrors Claude's --allowedTools);
-        # headless `-p` mode auto-denies external MCP mutating tools without this, while C-Thru's
+        # headless mode auto-denies external MCP mutating tools without this, while C-Thru's
         # own extension policy still enforces browser approvals and Work Strict rules.
-        # Prefer a private JSON file path (mcp_config_path) so Windows .cmd/.bat shims never see
-        # shell metacharacters like `(` or `"` on argv.
+        # Pass the prompt over stdin (`--input-format stream-json`) so it never appears in argv /
+        # `/proc/<pid>/cmdline` and never hits Windows command-line length limits.
         settings_arg = (
             str(mcp_config_path)
             if mcp_config_path is not None
@@ -348,8 +348,8 @@ def build_agent_argv(
         )
         argv = [
             binary,
-            "-p",
-            prompt,
+            "--input-format",
+            "stream-json",
             "--output-format",
             "stream-json",
             "--settings",
@@ -1136,7 +1136,12 @@ class AgentChatRunner:
             async with asyncio.timeout(self.idle_timeout) as idle:
                 if use_stdin and proc.stdin is not None:
                     try:
-                        proc.stdin.write(prompt.encode("utf-8"))
+                        stdin_payload = (
+                            json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+                            if spec.adapter == "antigravity"
+                            else prompt
+                        )
+                        proc.stdin.write(stdin_payload.encode("utf-8"))
                         await proc.stdin.drain()
                     except (BrokenPipeError, ConnectionResetError):
                         pass

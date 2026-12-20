@@ -881,7 +881,7 @@ class BridgeHub:
             if not allowed:
                 raise HubError(f"Blocked by Pi security policy: {reason}")
             existing = self.store.get_site_note(dom)
-            if existing and existing.get("updated_by") == "user" and clean_agent != "user":
+            if existing and existing.get("updated_by") == "user":
                 raise HubError(
                     f"Cannot overwrite or delete user-authored site note for '{dom}'. "
                     "Ask the user to edit it in Settings -> Site Notes."

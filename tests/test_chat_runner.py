@@ -34,15 +34,8 @@ def test_build_agent_argv_no_shell_or_flag_injection(tmp_path: Path):
     evil_prompt = "Hello $(touch /tmp/pwned); rm -rf / && `id`"
     mcp_cfg = tmp_path / "mcp.json"
 
-    # Antigravity currently passes the prompt as an argv list item (never a shell string)
-    agy_argv = build_agent_argv("antigravity", "/bin/antigravity", evil_prompt, mcp_config_path=mcp_cfg)
-    assert isinstance(agy_argv, list)
-    assert agy_argv[0] == "/bin/antigravity"
-    assert evil_prompt in agy_argv
-    assert uses_stdin_prompt("antigravity") is False
-
-    # Claude, Codex, and Hermes never put the prompt on argv; they read it from stdin
-    for agent in ("claude", "codex", "hermes"):
+    # All 4 adapters (Antigravity, Claude, Codex, Hermes) pass prompts via stdin, never argv
+    for agent in ("antigravity", "claude", "codex", "hermes"):
         argv = build_agent_argv(agent, f"/bin/{agent}", evil_prompt, mcp_config_path=mcp_cfg)
         assert isinstance(argv, list)
         assert argv[0] == f"/bin/{agent}"
