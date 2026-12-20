@@ -8,6 +8,7 @@ import {
   STREAM_TRUNCATED_SUFFIX,
   appendBoundedStreamText,
   buildApprovalNotificationOptions,
+  buildChatTurnNotificationOptions,
   checkUrlAllowed,
   compareSemver,
   evaluateActionPolicy,
@@ -193,6 +194,29 @@ for (const invalidMode of ["", "bogus", null, undefined, 42]) {
   const lowRiskOpts = buildApprovalNotificationOptions(lowRiskRecord);
   assert.deepEqual(lowRiskOpts.buttons, [{ title: "Allow" }, { title: "Deny" }]);
   assert.ok(lowRiskOpts.message.includes("click Next"));
+}
+
+// 3e2. Finished / failed chat turn notifications (panel closed)
+{
+  const done = buildChatTurnNotificationOptions({
+    agentName: "Claude",
+    event: "done",
+    text: "## Summary\n\nSix   threads;\n**two** still need you.",
+  });
+  assert.equal(done.title, "Claude finished");
+  assert.equal(done.message, "## Summary Six threads; **two** still need you.");
+  assert.equal(done.iconUrl, "icons/icon128.png");
+  assert.equal(done.buttons, undefined);
+  assert.equal(
+    buildChatTurnNotificationOptions({ agentName: "Codex", event: "done", text: "" }).message,
+    "Reply ready in C-Thru."
+  );
+  assert.ok(buildChatTurnNotificationOptions({ agentName: "A", event: "done", text: "x".repeat(900) }).message.length <= 240);
+  const failed = buildChatTurnNotificationOptions({ agentName: "Hermes", event: "error", error: "Hermes finished without a reply." });
+  assert.equal(failed.title, "Hermes hit an error");
+  assert.equal(failed.message, "Hermes finished without a reply.");
+  assert.equal(buildChatTurnNotificationOptions({ event: "error" }).message, "Unknown error");
+  assert.equal(buildChatTurnNotificationOptions({ event: "error" }).title, "Agent hit an error");
 }
 
 // 3f. v0.3.4 Streaming delta cap helper

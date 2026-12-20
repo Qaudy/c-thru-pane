@@ -17,6 +17,7 @@ import {
   ExtensionRateLimiter,
   appendBoundedStreamText,
   buildApprovalNotificationOptions,
+  buildChatTurnNotificationOptions,
   checkUrlAllowed,
   evaluateActionPolicy,
   formatConnectionDiagnostic,
@@ -218,6 +219,26 @@ function finishChatRequest(agentId) {
   for (const [tabId, entry] of activeOverlays) {
     if (entry.agentMeta?.id === agentId) clearOverlayState(tabId, { notify: "idle" });
   }
+}
+
+// Cancelled turns never get here: ui:chat_cancel drops the request before its final event arrives.
+async function notifyChatTurnEnded(agentId, ev) {
+  if (!chrome.notifications) return;
+  try {
+    const contexts = await chrome.runtime.getContexts?.({ contextTypes: ["TAB", "POPUP", "SIDE_PANEL"] });
+    if (contexts?.length) return; // the panel shows it already
+  } catch {
+    // Unknown UI state: notifying is the safer default.
+  }
+  const entry = getBgChatHistory(agentId).findLast((e) => e.requestId === ev.request_id);
+  const options = buildChatTurnNotificationOptions({
+    agentName: resolveAgentMeta(agentId)?.name || agentId,
+    event: ev.event,
+    text: entry?.text,
+    error: ev.error,
+  });
+  // The chat_ prefix makes a click open the side panel (see notifications.onClicked).
+  chrome.notifications.create(`chat_${ev.request_id || Date.now().toString(36)}`, options, () => void chrome.runtime.lastError);
 }
 
 function clearCachedChatHistory() {
@@ -1095,6 +1116,7 @@ async function connectToHub({ reconnect = false } = {}) {
       applyChatEventToHistory(msg, agentId);
       if (agentId && (msg.event === "done" || msg.event === "error")) {
         finishChatRequest(agentId);
+        notifyChatTurnEnded(agentId, msg).catch(() => {});
       }
       broadcastUi({ type: "ui:chat_event", event: msg });
     }

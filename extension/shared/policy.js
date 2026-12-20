@@ -133,6 +133,19 @@ export function buildApprovalNotificationOptions(record) {
   };
 }
 
+// Desktop notification for a side-panel chat turn that ended while the panel was closed.
+export function buildChatTurnNotificationOptions({ agentName, event, text, error } = {}) {
+  const name = agentName || "Agent";
+  const failed = event === "error";
+  const body = String((failed ? error : text) || "").replace(/\s+/g, " ").trim();
+  return {
+    type: "basic",
+    iconUrl: "icons/icon128.png",
+    title: failed ? `${name} hit an error` : `${name} finished`,
+    message: (body || (failed ? "Unknown error" : "Reply ready in C-Thru.")).slice(0, 240),
+  };
+}
+
 const SENSITIVE_HEADER_SUBSTRINGS = [
   "authorization",
   "cookie",
