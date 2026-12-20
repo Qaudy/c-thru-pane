@@ -1238,3 +1238,86 @@ async def test_claude_and_codex_deliver_large_multiline_prompt_via_stdin(tmp_pat
     deltas = "".join(ev.get("text", "") for ev in ws.sent if ev.get("event") == "delta")
     assert deltas.startswith("ok:")
 
+
+
+def _write_echo_claude(tmp_path: Path) -> Path:
+    """Mock claude CLI that replies with its stdin prompt and relevant env as one text message."""
+    script = tmp_path / "mock_claude_echo.py"
+    script.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+payload = json.dumps({{"stdin": sys.stdin.read(), "tool_search": os.environ.get("ENABLE_TOOL_SEARCH")}})
+print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": payload}}]}}}}), flush=True)
+print(json.dumps({{"type": "result", "result": payload}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+async def _run_echo_turn(tmp_path: Path, attached_tabs, snapshot_impl):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    script = _write_echo_claude(tmp_path)
+    store = ConfigStore(tmp_path / "cfg")
+    hub = BridgeHub(store, which_fn=lambda b: str(script) if b == "claude" else None)
+    calls: list[tuple] = []
+
+    async def fake_execute(agent_id, tool_name, arguments, *, default_device_id=None, locked_device_id=None):
+        calls.append((agent_id, tool_name, dict(arguments or {}), locked_device_id))
+        return await snapshot_impl()
+
+    hub.execute_mcp_tool = fake_execute  # type: ignore[method-assign]
+    runner = AgentChatRunner(store, hub=hub, mcp_port=8766)
+    ws = _FakeWS()
+    with patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=str(script)):
+        await asyncio.wait_for(
+            runner.handle_chat_send(
+                "home-vivaldi",
+                ws,  # type: ignore[arg-type]
+                {"request_id": "r_snap", "agent_id": "claude", "message": "Click Save", "attached_tabs": attached_tabs},
+            ),
+            timeout=10.0,
+        )
+    assert any(m.get("event") == "done" for m in ws.sent), ws.sent
+    deltas = "".join(m["text"] for m in ws.sent if m.get("event") == "delta")
+    return json.loads(deltas), calls
+
+
+async def test_claude_turn_starts_with_active_tab_snapshot_and_tool_search_off(tmp_path: Path):
+    """Speed: the active attached tab's read_page rides in the first prompt, and MCP tools load up front."""
+    tabs = [
+        {"tab_id": 7, "title": "Docs", "url": "https://docs.example/", "active": False, "blocked": False},
+        {"tab_id": 9, "title": "Settings", "url": "https://app.example/settings", "active": True, "blocked": False},
+    ]
+
+    async def snapshot():
+        return [{"type": "text", "text": "[BEGIN UNTRUSTED BROWSER DATA (read_page)]\n[e1] button \"Save\"\n[END UNTRUSTED BROWSER DATA nonce=x]"}]
+
+    info, calls = await _run_echo_turn(tmp_path, tabs, snapshot)
+    # Read through the normal MCP path (opt-in, pause and redaction checks), locked to this device, active tab only.
+    assert calls == [("claude", "read_page", {"tab_id": 9}, "home-vivaldi")]
+    prompt = info["stdin"]
+    assert '[e1] button "Save"' in prompt and "tab_id=9" in prompt
+    assert prompt.index('[e1] button "Save"') < prompt.index("User request:")
+    assert "start with tabs_context" not in prompt
+    assert info["tool_search"] == "false"
+
+
+async def test_claude_turn_without_snapshot_when_read_fails_or_no_usable_tab(tmp_path: Path):
+    async def failing():
+        raise RuntimeError("tab detached")
+
+    tabs = [{"tab_id": 9, "title": "Settings", "url": "https://app.example/", "active": True, "blocked": False}]
+    info, calls = await _run_echo_turn(tmp_path / "a", tabs, failing)
+    assert len(calls) == 1 and "Snapshot of tab_id" not in info["stdin"] and "Click Save" in info["stdin"]
+
+    async def never():
+        raise AssertionError("must not read blocked or blank tabs")
+
+    unusable = [
+        {"tab_id": 3, "title": "Bank", "url": "https://bank.example/", "active": True, "blocked": True},
+        {"tab_id": 4, "title": "New Tab", "url": "about:blank", "active": False, "blocked": False},
+    ]
+    info, calls = await _run_echo_turn(tmp_path / "b", unusable, never)
+    assert calls == [] and "Snapshot of tab_id" not in info["stdin"]

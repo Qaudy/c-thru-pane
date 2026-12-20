@@ -216,10 +216,11 @@ def build_prompt_with_context(
     lines = [
         f"[C-Thru Context: device_id={device_id}]",
         "You are chatting in the C-Thru browser side panel. Only call c-thru-pane browser MCP tools when the "
-        "user's request actually needs browser inspection or interaction — do NOT call tabs_context or open "
-        "tabs for casual chat or greetings. When you do need browser tools, start with tabs_context "
-        "(pass create_if_empty=true only if you need to open a tab and none are attached), prefer "
-        "read_page/find_elements over screenshots, and if an approval prompt times out, tell the user instead of retrying.",
+        "user's request actually needs browser inspection or interaction — not for casual chat or greetings. "
+        "Your attached tabs are listed below, so you don't need tabs_context to find them (call it only to "
+        "refresh, or with create_if_empty=true to open a tab when none are attached). Use batch for two or more "
+        "predictable steps, prefer read_page/find_elements over screenshots, and if an approval prompt times "
+        "out, tell the user instead of retrying.",
     ]
     valid_tabs = [t for t in (attached_tabs or []) if isinstance(t, dict)] if isinstance(attached_tabs, list) else []
     if valid_tabs:
@@ -253,6 +254,26 @@ def build_prompt_with_context(
     lines.append("User request:")
     lines.append(user_message)
     return "\n".join(lines)
+
+
+PAGE_SNAPSHOT_TIMEOUT = 2.5
+PAGE_SNAPSHOT_MAX_CHARS = 12_000
+
+
+def pick_snapshot_tab(attached_tabs: Any) -> int | None:
+    """The agent's active attached tab (else its first) that is neither blocked nor blank."""
+    if not isinstance(attached_tabs, list):
+        return None
+    usable = [
+        t for t in attached_tabs
+        if isinstance(t, dict)
+        and isinstance(t.get("tab_id"), int)
+        and not t.get("blocked")
+        and not str(t.get("url") or "").startswith(("about:", "chrome://newtab", "edge://newtab"))
+        and str(t.get("url") or "")
+    ]
+    usable.sort(key=lambda t: not t.get("active"))
+    return usable[0]["tab_id"] if usable else None
 
 
 def write_scoped_mcp_config(
@@ -926,6 +947,25 @@ class AgentChatRunner:
             json.dumps({"type": "chat_event", "request_id": request_id, "event": event, **fields})
         )
 
+    async def _page_snapshot(self, device_id: str, agent_id: str, tab_id: int) -> str:
+        """Framed read_page of one attached tab via the normal MCP path, or "" if it fails, is slow or is huge."""
+        assert self.hub is not None
+        try:
+            blocks = await asyncio.wait_for(
+                self.hub.execute_mcp_tool(agent_id, "read_page", {"tab_id": tab_id}, locked_device_id=device_id),
+                PAGE_SNAPSHOT_TIMEOUT,
+            )
+        except Exception as exc:  # the turn just starts without it
+            logger.debug("Page snapshot skipped for tab %s: %s", tab_id, exc)
+            return ""
+        text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+        if not text or len(text) > PAGE_SNAPSHOT_MAX_CHARS:  # never cut inside the untrusted-data frame
+            return ""
+        return (
+            f"Snapshot of tab_id={tab_id} (read_page, viewport) taken as this turn started. Its refs are valid: "
+            "act on them directly, and read the page again only after it changes.\n" + text
+        )
+
     async def handle_chat_send(
         self,
         device_id: str,
@@ -1064,6 +1104,13 @@ class AgentChatRunner:
                 return f"CLI for '{spec.id}' ({BINARY_NAMES[spec.adapter]}) was not found on the Pi."
 
         workspace = self.store.ensure_workspace(device_id, agent_id)
+        # Read the active tab while the CLI starts (~1s), so the model can act on refs in its first step
+        # instead of spending round-trips discovering the page.
+        snapshot_task: asyncio.Task[str] | None = None
+        if spec.adapter == "claude" and self.hub is not None:
+            snapshot_tab = pick_snapshot_tab(payload.get("attached_tabs"))
+            if snapshot_tab is not None:
+                snapshot_task = asyncio.create_task(self._page_snapshot(device_id, agent_id, snapshot_tab))
         if spec.adapter == "claude":
             if self.hub is not None:
                 turn.scoped_token = self.hub.issue_scoped_token(agent_id, device_id)
@@ -1113,6 +1160,9 @@ class AgentChatRunner:
             turn.scoped_token = self.hub.issue_scoped_token(agent_id, device_id)
         if turn.scoped_token:
             env["CTHRU_SCOPED_TOKEN"] = turn.scoped_token
+        if spec.adapter == "claude":
+            # Load C-Thru's MCP tools up front: deferred tool search costs a model round-trip every turn.
+            env.setdefault("ENABLE_TOOL_SEARCH", "false")
 
         spawn_kwargs = _windows_spawn_kwargs()
 
@@ -1136,6 +1186,10 @@ class AgentChatRunner:
         assistant_tools: list[str] = []
         try:
             async with asyncio.timeout(self.idle_timeout) as idle:
+                if snapshot_task is not None:
+                    snapshot = await snapshot_task
+                    if snapshot:
+                        prompt = prompt.replace("\nUser request:\n", f"\n{snapshot}\n\nUser request:\n", 1)
                 if use_stdin and proc.stdin is not None:
                     try:
                         stdin_payload = (
