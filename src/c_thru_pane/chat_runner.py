@@ -324,6 +324,8 @@ def build_agent_argv(
             "--output-format",
             "stream-json",
             "--verbose",
+            # Token-level stream_event deltas; without it the panel waits for each whole message.
+            "--include-partial-messages",
             "--allowedTools",
             "mcp__c-thru-pane__*",
         ]
