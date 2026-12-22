@@ -499,3 +499,18 @@ def test_corrupt_config_prints_error_instead_of_crashing(
     err = capsys.readouterr().err
     assert "failed to load C-Thru config" in err
     assert str(tmp_path / "state.json") in err
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="systemd only")
+@pytest.mark.parametrize(("cap", "warns"), [("180M", True), ("2G", False), ("4096M", False)])
+def test_doctor_warns_about_low_memory_cap(cap, warns, tmp_path, capsys, monkeypatch) -> None:
+    monkeypatch.setenv("CTHRU_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    unit = tmp_path / ".config/systemd/user/c-thru-pane.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text(f"[Service]\nMemoryMax={cap}\n")
+    ports = ["--ws-port", str(_pick_free_port()), "--mcp-port", str(_pick_free_port())]
+    cli.main(["doctor", *ports, "--hermes-api-url", f"http://127.0.0.1:{_pick_free_port()}", "--json"])
+    names = {c["name"] for c in json.loads(capsys.readouterr().out)["checks"]}
+    assert ("systemd_memory" in names) is warns

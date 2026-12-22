@@ -2,6 +2,12 @@
 
 All notable changes to **C-Thru Pane** are documented here.
 
+## Unreleased
+
+### Fixed
+- The whole Hub froze for several seconds while listing Antigravity's models (on browser connect and `cthru status`). The list now loads in the background.
+- `cthru doctor` warns when an older service file caps the Hub at 180 MB, which slowed side-panel agents down. New installs already use 2 GB.
+
 ## v1.0.3 — 2026-12-22
 
 ### Added

@@ -278,6 +278,7 @@ def build_ws_gateway_app(
                 if conn.record.allow_chat
                 else {}
             )
+            agents = await asyncio.to_thread(hub.list_agents)
             await ws.send_str(
                 json.dumps(
                     {
@@ -288,7 +289,7 @@ def build_ws_gateway_app(
                         "allow_mcp": conn.record.allow_mcp,
                         "protocol_version": PROTOCOL_VERSION,
                         "hub_version": __version__,
-                        "agents": hub.list_agents(),
+                        "agents": agents,
                         "chat_history_scope": chat_scope,
                         "chat_history": chat_history,
                         "site_notes": store.list_site_notes(),

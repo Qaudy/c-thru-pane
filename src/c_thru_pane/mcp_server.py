@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from collections import OrderedDict
@@ -414,6 +415,7 @@ def build_mcp_app(
         denied = _guard_admin_auth(request)
         if denied is not None:
             return denied
+        await asyncio.to_thread(hub.list_agents)  # fill the model cache without freezing the Hub
         return web.json_response(hub.status_snapshot())
 
     async def handle_internal_revoke(request: web.Request) -> web.Response:

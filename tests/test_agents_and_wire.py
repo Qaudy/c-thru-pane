@@ -591,3 +591,34 @@ def test_install_agent_skills_writes_and_deduplicates_hermes_profiles(tmp_path: 
     # Re-running is idempotent
     again = install_agent_skills(wired, dry_run=False, home_dir=home)
     assert all(r.status == "unchanged" for r in again)
+
+
+def test_model_list_is_served_stale_while_refreshing(monkeypatch) -> None:
+    import threading
+    from types import SimpleNamespace
+    from c_thru_pane import agents
+
+    release, calls = threading.Event(), []
+
+    def fake_run(*_args, **_kwargs):
+        calls.append(1)
+        if len(calls) > 1:
+            release.wait(5)
+        return SimpleNamespace(returncode=0, stdout=f"m{len(calls)}\tModel {len(calls)}\n")
+
+    monkeypatch.setattr(agents, "_model_cache", {})
+    monkeypatch.setattr(agents, "_models_refreshing", set())
+    monkeypatch.setattr(agents.subprocess, "run", fake_run)
+    spec = agents.AgentSpec("antigravity", "A", "antigravity", "", "", "", binary="agy")
+
+    def ids():
+        return [m["id"] for m in agents.discover_agent_models(spec)[1]]
+
+    assert ids() == ["m1"]
+    monkeypatch.setattr(agents, "_MODEL_CACHE_TTL_S", 0.0)
+    assert ids() == ["m1"] and ids() == ["m1"]  # answers at once although the refresh is stuck
+    refresher = next(t for t in threading.enumerate() if t._target is agents._refresh_agent_models)
+    monkeypatch.setattr(agents, "_MODEL_CACHE_TTL_S", 300.0)
+    release.set()
+    refresher.join(5)
+    assert len(calls) == 2 and ids() == ["m2"]

@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import signal
 import socket
@@ -96,6 +97,9 @@ async def _run_servers(
         await mcp_runner.cleanup()
         raise
 
+    # Fill the model-list cache now, so the first browser to connect does not wait for it.
+    warm_models = asyncio.create_task(asyncio.to_thread(hub.list_agents))
+
     print("C-Thru Pane Hub running:")
     print(f"  Extension WS Gateway (expose via tailscale serve): ws://127.0.0.1:{ws_port}/ws")
     print(f"  Local Agent MCP Server (strictly localhost-only):  http://127.0.0.1:{mcp_port}/mcp")
@@ -117,6 +121,7 @@ async def _run_servers(
     try:
         await stop_event.wait()
     finally:
+        warm_models.cancel()
         await ws_runner.cleanup()
         await mcp_runner.cleanup()
 
@@ -994,6 +999,15 @@ def _cmd_doctor(store: ConfigStore, args: argparse.Namespace) -> int:
     if sys.platform.startswith("linux"):
         unit_path = Path.home() / ".config" / "systemd" / "user" / "c-thru-pane.service"
         if unit_path.exists():
+            cap = re.search(r"^MemoryMax=(\d+)M\s*$", unit_path.read_text(encoding="utf-8", errors="replace"), re.M)
+            if cap and int(cap[1]) < 1024:
+                add_check(
+                    "systemd_memory",
+                    "WARN",
+                    f"{unit_path} caps the Hub and its chat agents at {cap[1]} MB, which slows chats down. Set "
+                    "MemoryMax=2G in it, then run: systemctl --user daemon-reload && "
+                    "systemctl --user restart c-thru-pane.service",
+                )
             if _check_systemd_linger():
                 add_check("systemd_user", "PASS", f"{unit_path} installed and loginctl linger is enabled.")
             else:

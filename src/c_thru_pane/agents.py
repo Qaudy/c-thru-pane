@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import tomllib
 from dataclasses import dataclass, field, replace
@@ -95,6 +96,7 @@ class AgentSpec:
 
 
 _MODEL_CACHE_TTL_S = 300.0
+_models_refreshing: set[tuple[str, str]] = set()
 _model_cache: dict[tuple[str, str], tuple[float, str | None, list[dict[str, str]]]] = {}
 
 
@@ -131,15 +133,29 @@ def _read_hermes_profile_model(profile: str | None) -> tuple[str | None, str | N
     return default_model, provider
 
 
-def discover_agent_models(spec: AgentSpec) -> tuple[str | None, list[dict[str, str]]]:
-    """Discover real available models & configured default for an agent (cached 5 min)."""
+def _refresh_agent_models(spec: AgentSpec, cache_key: tuple[str, str]) -> None:
+    try:
+        discover_agent_models(spec, refresh=True)
+    finally:
+        _models_refreshing.discard(cache_key)
+
+
+def discover_agent_models(spec: AgentSpec, *, refresh: bool = False) -> tuple[str | None, list[dict[str, str]]]:
+    """Discover real available models & configured default for an agent.
+
+    Cached 5 min; after that the old list is returned at once while a thread refreshes it. The first call can
+    take seconds (`agy models` is a subprocess), so run it off the event loop.
+    """
     adapter = (spec.adapter or "").strip().lower()
     if adapter not in CHAT_ADAPTERS:
         return None, []
     cache_key = (adapter, spec.profile or "")
     now = time.monotonic()
     cached = _model_cache.get(cache_key)
-    if cached and now - cached[0] < _MODEL_CACHE_TTL_S:
+    if cached and not refresh:
+        if now - cached[0] >= _MODEL_CACHE_TTL_S and cache_key not in _models_refreshing:
+            _models_refreshing.add(cache_key)
+            threading.Thread(target=_refresh_agent_models, args=(spec, cache_key), daemon=True).start()
         return cached[1], cached[2]
 
     default_model: str | None = None
