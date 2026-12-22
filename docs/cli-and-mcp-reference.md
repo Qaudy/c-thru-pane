@@ -42,7 +42,7 @@ Global flag: `-v` / `--verbose` enables debug logging.
 - `admin.token` / `mcp.token` / `agent_tokens/<agent>.token` — local auth credentials
 - `agents.json` — optional custom agents, display names, and Hermes overrides
 - `chats/` — persisted side-panel transcripts (`devices/<device>/`, `shared/`, `sessions/`)
-- `site_notes.json` — hub-persisted per-domain operational notes (secret-redacted, editable in **Settings → Site Notes**)
+- `site_notes.json` — per-site `your_note` plus up to 8 dated `agent_tips` (secret-redacted, managed in **Settings → Site Notes**); sites unused for 90 days move to `site_notes.archive.json` unless you wrote a note there
 - `workspaces/<device>/<agent>/` — isolated CLI working directories
 - `companion.json` — saved `cthru companion` settings (browser machine)
 
@@ -56,7 +56,7 @@ Global flag: `-v` / `--verbose` enables debug logging.
 | **Tabs** | `tabs_context` *(supports `create_if_empty=true`)*, `tabs_create`, `tabs_close` |
 | **Reading & Vision** | `read_page` *(open Shadow DOM, `include_iframes` with `f1_e1` refs, inline `<select>` options, `ref` drill-down, `viewport_only`)*, `get_page_text` *(supports PDFs via bundled PDF.js)*, `find_elements`, `screenshot`, `zoom_screenshot` *(overlay-free, fail-closed redaction, auto-scaled to 1568px)* |
 | **Interaction & Batching** | `click` *(background new-tab handling + `opened_tabs`)*, `hover`, `drag`, `type_text`, `press_key`, `scroll`, `form_input`, `file_upload` *(bytes-only inputs & dropzones, `accept` validation, 2.5 MiB cap, always prompts in Strict/Balanced)*, `navigate`, `wait` *(elapsed-time credit + DOM/network quiet settling)*, `handle_dialog` *(`alert` / `confirm` / `prompt` / `beforeunload`)*, `batch` *(1–15 sequential steps with per-step safety checks)* |
-| **Site Notes** | `site_notes_get`, `site_notes_set` *(hub-persisted per-domain notes with automatic secret redaction; pass empty `note` to delete)* |
+| **Site Notes** | `site_notes_get`, `site_notes_set` *(short per-site tips with automatic secret redaction; `site_notes_get` without a domain lists site names only; `site_notes_set` takes `replaces` to fix or delete a tip and only works for sites in the agent's attached tabs)* |
 | **Diagnostics & Scripting** | `read_console_messages`, `read_network_requests` *(scoped to `current_page_only=true` by default, filters extension noise, labels redirects, returns `{total, returned, failed}` summary, supports `resource_types` & `failed_only`)*, `javascript_eval` *(opt-in; disabled in Work Strict)* |
 
 ---

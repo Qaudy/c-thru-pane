@@ -156,6 +156,48 @@ def test_prompt_with_context_frames_untrusted_tabs_and_element():
     assert "Explain this button" in prompt
 
 
+async def test_chat_gets_only_active_site_tips_once_per_session(tmp_path):
+    store = ConfigStore(tmp_path / "cfg")
+    store.set_site_tip("stripe.com", "Invoices are under Billing", by="codex")
+    store.set_site_tip("other.com", "Unrelated tip", by="codex")
+    seen = tmp_path / "prompts"
+    script = tmp_path / "agent"
+    script.write_text(
+        f"""#!{sys.executable}
+import json, sys
+with open({str(seen)!r}, "a") as fh:
+    fh.write(json.dumps(sys.stdin.read()) + "\\n")
+print(json.dumps({{"type": "result", "session_id": "s1", "result": "ok"}}))
+"""
+    )
+    script.chmod(0o755)
+    runner = AgentChatRunner(store)
+    tabs = [
+        {"tab_id": 1, "url": "https://other.com/", "active": False},
+        {"tab_id": 2, "url": "https://www.stripe.com/x", "active": True},
+    ]
+
+    async def send(message, attached):
+        await runner.handle_chat_send("work", _FakeWS(), {
+            "request_id": message, "agent_id": "claude", "message": message, "attached_tabs": attached,
+        })
+
+    with patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=str(script)):
+        await send("first", tabs)
+        await send("again", tabs)
+        store.set_site_tip("stripe.com", "Save needs a date", by="claude")
+        await send("changed", tabs)
+        await send("no tab", [])
+        await send("new site", [{"tab_id": 3, "url": "https://new.com/", "active": True}])
+    first, again, changed, no_tab, new_site = [json.loads(line) for line in seen.read_text().splitlines()]
+    assert "Invoices are under Billing" in first and "source=site_notes" in first
+    assert "Unrelated tip" not in first
+    assert "Invoices are under Billing" not in again
+    assert "Save needs a date" in changed
+    assert "tips" not in no_tab
+    assert "No saved tips for new.com yet." in new_site
+
+
 def test_parse_stream_line_variants():
     c = parse_stream_line(
         "claude",

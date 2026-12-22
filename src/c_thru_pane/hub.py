@@ -10,6 +10,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from aiohttp import web
 
@@ -44,6 +45,13 @@ class HubError(RuntimeError):
     def __init__(self, message: str, *, browser_detail: str | None = None):
         super().__init__(message)
         self.browser_detail = browser_detail
+
+
+TIP_REMINDER_ACTIONS = 10
+TIP_REMINDER = (
+    "C-Thru: you have done a lot on this site. If you learned something non-obvious about how it works that is not "
+    "saved yet, save one short tip with site_notes_set before you finish. If not, carry on."
+)
 
 
 @dataclass
@@ -130,6 +138,8 @@ class BridgeHub:
         self._online_waiters: dict[str, set[asyncio.Event]] = {}
         self._last_wake: dict[str, float] = {}
         self.devices: dict[str, ConnectedDevice] = {}
+        # (agent, site) -> browser actions since that agent last saved a tip or was reminded to
+        self._actions_since_tip: dict[tuple[str, str], int] = {}
         self._active_sockets: dict[str, set[web.WebSocketResponse]] = {}
         self._device_locks: dict[str, asyncio.Lock] = {}
         self._pending_rpcs: dict[str, tuple[web.WebSocketResponse, asyncio.Future[dict[str, Any]]]] = {}
@@ -829,29 +839,12 @@ class BridgeHub:
                     dom = self.store.normalize_site_domain(str(raw_domain))
                 except ValueError as exc:
                     raise HubError(str(exc)) from exc
-                entry = self.store.get_site_note(dom)
+                entry = self.store.use_site_note(dom)
                 payload = {"domain": dom, "note": entry}
             else:
-                notes = self.store.list_site_notes()
-                # Enforce structured budget so listing many notes never truncates JSON mid-document
-                max_list_chars = 65_000
-                included: dict[str, Any] = {}
-                used = 128
-                truncated = False
-                for dom in sorted(notes.keys()):
-                    entry = notes[dom]
-                    entry_len = len(json.dumps({dom: entry}, ensure_ascii=False)) + 8
-                    if used + entry_len > max_list_chars and included:
-                        truncated = True
-                        break
-                    included[dom] = entry
-                    used += entry_len
-                payload = {
-                    "count": len(notes),
-                    "returned": len(included),
-                    **({"truncated": True} if truncated else {}),
-                    "notes": included,
-                }
+                # Names only: agents then ask for the one site they need.
+                sites = sorted(self.store.list_site_notes())
+                payload = {"count": len(sites), "sites": sites}
             body = frame_untrusted_browser_data(
                 "site_notes",
                 json.dumps(payload, indent=2, ensure_ascii=False),
@@ -880,27 +873,29 @@ class BridgeHub:
             )
             if not allowed:
                 raise HubError(f"Blocked by Pi security policy: {reason}")
-            existing = self.store.get_site_note(dom)
-            if existing and existing.get("updated_by") == "user":
-                raise HubError(
-                    f"Cannot overwrite or delete user-authored site note for '{dom}'. "
-                    "Ask the user to edit it in Settings -> Site Notes."
-                )
+            # Saved tips are handed to later chats about that site, so one page must not be able to
+            # talk an agent into planting a tip about another site.
+            tab_hosts = [
+                urlparse(str(tab.get("url") or "")).hostname or ""
+                for conn in check_conns
+                for tab in conn.attached_tabs.get(clean_agent, [])
+            ]
+            if not any(host == dom or host.endswith(f".{dom}") for host in tab_hosts):
+                raise HubError(f"You can only save tips for a site open in one of your attached tabs ('{dom}' is not).")
             try:
-                saved = self.store.set_site_note(
-                    dom,
-                    str(args.get("note") or ""),
-                    updated_by=clean_agent,
+                saved = self.store.set_site_tip(
+                    dom, str(args.get("note") or ""), by=clean_agent, replaces=args.get("replaces")
                 )
             except ValueError as exc:
                 raise HubError(str(exc)) from exc
+            for key in [k for k in self._actions_since_tip if k[0] == clean_agent]:
+                del self._actions_since_tip[key]
             await self.broadcast_site_notes()
-            self._audit("site_notes_set", agent_id=clean_agent, domain=dom, deleted=saved is None)
+            self._audit("site_notes_set", agent_id=clean_agent, domain=dom)
             payload = {
                 "ok": True,
                 "domain": dom,
-                "deleted": saved is None,
-                **({"entry": saved} if saved is not None else {}),
+                "agent_tips": {i: t["tip"] for i, t in enumerate(saved["agent_tips"], 1)},
             }
             body = frame_untrusted_browser_data(
                 "site_notes",
@@ -1025,7 +1020,7 @@ class BridgeHub:
             or (tool_name == "tabs_context" and bool(args.get("create_if_empty")))
         )
         timeout = 120.0 if needs_approval_budget else 35.0
-        _, result = await self.call_device(
+        conn, result = await self.call_device(
             device_id,
             agent_id=clean_agent,
             tool=tool_name,
@@ -1084,9 +1079,32 @@ class BridgeHub:
                 body = frame_untrusted_browser_data(
                     tool_name, json.dumps(result, indent=2, ensure_ascii=False), url=page_url
                 )
-            return [{"type": "text", "text": body}]
+            content = [{"type": "text", "text": body}]
+            if tool_name in MUTATING_TOOLS and self._tip_reminder_due(clean_agent, conn, args, result):
+                content.append({"type": "text", "text": TIP_REMINDER})
+            return content
 
         return [{"type": "text", "text": json.dumps(result, indent=2, ensure_ascii=False)}]
+
+    def _tip_reminder_due(
+        self, agent: str, conn: ConnectedDevice, args: dict[str, Any], result: dict[str, Any]
+    ) -> bool:
+        """Count an agent's actions on the tab's site; True once enough passed without saving a tip."""
+        tabs = conn.attached_tabs.get(agent, [])
+        url = next((t.get("url") for t in tabs if t.get("tab_id") == args.get("tab_id")), None)
+        try:
+            key = (agent, self.store.normalize_site_domain(str(url or "")))
+        except ValueError:  # blank tab, or not a website
+            return False
+        done = 1
+        if "steps" in args:  # batch: waits and reads are not actions
+            done = sum(step.get("tool") in MUTATING_TOOLS for step in args["steps"][: result.get("completed_steps") or 0])
+        count = self._actions_since_tip.get(key, 0) + done
+        if count < TIP_REMINDER_ACTIONS:
+            self._actions_since_tip[key] = count
+            return False
+        self._actions_since_tip.pop(key, None)
+        return True
 
     async def broadcast_site_notes(self) -> None:
         """Push updated site_notes.json to all connected browser extensions."""

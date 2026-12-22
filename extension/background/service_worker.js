@@ -2971,6 +2971,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
 
+      case "ui:site_notes_tip_delete": {
+        const ack = await sendSiteNotesRequest({
+          type: "site_notes_tip_delete",
+          domain: String(msg.domain || ""),
+          tip: String(msg.tip || ""),
+        });
+        sendResponse(ack);
+        return;
+      }
+
       case "ui:site_notes_delete": {
         const domain = typeof msg.domain === "string" ? msg.domain.trim() : "";
         if (!domain) {

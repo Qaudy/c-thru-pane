@@ -5,13 +5,13 @@ from __future__ import annotations
 import hmac
 import json
 import logging
-import math
 import os
 import re
 import shutil
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -902,6 +902,9 @@ class ConfigStore:
 
     MAX_SITE_NOTES = 200
     MAX_SITE_NOTE_CHARS = 1500
+    MAX_SITE_TIPS = 8
+    MAX_SITE_TIP_CHARS = 200
+    SITE_ARCHIVE_AFTER_DAYS = 90
 
     @property
     def site_notes_path(self) -> Path:
@@ -933,7 +936,9 @@ class ConfigStore:
             raise ValueError(f"Invalid domain name '{host}'.")
         if "." not in host and host != "localhost":
             raise ValueError(f"Domain '{host}' must be a valid hostname (e.g. example.com).")
-        return host
+        # example.com and www.example.com share one entry
+        bare = host.removeprefix("www.")
+        return bare if "." in bare else host
 
     @classmethod
     def sanitize_site_note_text(cls, raw: str) -> str:
@@ -966,42 +971,74 @@ class ConfigStore:
         )
         return cleaned[: cls.MAX_SITE_NOTE_CHARS]
 
-    def _load_site_notes_unlocked(self) -> dict[str, dict[str, Any]]:
+    @classmethod
+    def _clean_site_entry(cls, raw: dict[str, Any]) -> dict[str, Any]:
+        """Normalize one stored entry to {"your_note": str, "agent_tips": [{tip, by, date}], "last_used": date}."""
+
+        def text(value: Any) -> str:
+            return cls.sanitize_site_note_text(value) if isinstance(value, str) else ""
+
+        your_note = text(raw.get("your_note"))
+        raw_tips = raw.get("agent_tips")
+        tips = [t for t in raw_tips if isinstance(t, dict)] if isinstance(raw_tips, list) else []
+        if "note" in raw:  # version 1: one blob, owned by whoever wrote it last
+            author = str(raw.get("updated_by") or "user")
+            if author == "user":
+                your_note = your_note or text(raw["note"])
+            else:
+                try:
+                    day = date.fromtimestamp(float(raw.get("updated_at") or 0)).isoformat()
+                except (TypeError, ValueError, OverflowError, OSError):
+                    day = ""
+                tips = [{"tip": raw["note"], "by": author, "date": day}, *tips]
+        try:
+            last_used = date.fromisoformat(raw.get("last_used")).isoformat()
+        except (TypeError, ValueError):
+            last_used = date.today().isoformat()
+        return {
+            "last_used": last_used,
+            "your_note": your_note,
+            "agent_tips": [
+                {"tip": tip, "by": str(t.get("by") or "agent")[:32], "date": str(t.get("date") or "")[:10]}
+                for t in tips
+                if (tip := text(t.get("tip")))
+            ][: cls.MAX_SITE_TIPS],
+        }
+
+    def _load_site_notes_unlocked(self, *, for_write: bool = False) -> dict[str, dict[str, Any]]:
         path = self.site_notes_path
         if not path.is_file() or path.is_symlink():
             return {}
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            if not isinstance(raw, dict) or not isinstance(raw.get("notes"), dict):
+                raise ValueError("unexpected structure")
+        except OSError as exc:
+            if for_write:
+                raise ValueError(f"Could not read {path.name}; not overwriting it.") from exc
             return {}
-        notes_raw = raw.get("notes") if isinstance(raw, dict) else None
-        if not isinstance(notes_raw, dict):
+        except ValueError as exc:
+            logger.warning("Site notes file %s is damaged (%s)", path, exc)
+            if for_write:  # keep the damaged file for recovery instead of overwriting it
+                path.replace(path.with_name(f"site_notes.damaged-{time.time_ns()}.json"))
             return {}
         out: dict[str, dict[str, Any]] = {}
-        for k, v in notes_raw.items():
-            if not isinstance(k, str) or not isinstance(v, dict):
+        for k, v in raw["notes"].items():
+            if not isinstance(v, dict):
                 continue
             try:
                 dom = self.normalize_site_domain(k)
             except ValueError:
                 continue
-            note_text = v.get("note")
-            if not isinstance(note_text, str) or not note_text.strip():
-                continue
-            try:
-                updated_at = float(v.get("updated_at") or 0.0)
-                if not math.isfinite(updated_at):
-                    updated_at = 0.0
-            except (TypeError, ValueError, OverflowError):
-                updated_at = 0.0
-            sanitized = self.sanitize_site_note_text(note_text)
-            if not sanitized:
-                continue
-            out[dom] = {
-                "note": sanitized,
-                "updated_at": updated_at,
-                "updated_by": str(v.get("updated_by") or "user")[:32],
-            }
+            entry = self._clean_site_entry(v)
+            if prev := out.get(dom):  # version 1 could hold both example.com and www.example.com
+                entry = {
+                    "last_used": max(prev["last_used"], entry["last_used"]),
+                    "your_note": "\n".join(filter(None, (prev["your_note"], entry["your_note"])))[: self.MAX_SITE_NOTE_CHARS],
+                    "agent_tips": (prev["agent_tips"] + entry["agent_tips"])[: self.MAX_SITE_TIPS],
+                }
+            if entry["your_note"] or entry["agent_tips"]:
+                out[dom] = entry
         return out
 
     def list_site_notes(self) -> dict[str, dict[str, Any]]:
@@ -1009,40 +1046,95 @@ class ConfigStore:
             return self._load_site_notes_unlocked()
 
     def get_site_note(self, domain: str) -> dict[str, Any] | None:
-        dom = self.normalize_site_domain(domain)
-        with self._locked(exclusive=False):
-            notes = self._load_site_notes_unlocked()
-            return notes.get(dom)
+        return self.list_site_notes().get(self.normalize_site_domain(domain))
 
-    def set_site_note(self, domain: str, note: str, *, updated_by: str = "user") -> dict[str, Any] | None:
+    def use_site_note(self, domain: str) -> dict[str, Any] | None:
+        """get_site_note for an agent: also records the day, so sites still in use are never archived."""
+        entry = self.get_site_note(domain)
+        if entry and entry["last_used"] != date.today().isoformat():
+            try:
+                with self._edit_site_entry(domain):
+                    pass
+            except (OSError, ValueError):
+                logger.warning("Could not record site note use", exc_info=True)
+        return entry
+
+    def _archive_unused_sites(self, notes: dict[str, dict[str, Any]]) -> None:
+        """Move sites no agent has used lately into site_notes.archive.json. Entries with a user note stay."""
+        cutoff = (date.today() - timedelta(days=self.SITE_ARCHIVE_AFTER_DAYS)).isoformat()
+        unused = {dom: e for dom, e in notes.items() if not e["your_note"] and e["last_used"] < cutoff}
+        if not unused:
+            return
+        path = self.config_dir / "site_notes.archive.json"
+        try:
+            archived = json.loads(path.read_text(encoding="utf-8"))["notes"] if path.exists() else {}
+            _write_private_json(path, {"version": 2, "notes": {**archived, **unused}})
+        except (OSError, ValueError, KeyError, TypeError):
+            logger.warning("Could not archive unused site notes; keeping them", exc_info=True)
+            return
+        for dom in unused:
+            del notes[dom]
+
+    @contextmanager
+    def _edit_site_entry(self, domain: str) -> Iterator[dict[str, Any]]:
+        """Yield one site's entry for in-place edits, then save; an emptied entry is removed."""
         dom = self.normalize_site_domain(domain)
-        clean_note = self.sanitize_site_note_text(note)
-        actor = re.sub(r"[^a-zA-Z0-9._-]", "", str(updated_by or "user"))[:32] or "user"
         with self._locked(exclusive=True):
             _ensure_private_dir(self.config_dir)
-            notes = self._load_site_notes_unlocked()
-            if not clean_note:
-                if dom in notes:
-                    notes.pop(dom, None)
-                    _write_private_json(self.site_notes_path, {"version": 1, "notes": notes})
-                return None
-            if dom not in notes and len(notes) >= self.MAX_SITE_NOTES:
+            notes = self._load_site_notes_unlocked(for_write=True)
+            entry = notes.get(dom) or {"your_note": "", "agent_tips": []}
+            yield entry
+            entry["last_used"] = date.today().isoformat()
+            if dom in notes:
+                notes[dom] = entry
+            self._archive_unused_sites(notes)
+            if not entry["your_note"] and not entry["agent_tips"]:
+                if notes.pop(dom, None) is None:
+                    return
+            elif dom not in notes and len(notes) >= self.MAX_SITE_NOTES:
                 raise ValueError(f"Site notes limit reached ({self.MAX_SITE_NOTES} domains). Delete an old note first.")
-            entry = {
-                "note": clean_note,
-                "updated_at": time.time(),
-                "updated_by": actor,
-            }
-            notes[dom] = entry
-            _write_private_json(self.site_notes_path, {"version": 1, "notes": notes})
-            return entry
+            else:
+                notes[dom] = entry
+            _write_private_json(self.site_notes_path, {"version": 2, "notes": notes})
+
+    def set_site_note(self, domain: str, note: str) -> dict[str, Any]:
+        """Set or clear ('') the user's own note. Agent tips are left alone."""
+        with self._edit_site_entry(domain) as entry:
+            entry["your_note"] = self.sanitize_site_note_text(note)
+        return entry
+
+    def set_site_tip(self, domain: str, tip: str, *, by: str, replaces: int | None = None) -> dict[str, Any]:
+        """Add an agent tip, or replace / delete ('') tip number ``replaces`` (1-based)."""
+        clean = self.sanitize_site_note_text(tip)
+        if len(clean) > self.MAX_SITE_TIP_CHARS:
+            raise ValueError(f"Tip is too long ({len(clean)} chars, max {self.MAX_SITE_TIP_CHARS}). Save one short tip at a time.")
+        with self._edit_site_entry(domain) as entry:
+            tips = entry["agent_tips"]
+            if replaces is not None and not 1 <= replaces <= len(tips):
+                raise ValueError(f"There is no tip {replaces} (this site has {len(tips)}).")
+            if not clean:
+                if replaces is None:
+                    raise ValueError("Pass 'replaces' with the number of the tip to delete.")
+                del tips[replaces - 1]
+                return entry
+            new = {"tip": clean, "by": normalize_agent_id(by), "date": date.today().isoformat()}
+            if replaces is not None:
+                tips[replaces - 1] = new
+            elif all(t["tip"] != clean for t in tips):
+                if len(tips) >= self.MAX_SITE_TIPS:
+                    listing = "; ".join(f"{i}. {t['tip'][:60]}" for i, t in enumerate(tips, 1))
+                    raise ValueError(f"This site already has {len(tips)} tips. Pass 'replaces' to swap out the least useful: {listing}")
+                tips.append(new)
+        return entry
+
+    def delete_site_tip(self, domain: str, tip: str) -> None:
+        """Delete a tip by its exact text (the user's side-panel action; safe if numbers shifted)."""
+        with self._edit_site_entry(domain) as entry:
+            entry["agent_tips"] = [t for t in entry["agent_tips"] if t["tip"] != tip]
 
     def delete_site_note(self, domain: str) -> bool:
-        dom = self.normalize_site_domain(domain)
-        with self._locked(exclusive=True):
-            notes = self._load_site_notes_unlocked()
-            if dom not in notes:
-                return False
-            notes.pop(dom, None)
-            _write_private_json(self.site_notes_path, {"version": 1, "notes": notes})
-            return True
+        """Delete everything stored for a site."""
+        with self._edit_site_entry(domain) as entry:
+            existed = bool(entry["your_note"] or entry["agent_tips"])
+            entry.update(your_note="", agent_tips=[])
+        return existed

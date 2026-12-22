@@ -4,6 +4,17 @@ All notable changes to **C-Thru Pane** are documented here.
 
 ## Unreleased
 
+### Added
+- **Site notes agents actually use:** side-panel chat now includes the saved tips for the site in the active tab (that site only, and only when they are new to the chat). Each site keeps an optional note of yours, which agents cannot change, and up to 8 short dated tips from agents. Existing notes are converted automatically.
+- **Reminder after real work:** after 10 browser actions on a site without a saved tip, the tool result carries one line asking the agent to save what it learned. Nothing is added at startup.
+- **Automatic tidy-up:** sites no agent has used for 90 days move to `site_notes.archive.json` the next time notes are saved. Sites with a note of yours are never archived.
+
+### Changed
+- `site_notes_get` without a domain returns site names only, and `site_notes_set` adds one tip at a time (`replaces` fixes or deletes one) for sites open in the agent's attached tabs. `example.com` and `www.example.com` now share an entry.
+
+### Fixed
+- A damaged `site_notes.json` was silently overwritten by the next save; it is now kept as `site_notes.damaged-<time>.json`.
+
 ### Security Fixes
 - **Embedded sites need their own approval:** in Home Balanced, approving a site for the session no longer covers actions inside a cross-origin iframe on it.
 - **Approval prompts show the full text:** typed text, form values, and dialog replies are no longer cut short, and notifications too long to show in full no longer offer one-click Allow.

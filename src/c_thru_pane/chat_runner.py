@@ -211,6 +211,7 @@ def build_prompt_with_context(
     device_id: str,
     attached_tabs: list[dict[str, Any]] | None = None,
     picked_element: dict[str, Any] | None = None,
+    site_notes: tuple[str, str] | None = None,
 ) -> str:
     """Attach safe browser context (device, opted-in tabs, optional picked element) to the user's message."""
     lines = [
@@ -231,6 +232,14 @@ def build_prompt_with_context(
         lines.append(frame_untrusted_browser_data("attached_tabs", tab_summary))
     else:
         lines.append("No tabs are currently attached to your tab group.")
+    if site_notes:
+        domain, notes = site_notes
+        # Saying "none" saves the agent a site_notes_get round-trip.
+        lines.append(
+            f"Saved tips for {domain}:\n{frame_untrusted_browser_data('site_notes', notes)}"
+            if notes
+            else f"No saved tips for {domain} yet."
+        )
 
     if isinstance(picked_element, dict) and isinstance(picked_element.get("element"), dict):
         el = picked_element["element"]
@@ -274,6 +283,24 @@ def pick_snapshot_tab(attached_tabs: Any) -> int | None:
     ]
     usable.sort(key=lambda t: not t.get("active"))
     return usable[0]["tab_id"] if usable else None
+
+
+def active_site_notes(store: ConfigStore, attached_tabs: Any) -> tuple[str, str] | None:
+    """(domain, saved notes or "") for the active tab's site only; None when no website is attached."""
+    tab_id = pick_snapshot_tab(attached_tabs)
+    if tab_id is None:
+        return None
+    url = next(str(t["url"]) for t in attached_tabs if isinstance(t, dict) and t.get("tab_id") == tab_id)
+    try:
+        domain = store.normalize_site_domain(url)
+        entry = store.use_site_note(domain)
+    except (OSError, ValueError):  # not a website, or notes unavailable: the turn just goes without
+        return None
+    if not entry:
+        return domain, ""
+    lines = [f"From the user: {entry['your_note']}"] if entry["your_note"] else []
+    lines += [f"{i}. {t['tip']} ({t['by']}, {t['date']})" for i, t in enumerate(entry["agent_tips"], 1)]
+    return domain, "\n".join(lines)
 
 
 def write_scoped_mcp_config(
@@ -660,6 +687,8 @@ class AgentChatRunner:
         self.hermes_api_key_env = hermes_api_key_env
         self.allow_remote_hermes_api = allow_remote_hermes_api
         self._sessions: dict[tuple[str, str], str] = {}
+        # Last site notes given to each CLI session, so a resumed chat is not sent the same ones every turn.
+        self._sent_site_notes: dict[tuple[str, str], tuple[str, str] | None] = {}
         self._running: dict[tuple[str, str], _ChatTurn] = {}
         if hub is not None:
             hub.register_device_reset_hook(self.clear_device_sessions)
@@ -1059,16 +1088,20 @@ class AgentChatRunner:
             if not binary:
                 return f"CLI for '{spec.id}' ({BINARY_NAMES[spec.adapter]}) was not found on the Pi."
 
+        scope = self.store.get_device_chat_scope(device_id)
+        # Keep CLI --resume / API X-Session-Id sessions strictly per-device even when transcript history is shared.
+        skey = (device_id, agent_id)
+        existing_sid = self._get_session(device_id, agent_id)
+        site_notes = active_site_notes(self.store, payload.get("attached_tabs"))
+        already_sent = bool(existing_sid) and self._sent_site_notes.get(skey) == site_notes
+        self._sent_site_notes[skey] = site_notes
         prompt = build_prompt_with_context(
             raw_message,
             device_id=device_id,
             attached_tabs=payload.get("attached_tabs"),
             picked_element=payload.get("picked_element"),
+            site_notes=None if already_sent else site_notes,
         )
-        scope = self.store.get_device_chat_scope(device_id)
-        # Keep CLI --resume / API X-Session-Id sessions strictly per-device even when transcript history is shared.
-        skey = (device_id, agent_id)
-        existing_sid = self._get_session(device_id, agent_id)
 
         picked_raw = payload.get("picked_element")
         picked_el = picked_raw.get("element") if isinstance(picked_raw, dict) else None

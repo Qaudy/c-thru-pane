@@ -53,9 +53,9 @@ for any of the following:
    (without `create_if_empty=true`) first; only pass `create_if_empty=true` if
    no tab is attached and you truly need to open a new page.
 2. **Check saved per-site notes (`site_notes_get`):** Before multi-step work on
-   a recurring web app or portal, call `site_notes_get(domain=...)` to see
-   saved workflow hints or UI quirks from earlier sessions (shared across all
-   agents on the Hub).
+   a recurring web app or portal, call `site_notes_get(domain=...)` for that
+   one site's tips (shared across all agents on the Hub). Skip this when the
+   chat message already says "Saved tips for ..." or "No saved tips for ...".
 3. **Read cheaply before screenshotting:**
    - Use `read_page` (keep `viewport_only=true`; drill into a subtree via `ref`;
      pass `include_iframes=true` when working with rich-text editors like
@@ -91,8 +91,9 @@ for any of the following:
    - **Skip:** Generic descriptions of what a site is ("Has a search bar"),
      one-off pages (articles, docs, search results), temporary task state, or
      ephemeral ref IDs (`e12`, `f1_e3`) that change on reload.
-   - **Merge & keep short:** Check `site_notes_get` first, merge into a few
-     crisp bullets (aim for ≤ 400 chars), and prune stale hints. **Never**
+   - **One short tip per call** (max 200 chars, 8 per site, only for a site open
+     in one of your attached tabs). Pass `replaces=<number>` to fix an outdated
+     tip, or with an empty `note` to delete it. **Never**
      store raw page text, personal data, tokens, or passwords (users can
      edit/delete notes in **Settings → Site Notes**).
 6. **Terminal notifications (`chat_post`):** Keep `chat_post` updates concise and

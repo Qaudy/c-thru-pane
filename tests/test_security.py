@@ -8,6 +8,8 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from datetime import date, timedelta
+from unittest.mock import AsyncMock
 
 from c_thru_pane import __version__
 from c_thru_pane.cli import main
@@ -437,6 +439,8 @@ def test_v013_tool_schemas_and_sets():
     assert validate_tool_arguments("site_notes_get", {"domain": "app.stripe.com"})[0] is True
     assert validate_tool_arguments("site_notes_set", {"domain": "app.stripe.com", "note": "Use Export -> CSV"})[0] is True
     assert validate_tool_arguments("site_notes_set", {"domain": "app.stripe.com"})[0] is False
+    # Agents pass device_id to every other tool; rejecting it here cost them a retry
+    assert validate_tool_arguments("site_notes_set", {"domain": "a.com", "note": "x", "device_id": "home"})[0] is True
 
 
 def test_site_notes_store_persistence_and_redaction(tmp_path):
@@ -447,41 +451,43 @@ def test_site_notes_store_persistence_and_redaction(tmp_path):
     saved = store.set_site_note(
         "https://App.Stripe.com/dashboard",
         "Use Export -> CSV (ignore password=topsecret, Bearer abcdef123, ctadm_abc, ctdev_def, ctc_ghi, ctmcp_jkl)",
-        updated_by="claude",
     )
-    assert saved is not None
-    assert saved["updated_by"] == "claude"
     for leaked in ("topsecret", "abcdef123", "ctadm_abc", "ctdev_def", "ctc_ghi", "ctmcp_jkl"):
-        assert leaked not in saved["note"]
+        assert leaked not in saved["your_note"]
     assert store.sanitize_site_note_text("check (password=demo123) done") == "check (password=[REDACTED]) done"
     fetched = store.get_site_note("app.stripe.com")
-    assert fetched is not None and fetched["note"] == saved["note"]
+    assert fetched is not None and fetched == saved
     assert "app.stripe.com" in store.list_site_notes()
     assert (tmp_path / "site_notes.json").is_file()
 
-    # Malformed / non-finite updated_at on disk must normalize to 0.0 (strict JSON)
+    # Version 1 files convert on load, including bad timestamps and www duplicates
     (tmp_path / "site_notes.json").write_text(
         json.dumps(
             {
                 "version": 1,
                 "notes": {
-                    "example.org": {"note": "hi", "updated_at": "bad", "updated_by": "user"},
-                    "nan.org": {"note": "hi2", "updated_at": "NaN", "updated_by": "user"},
-                    "inf.org": {"note": "hi3", "updated_at": "Infinity", "updated_by": "user"},
+                    "example.org": {"note": "mine", "updated_at": "bad", "updated_by": "user"},
+                    "www.example.org": {"note": "learned", "updated_at": "NaN", "updated_by": "claude"},
+                    "inf.org": {"note": "hi3", "updated_at": "Infinity", "updated_by": "codex"},
+                    "broken.org": "nope",
                 },
             }
         ),
         encoding="utf-8",
     )
-    loaded = store.list_site_notes()
-    assert loaded["example.org"]["updated_at"] == 0.0
-    assert loaded["nan.org"]["updated_at"] == 0.0
-    assert loaded["inf.org"]["updated_at"] == 0.0
-    json.dumps(loaded, allow_nan=False)
+    today = date.today().isoformat()
+    assert store.list_site_notes() == {
+        "example.org": {"last_used": today, "your_note": "mine", "agent_tips": [{"tip": "learned", "by": "claude", "date": ""}]},
+        "inf.org": {"last_used": today, "your_note": "", "agent_tips": [{"tip": "hi3", "by": "codex", "date": ""}]},
+    }
 
-    # Empty note deletes the entry
-    assert store.set_site_note("app.stripe.com", "   ", updated_by="user") is None
-    assert store.get_site_note("app.stripe.com") is None
+    # Clearing the user's note keeps agent tips; an entry with nothing left disappears
+    store.set_site_note("example.org", "   ")
+    assert store.get_site_note("www.example.org")["agent_tips"][0]["tip"] == "learned"
+    store.delete_site_tip("example.org", "learned")
+    assert store.get_site_note("example.org") is None
+    assert store.delete_site_note("inf.org") is True
+    assert store.delete_site_note("inf.org") is False
 
     # Invalid domains rejected
     for bad in ("", "not a domain", "javascript:alert(1)", "file:///etc/passwd", "singleword"):
@@ -864,15 +870,27 @@ def test_site_note_secret_redaction_and_user_note_protection(tmp_path: Path) -> 
         assert leaked not in sanitized
 
     # User-authored notes cannot be silently overwritten or deleted by any MCP agent (even slug 'user'); paused / read_only blocks writes
-    store.set_site_note("app.example.com", "User curated workflow", updated_by="user")
+    store.set_site_note("app.example.com", "User curated workflow")
     hub = BridgeHub(store)
-    for caller in ("claude", "user"):
-        with pytest.raises(HubError, match="user-authored"):
-            asyncio.run(hub.execute_mcp_tool(caller, "site_notes_set", {"domain": "app.example.com", "note": ""}))
-
+    tabs = [{"tab_id": 1, "url": "https://app.example.com/x"}]
     hub.devices["dev1"] = SimpleNamespace(
-        device_id="dev1", label="Dev1", ws=None, paused=True, safety_mode="home_balanced"
+        device_id="dev1", label="Dev1", ws=SimpleNamespace(send_str=AsyncMock()), paused=False,
+        safety_mode="home_balanced", attached_tabs={"claude": tabs, "user": tabs},
     )
+
+    def save(note, domain="app.example.com", caller="claude", **extra):
+        return asyncio.run(hub.execute_mcp_tool(caller, "site_notes_set", {"domain": domain, "note": note, **extra}))
+
+    with pytest.raises(HubError, match="replaces"):
+        save("", caller="user")
+    save("Export is under Billing")
+    assert store.get_site_note("app.example.com")["your_note"] == "User curated workflow"
+    # An agent can only write about sites in its own attached tabs
+    for domain, caller in (("bank.example", "claude"), ("ample.com", "claude"), ("app.example.com", "codex")):
+        with pytest.raises(HubError, match="attached tabs"):
+            save("planted", domain=domain, caller=caller)
+
+    hub.devices["dev1"].paused = True
     with pytest.raises(HubError, match="paused"):
         asyncio.run(hub.execute_mcp_tool("claude", "site_notes_set", {"domain": "other.example.com", "note": "hi"}))
 
@@ -880,3 +898,86 @@ def test_site_note_secret_redaction_and_user_note_protection(tmp_path: Path) -> 
     hub.devices["dev1"].safety_mode = "read_only"
     with pytest.raises(HubError, match="Read-Only"):
         asyncio.run(hub.execute_mcp_tool("claude", "site_notes_set", {"domain": "other.example.com", "note": "hi"}))
+
+
+def test_site_tips_limits_replace_and_damaged_file(tmp_path: Path) -> None:
+    from c_thru_pane.config import ConfigStore
+
+    store = ConfigStore(config_dir=tmp_path)
+    for i in range(1, 9):
+        store.set_site_tip("www.example.com", f"tip {i}", by="claude")
+    assert len(store.set_site_tip("example.com", "tip 3", by="codex")["agent_tips"]) == 8  # duplicate ignored
+    with pytest.raises(ValueError, match="already has 8 tips"):
+        store.set_site_tip("example.com", "one more", by="codex")
+    with pytest.raises(ValueError, match="too long"):
+        store.set_site_tip("example.com", "x" * 201, by="codex")
+    with pytest.raises(ValueError, match="no tip 9"):
+        store.set_site_tip("example.com", "x", by="codex", replaces=9)
+    tips = store.set_site_tip("example.com", "newer", by="codex", replaces=2)["agent_tips"]
+    assert tips[1]["tip"] == "newer" and tips[1]["by"] == "codex" and len(tips[1]["date"]) == 10
+    store.set_site_tip("example.com", "", by="codex", replaces=1)
+    assert [t["tip"] for t in store.get_site_note("example.com")["agent_tips"]][:2] == ["newer", "tip 3"]
+
+    # A damaged file is set aside, never overwritten
+    store.site_notes_path.write_text('{"notes": {"example.com"', encoding="utf-8")
+    assert store.list_site_notes() == {}
+    store.set_site_tip("example.org", "fresh", by="claude")
+    [kept] = tmp_path.glob("site_notes.damaged-*.json")
+    assert kept.read_text(encoding="utf-8") == '{"notes": {"example.com"'
+    assert list(store.list_site_notes()) == ["example.org"]
+
+
+def test_unused_sites_are_archived_not_deleted(tmp_path: Path) -> None:
+    from c_thru_pane.config import ConfigStore
+
+    store = ConfigStore(config_dir=tmp_path)
+    archive = tmp_path / "site_notes.archive.json"
+    for dom in ("old.com", "used.com", "mine.com"):
+        store.set_site_tip(dom, "tip", by="claude")
+    store.set_site_note("mine.com", "keep")
+    data = json.loads(store.site_notes_path.read_text())
+    for entry in data["notes"].values():
+        entry["last_used"] = (date.today() - timedelta(days=91)).isoformat()
+    store.site_notes_path.write_text(json.dumps(data))
+
+    # A damaged archive must not cost any notes
+    archive.write_text("{oops")
+    assert store.use_site_note("used.com")["agent_tips"][0]["tip"] == "tip"
+    assert set(store.list_site_notes()) == {"old.com", "used.com", "mine.com"}
+    assert archive.read_text() == "{oops"
+
+    archive.write_text(json.dumps({"version": 2, "notes": {"earlier.com": {}}}))
+    store.set_site_tip("new.com", "fresh", by="claude")
+    assert set(store.list_site_notes()) == {"used.com", "mine.com", "new.com"}
+    archived = json.loads(archive.read_text())["notes"]
+    assert set(archived) == {"earlier.com", "old.com"} and archived["old.com"]["agent_tips"][0]["tip"] == "tip"
+
+
+async def test_tip_reminder_after_ten_actions_without_a_tip(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from c_thru_pane.config import ConfigStore
+    from c_thru_pane.hub import TIP_REMINDER, BridgeHub
+
+    hub = BridgeHub(ConfigStore(config_dir=tmp_path))
+    hub.devices["d"] = SimpleNamespace(
+        device_id="d", paused=False, safety_mode="home_balanced", ws=SimpleNamespace(send_str=AsyncMock()),
+        attached_tabs={"claude": [{"tab_id": 1, "url": "https://www.example.com/a"}, {"tab_id": 2, "url": "about:blank"}]},
+    )
+    hub.call_device = AsyncMock(return_value=(hub.devices["d"], {"ok": True}))
+
+    async def reminded(tool="click", tab_id=1, **args):
+        content = await hub.execute_mcp_tool("claude", tool, {"tab_id": tab_id, **args})
+        return content[-1]["text"] == TIP_REMINDER
+
+    assert not any([await reminded() for _ in range(9)])
+    assert not await reminded("read_page")  # reading is not counted
+    assert not any([await reminded(tab_id=2) for _ in range(12)])
+    assert await reminded()
+    assert not await reminded()  # starts over
+
+    await hub.execute_mcp_tool("claude", "site_notes_set", {"domain": "example.com", "note": "a tip"})
+    # In a batch only completed actions count, not waits, reads or steps that never ran
+    steps = [{"tool": t, "params": {}} for t in ("click", "wait", "read_page", "type_text", "click", "click", "click", "click")]
+    hub.call_device.return_value = (hub.devices["d"], {"ok": True, "completed_steps": 7})
+    assert not await reminded("batch", steps=steps)
+    assert await reminded("batch", steps=steps)

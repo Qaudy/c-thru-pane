@@ -1322,6 +1322,7 @@ async def test_mcp_protocol_negotiation_ws_version_and_chat_post_delivery(tmp_pa
         assert "Saved safely" in store.load_chat_history("home")["claude"][-1]["text"]
 
         # 4. site_notes_set persists, broadcasts site_notes_sync to connected WS devices, and site_notes_get reads it back
+        hub.devices["home"].attached_tabs = {"claude": [{"tab_id": 1, "url": "https://www.example.com/a"}]}
         set_res = await hub.execute_mcp_tool(
             "claude",
             "site_notes_set",
@@ -1330,7 +1331,12 @@ async def test_mcp_protocol_negotiation_ws_version_and_chat_post_delivery(tmp_pa
         assert "Click Export -> CSV" in set_res[0]["text"]
         sync_msg = await ws.receive_json(timeout=2)
         assert sync_msg["type"] == "site_notes_sync"
-        assert sync_msg["site_notes"]["example.com"]["note"] == "Click Export -> CSV"
+        assert sync_msg["site_notes"]["example.com"]["agent_tips"][0]["tip"] == "Click Export -> CSV"
         get_res = await hub.execute_mcp_tool("claude", "site_notes_get", {"domain": "example.com"})
         assert "Click Export -> CSV" in get_res[0]["text"]
+        list_res = await hub.execute_mcp_tool("claude", "site_notes_get", {})
+        assert "example.com" in list_res[0]["text"] and "Click Export" not in list_res[0]["text"]
+        await ws.send_json({"type": "site_notes_tip_delete", "id": "t1", "domain": "example.com", "tip": "Click Export -> CSV"})
+        assert (await ws.receive_json(timeout=2))["site_notes"] == {}
+        assert (await ws.receive_json(timeout=2))["ok"] is True
         await ws.close()

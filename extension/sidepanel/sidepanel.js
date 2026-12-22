@@ -1184,7 +1184,7 @@ function renderSiteNotes() {
       const textInput = $("siteNoteTextInput");
       if (domInput) domInput.value = domain;
       if (textInput) {
-        textInput.value = info?.note || "";
+        textInput.value = info?.your_note || "";
         textInput.focus();
       }
     });
@@ -1203,15 +1203,35 @@ function renderSiteNotes() {
     actions.append(editBtn, delBtn);
     head.append(domEl, actions);
 
-    const body = document.createElement("p");
-    body.className = "site-note-body";
-    body.textContent = info?.note || "";
-
-    const meta = document.createElement("span");
-    meta.className = "site-note-meta";
-    meta.textContent = `Updated by ${info?.updated_by || "user"}`;
-
-    item.append(head, body, meta);
+    item.append(head);
+    if (info?.your_note) {
+      const body = document.createElement("p");
+      body.className = "site-note-body";
+      body.textContent = info.your_note;
+      item.append(body);
+    }
+    for (const tip of Array.isArray(info?.agent_tips) ? info.agent_tips : []) {
+      const row = document.createElement("div");
+      row.className = "site-note-tip";
+      const text = document.createElement("p");
+      text.className = "site-note-body";
+      text.textContent = tip.tip;
+      const meta = document.createElement("span");
+      meta.className = "site-note-meta";
+      meta.textContent = ` ${[tip.by, tip.date].filter(Boolean).join(", ")}`;
+      text.append(meta);
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "text-action-btn";
+      removeBtn.textContent = "Remove";
+      removeBtn.setAttribute("aria-label", `Remove tip: ${tip.tip}`);
+      removeBtn.addEventListener("click", async () => {
+        const res = await sendBg({ type: "ui:site_notes_tip_delete", domain, tip: tip.tip });
+        if (!res?.ok) showLocalError(res?.error || "Could not remove tip.");
+      });
+      row.append(text, removeBtn);
+      item.append(row);
+    }
     listEl.appendChild(item);
   }
 }
