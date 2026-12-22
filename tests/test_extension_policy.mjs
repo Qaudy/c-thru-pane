@@ -1267,6 +1267,15 @@ class MockSocket {
     assert.deepEqual((await result(id)).result, expected);
   }
 
+  // Hermes's own question: its reason is shown, and there is no site to trust
+  clearCalls();
+  await request("perm-flagged", "agent_permission", { action: "Bash", detail: "rm -rf x", sites: [], can_trust: false, flagged: "recursive delete" });
+  const flagged = await approval();
+  assert.match(flagged.reason, /flagged this as risky: recursive delete\. This would run on your Hub machine\.$/);
+  assert.deepEqual([flagged.summary, flagged.trustSites], ["rm -rf x", []]);
+  await ui({ type: "ui:approval_response", id: flagged.id, approved: true });
+  assert.deepEqual((await result("perm-flagged")).result, { approved: true, trust_sites: false });
+
   await ui({ type: "ui:save_settings", settings: { safetyMode: "work_strict" } });
   clearCalls();
   await request("approval", "type_text", { text: "new value", clear_first: true, press_enter: true });

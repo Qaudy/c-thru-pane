@@ -6,6 +6,7 @@ All notable changes to **C-Thru Pane** are documented here.
 
 ### Added
 - **Antigravity asks first too:** in side-panel chats that involve a site you haven't trusted, Antigravity's own tools (shell, files, web) need your approval in the panel, like Claude's. Read-only schedules now block them as well.
+- **Hermes's own questions show up in the panel:** when Hermes (over its API) flags a command as dangerous, you now get Allow and Deny in C-Thru. Before, nothing appeared and the chat hung.
 
 ### Fixed
 - Side-panel Hermes forgot earlier messages in the same chat when it ran through the Hermes API, because C-Thru sent the session ID under a name Hermes doesn't read.

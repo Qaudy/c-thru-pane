@@ -26,7 +26,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import aiohttp
 from aiohttp import web
@@ -891,6 +891,16 @@ class AgentChatRunner:
                             if not isinstance(chunk, dict):
                                 continue
 
+                            if chunk.get("event") == "approval.request":
+                                # The user gets 120s; that wait must not count as a silent agent.
+                                idle.reschedule(loop.time() + self.idle_timeout + 130)
+                                if not await self._answer_hermes_approval(
+                                    session, endpoint_url, headers, device_id, agent_id, chunk
+                                ):
+                                    return _persist_error("Hermes did not accept your answer, so the command was not run.")
+                                idle.reschedule(loop.time() + self.idle_timeout)
+                                continue
+
                             chunk_sid = validate_session_id(chunk.get("session_id"))
                             if chunk_sid:
                                 self._record_session(device_id, agent_id, chunk_sid)
@@ -959,6 +969,33 @@ class AgentChatRunner:
                 scope=scope,
             )
         return None
+
+    async def _answer_hermes_approval(
+        self,
+        session: aiohttp.ClientSession,
+        endpoint_url: str,
+        headers: dict[str, str],
+        device_id: str,
+        agent_id: str,
+        event: dict[str, Any],
+    ) -> bool:
+        """Hermes paused on a command it flagged as dangerous: ask the user in the panel and send back the answer."""
+        flagged = str(event.get("description") or "it may be dangerous")[:300]
+        command = str(event.get("command") or event.get("description") or "")
+        choice = "deny"
+        if self.hub is not None and command:
+            decision, _ = await self.hub.review_tool_use(
+                agent_id, device_id, "Bash", {"command": command}, None, flagged=flagged
+            )
+            choice = "once" if decision == "allow" else "deny"
+        # Hermes identifies the question by these two and refuses any other shape.
+        answer = {"choice": choice, **{k: event[k] for k in ("request_id", "execution_generation") if k in event}}
+        run_id = quote(str(event.get("run_id") or ""), safe="")
+        url = f"{endpoint_url.removesuffix('/chat/completions')}/runs/{run_id}/approval"
+        async with session.post(url, json=answer, headers=headers, allow_redirects=False) as resp:
+            if resp.status >= 300:
+                logger.warning("Hermes did not accept the answer to its approval question: HTTP %s", resp.status)
+            return resp.status < 300
 
     def _record_session(self, device_id: str, agent_id: str, session_id: str) -> None:
         self._sessions[(device_id, agent_id)] = session_id

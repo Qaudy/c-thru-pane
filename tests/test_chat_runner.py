@@ -1024,6 +1024,71 @@ async def test_hermes_api_sse_streaming_auth_session_and_tools(tmp_path: Path, m
         await server.cleanup()
 
 
+@pytest.mark.parametrize(("approved", "read_only", "choice", "status"), [
+    (True, False, "once", 200), (False, False, "deny", 200), (True, True, "deny", 200), (True, False, "once", 409),
+])
+async def test_hermes_question_is_asked_in_the_panel(tmp_path: Path, monkeypatch, approved, read_only, choice, status):
+    answers: list[tuple[str, str | None, dict]] = []
+    answered = asyncio.Event()
+
+    async def handle_approval(request: web.Request) -> web.Response:
+        answers.append((request.path, request.headers.get("Authorization"), await request.json()))
+        if status == 200:
+            answered.set()
+        return web.json_response({}, status=status)
+
+    async def handle_completions(request: web.Request) -> web.StreamResponse:
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        question = {"event": "approval.request", "run_id": "chatcmpl-7", "request_id": "q1",
+                    "execution_generation": 3, "command": "rm -rf ~/x", "description": "recursive delete"}
+        await resp.write(f"event: approval.request\ndata: {json.dumps(question)}\n\n".encode())
+        await asyncio.wait_for(answered.wait(), 4)  # Hermes waits for the answer before it goes on
+        await resp.write(b'data: {"choices": [{"delta": {"content": "Finished."}}]}\n\ndata: [DONE]\n\n')
+        return resp
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", handle_completions)
+    app.router.add_post("/v1/runs/{run_id}/approval", handle_approval)
+    server = web.AppRunner(app)
+    await server.setup()
+    site = web.TCPSite(server, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    try:
+        monkeypatch.setenv("CTHRU_HERMES_API_KEY", "k")
+        store = ConfigStore(tmp_path / "cfg")
+        store.config_dir.mkdir(parents=True, exist_ok=True)
+        (store.config_dir / "agents.json").write_text(
+            json.dumps({"hermes": {"transport": "api", "api_url": f"http://127.0.0.1:{port}"}}), encoding="utf-8"
+        )
+        hub = BridgeHub(store, which_fn=lambda _: None)
+        asked: list[dict] = []
+
+        async def call_device(device_id, **kwargs):
+            asked.append(kwargs["params"])
+            return None, {"approved": approved}
+
+        hub.call_device = call_device
+        if read_only:
+            hub.read_only_turns.add(("home-chrome", "hermes"))
+        ws = _FakeWS()
+        await asyncio.wait_for(
+            AgentChatRunner(store, hub=hub).handle_chat_send(
+                "home-chrome", ws, {"request_id": "r", "agent_id": "hermes", "message": "tidy up"}  # type: ignore[arg-type]
+            ),
+            timeout=8.0,
+        )
+    finally:
+        await server.cleanup()
+    assert answers == [("/v1/runs/chatcmpl-7/approval", "Bearer k", {"choice": choice, "request_id": "q1", "execution_generation": 3})]
+    expected = {"action": "Bash", "detail": "rm -rf ~/x", "sites": [], "can_trust": False, "flagged": "recursive delete"}
+    assert asked == ([] if read_only else [expected])
+    text = "".join(m["text"] for m in ws.sent if m.get("event") == "delta")
+    errors = [m for m in ws.sent if m.get("event") == "error"]
+    assert (text, bool(errors)) == (("Finished.", False) if status == 200 else ("", True))
+
+
 async def test_hermes_api_auto_mode_falls_back_to_cli_on_connect_refused(tmp_path: Path):
     """In `auto` mode, connection refusal on the API port falls back cleanly to Hermes CLI stdin."""
     import socket

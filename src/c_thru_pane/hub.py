@@ -297,9 +297,13 @@ class BridgeHub:
         return [s for s in self.store.chat_sites(device_id, agent_id) if s not in trusted]
 
     async def review_tool_use(
-        self, agent_id: str, device_id: str, tool: str, tool_input: dict[str, Any], workspace: Path | None
+        self, agent_id: str, device_id: str, tool: str, tool_input: dict[str, Any], workspace: Path | None,
+        *, flagged: str = "",
     ) -> tuple[str, str]:
-        """Decide one built-in tool call of a side-panel agent: ("pass" | "allow" | "deny", reason)."""
+        """Decide one built-in tool call of a side-panel agent: ("pass" | "allow" | "deny", reason).
+
+        ``flagged`` is why the agent's own CLI wants an answer; the user is then always asked.
+        """
         if tool.startswith("mcp__c-thru-pane__") or is_harmless_tool(tool, tool_input, workspace):
             return "pass", ""
         detail = describe_tool_use(tool, tool_input)
@@ -316,7 +320,7 @@ class BridgeHub:
         sites = self.untrusted_chat_sites(device_id, agent_id)
         if tool == "WebFetch":  # what it fetches enters the chat too
             self.note_chat_sites(device_id, agent_id, [tool_input.get("url")])
-        if not sites:
+        if not sites and not flagged:
             self._audit("agent_tool", decision="not_asked", **logged)
             return "pass", ""
         if len(detail) > MAX_REVIEW_CHARS:
@@ -331,7 +335,9 @@ class BridgeHub:
                     "action": tool,
                     "detail": detail,
                     "sites": sites,
-                    "can_trust": all(can_trust_site(s) for s in sites),
+                    # Trusting the site would not stop the CLI from flagging this.
+                    "can_trust": not flagged and all(can_trust_site(s) for s in sites),
+                    **({"flagged": flagged} if flagged else {}),
                 },
                 timeout=120.0,
             )
