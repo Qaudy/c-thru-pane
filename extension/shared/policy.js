@@ -723,12 +723,14 @@ export function sanitizeReleaseUrl(rawUrl) {
 
 /**
  * Determine whether a newer C-Thru version is available and not dismissed by the user.
- * Considers both GitHub Releases and the connected Hub's version.
+ * Considers GitHub Releases, the connected Hub's version, and the extension's own folder on disk:
+ * `source: "disk"` only needs a reload, `source: "hub_old"` means the Hub is the one behind.
  */
 export function resolveAvailableUpdate({
   currentVersion = "",
   latestReleaseVersion = "",
   hubVersion = "",
+  diskVersion = "",
   releaseUrl = "",
   dismissedVersion = "",
 } = {}) {
@@ -739,6 +741,7 @@ export function resolveAvailableUpdate({
   let source = "";
 
   const candidates = [
+    { raw: diskVersion, source: "disk" }, // first, so it wins ties: a reload beats a download
     { raw: latestReleaseVersion, source: "github" },
     { raw: hubVersion, source: "hub" },
   ];
@@ -754,6 +757,10 @@ export function resolveAvailableUpdate({
     }
   }
 
+  if (!bestVersion && compareSemver(hubVersion, currentVersion) < 0) {
+    bestVersion = current.join(".");
+    source = "hub_old";
+  }
   if (!bestVersion) return null;
 
   const dismissedParsed = parseSemver(dismissedVersion);

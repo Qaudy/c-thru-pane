@@ -1027,7 +1027,13 @@ function renderUpdateBanner() {
   if (!banner || !textEl || !linkEl) return;
   const info = currentState?.updateAvailable;
   if (info && typeof info.version === "string" && info.version) {
-    textEl.textContent = `Update v${info.version} available`;
+    textEl.textContent = {
+      disk: `v${info.version} is ready to load`,
+      hub_old: "Your Hub is older than this. Run cthru update on it.",
+    }[info.source] || `Update v${info.version} available`;
+    textEl.title = textEl.textContent;
+    linkEl.classList.toggle("hidden", info.source === "disk" || info.source === "hub_old");
+    $("updateReloadBtn").classList.toggle("hidden", info.source !== "disk");
     const href =
       typeof info.releaseUrl === "string" &&
       info.releaseUrl.startsWith("https://github.com/Qaudy/c-thru-pane/releases")
@@ -2544,6 +2550,8 @@ $("updateDismissBtn")?.addEventListener("click", async () => {
   await sendBg({ type: "ui:dismiss_update", version });
 });
 
+$("updateReloadBtn")?.addEventListener("click", () => sendBg({ type: "ui:reload_extension" }));
+
 $("checkUpdateBtn")?.addEventListener("click", async () => {
   const btn = $("checkUpdateBtn");
   const statusEl = $("checkUpdateStatus");
@@ -2557,7 +2565,7 @@ $("checkUpdateBtn")?.addEventListener("click", async () => {
     }
     if (statusEl) {
       if (res?.updateAvailable?.version) {
-        statusEl.textContent = `Update v${res.updateAvailable.version} available`;
+        statusEl.textContent = $("updateBannerText").textContent;
       } else if (res?.reached) {
         statusEl.textContent = `Up to date (v${res.currentVersion || currentState?.extensionVersion || ""})`;
       } else {

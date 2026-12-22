@@ -334,7 +334,8 @@ textarea:focus-visible {
   animation: toastSlideDown 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-.update-banner.hidden {
+.update-banner.hidden,
+.update-banner-link.hidden {
   display: none;
 }
 

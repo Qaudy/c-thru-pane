@@ -16,9 +16,10 @@ from urllib.parse import urlparse
 
 from aiohttp import web
 
+from . import __version__
 from .activity import append_activity
 from .agents import AgentSpec, discover_agents, resolve_agent_spec
-from .config import LOCAL_FILE_SITE, can_trust_site, CompanionRecord, ConfigStore, DeviceRecord
+from .config import LOCAL_FILE_SITE, CompanionRecord, ConfigStore, DeviceRecord, can_trust_site
 from .protocol import BROWSER_NAMES, MUTATING_TOOLS, RAW_OUTPUT_TOOLS
 from .security import (
     ActionRateLimiter,
@@ -117,6 +118,7 @@ class ConnectedDevice:
             "online": True,
             "paused": self.paused,
             "safety_mode": self.safety_mode,
+            "extension_version": self.extension_version,
             "allow_chat": self.record.allow_chat,
             "allow_mcp": self.record.allow_mcp,
             "attached_tabs_by_agent": {
@@ -588,7 +590,7 @@ class BridgeHub:
             return "disconnected"
 
     def status_snapshot(self) -> dict:
-        return {"browsers": self.list_browsers(), "companions": self.list_companions(),
+        return {"hub_version": __version__, "browsers": self.list_browsers(), "companions": self.list_companions(),
                 "agents": self.list_agents(), "recent_audit": list(self.audit_log)[-25:]}
 
     async def register_device(

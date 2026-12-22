@@ -514,3 +514,14 @@ def test_doctor_warns_about_low_memory_cap(cap, warns, tmp_path, capsys, monkeyp
     cli.main(["doctor", *ports, "--hermes-api-url", f"http://127.0.0.1:{_pick_free_port()}", "--json"])
     names = {c["name"] for c in json.loads(capsys.readouterr().out)["checks"]}
     assert ("systemd_memory" in names) is warns
+
+
+def test_version_mismatch_names_the_browser() -> None:
+    browsers = [
+        {"device_id": "old", "extension_version": "1.0.2"},
+        {"device_id": "same", "extension_version": "1.0.3"},
+        {"device_id": "from-an-older-hub"},
+    ]
+    [line] = cli._version_mismatches(browsers, "1.0.3")
+    assert line.startswith("old runs extension v1.0.2")
+    assert cli._version_mismatches(browsers, None) == []

@@ -83,6 +83,7 @@ const state = {
   pendingApprovals: new Map(), // id -> { record, resolve }
   auditLog: [], // bounded ring buffer (max 200)
   hubVersion: "",
+  diskVersion: "", // version of the files in the extension's folder, which may be newer than what is running
   latestReleaseVersion: "",
   latestReleaseUrl: "",
   updateCheckAt: 0,
@@ -708,14 +709,30 @@ function getAvailableUpdate() {
     currentVersion: EXTENSION_VERSION,
     latestReleaseVersion: state.latestReleaseVersion,
     hubVersion: state.hubVersion,
+    diskVersion: state.diskVersion,
     releaseUrl: state.latestReleaseUrl,
     dismissedVersion: state.dismissedUpdateVersion,
   });
 }
 
+async function readDiskVersion() {
+  try {
+    // For an unpacked extension this reads the folder, not the loaded copy.
+    const manifest = await (await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" })).json();
+    return String(manifest.version || "");
+  } catch {
+    return "";
+  }
+}
+
 async function checkForExtensionUpdate(force = false) {
   await settingsReady;
   if (typeof fetch !== "function") return null;
+  const diskVersion = await readDiskVersion();
+  if (diskVersion !== state.diskVersion) {
+    state.diskVersion = diskVersion;
+    await broadcastUiState();
+  }
   const now = Date.now();
   if (!force && state.updateCheckAt && now - state.updateCheckAt < UPDATE_CHECK_INTERVAL_MS) {
     return getAvailableUpdate();
@@ -2445,6 +2462,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
 
+      case "ui:reload_extension": {
+        sendResponse({ ok: true });
+        chrome.runtime.reload();
+        return;
+      }
+
       case "ui:check_update": {
         const res = await checkForExtensionUpdate(true);
         const reached = Boolean(res?.ok);
@@ -2453,6 +2476,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           currentVersion: EXTENSION_VERSION,
           latestReleaseVersion: state.latestReleaseVersion,
           hubVersion: state.hubVersion,
+          diskVersion: state.diskVersion,
           releaseUrl: state.latestReleaseUrl,
           dismissedVersion: "",
         });

@@ -2212,6 +2212,14 @@ startxref
   });
   assert.equal(hubUpdate.version, "0.6.1");
   assert.equal(hubUpdate.source, "hub");
+  // Newer files already in the extension's folder only need a reload, even when GitHub has the same version
+  assert.equal(
+    resolveAvailableUpdate({ currentVersion: "0.5.0", diskVersion: "0.6.0", latestReleaseVersion: "0.6.0", hubVersion: "0.6.0" }).source,
+    "disk"
+  );
+  // The Hub is the one behind
+  assert.equal(resolveAvailableUpdate({ currentVersion: "0.5.0", diskVersion: "0.5.0", hubVersion: "0.4.0" }).source, "hub_old");
+  assert.equal(resolveAvailableUpdate({ currentVersion: "0.5.0", hubVersion: "" }), null);
   // Dismissed version hides the banner until a newer version arrives
   assert.equal(
     resolveAvailableUpdate({

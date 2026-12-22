@@ -22,6 +22,7 @@ import urllib.request
 from collections import deque
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from aiohttp import web
 
@@ -220,7 +221,21 @@ def _cmd_status(store: ConfigStore, mcp_port: int | None = None) -> int:
         print(
             f"- {b['device_id']} ({b['label']}) | {state} | mode={b['safety_mode']} | tabs={b['attached_tabs_by_agent']}"
         )
+    for line in _version_mismatches(browsers, data.get("hub_version")):
+        print(f"  ! {line}")
     return 0
+
+
+def _version_mismatches(browsers: list[Any], hub_version: Any) -> list[str]:
+    """One line per connected browser whose extension version differs from the running Hub's."""
+    if not isinstance(hub_version, str) or not hub_version:
+        return []
+    return [
+        f"{b['device_id']} runs extension v{b['extension_version']}, but the Hub is v{hub_version} — "
+        "update the older one (`cthru update`, or Reload in the C-Thru side panel)."
+        for b in browsers
+        if isinstance(b, dict) and b.get("extension_version") not in (None, hub_version)
+    ]
 
 
 def _cmd_mcp_token(
@@ -983,6 +998,9 @@ def _cmd_doctor(store: ConfigStore, args: argparse.Namespace) -> int:
             "PASS",
             f"127.0.0.1:{mcp_port}/internal/status OK ({connected_browsers} browser(s) connected, {len(agents)} agent(s) available).",
         )
+        mismatches = _version_mismatches(browsers, status_data.get("hub_version"))
+        if mismatches:
+            add_check("versions", "WARN", " ".join(mismatches))
     else:
         add_check("hub_internal", "FAIL", status_err or f"127.0.0.1:{mcp_port}/internal/status unreachable.")
 
