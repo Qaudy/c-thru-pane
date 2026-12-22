@@ -56,12 +56,23 @@ logger = logging.getLogger("c_thru_pane.hub")
 
 MAX_REVIEW_CHARS = 60_000
 # Built-in tools that only touch the agent's own notes or load local instructions.
-HARMLESS_TOOLS = frozenset({"TodoWrite", "ToolSearch", "Skill", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet"})
+HARMLESS_TOOLS = frozenset(
+    {"TodoWrite", "ToolSearch", "Skill", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "update_steps"}
+)
+# Where Antigravity keeps the descriptions of C-Thru's own tools; it reads them before calling one.
+AGY_TOOL_DOCS = Path.home() / ".gemini" / "antigravity-cli" / "mcp" / "c-thru-pane"
 
 
 def is_harmless_tool(tool: str, tool_input: dict[str, Any], workspace: Path | None) -> bool:
     if tool in HARMLESS_TOOLS:
         return True
+    if tool == "call_mcp_tool":  # Antigravity's wrapper; the browser tools have their own approvals
+        return tool_input.get("ServerName") == "c-thru-pane"
+    if tool == "read_file":
+        path = Path(str(tool_input.get("Path") or "/"))
+        if path.is_absolute() and path.resolve().is_relative_to(AGY_TOOL_DOCS.resolve()):
+            return True
+        return workspace is not None and (workspace / path).resolve().is_relative_to(workspace.resolve())
     if workspace is None or tool not in {"Read", "Glob", "Grep"}:
         return False
     # Reading is fine inside the chat's own folder. A glob can climb out with "..", so it must not.
@@ -77,6 +88,8 @@ def describe_tool_use(tool: str, tool_input: dict[str, Any]) -> str:
     """Everything the tool would do, as text the user can judge."""
     if tool == "Bash" and set(tool_input) <= {"command", "description", "timeout"}:
         text = str(tool_input.get("command") or "")
+    elif tool == "run_command" and set(tool_input) <= {"CommandLine", "WaitMsBeforeAsync", "toolSummary"}:
+        text = str(tool_input.get("CommandLine") or "")
     else:
         text = "\n".join(f"{k}: {v if isinstance(v, str) else json.dumps(v)}" for k, v in tool_input.items())
     # Show invisible and direction-changing characters, which could make a command look like another one.

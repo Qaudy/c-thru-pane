@@ -906,7 +906,7 @@ def test_serve_hermes_transport_cli_flags_and_env(tmp_path, monkeypatch):
 
 
 async def test_hermes_api_sse_streaming_auth_session_and_tools(tmp_path: Path, monkeypatch):
-    """End-to-end SSE streaming against a real local aiohttp.web server with auth, tools, and X-Session-Id."""
+    """End-to-end SSE streaming against a real local aiohttp.web server with auth, tools, and X-Hermes-Session-Id."""
     received_requests: list[dict] = []
 
     async def handle_completions(request: web.Request) -> web.StreamResponse:
@@ -915,7 +915,7 @@ async def test_hermes_api_sse_streaming_auth_session_and_tools(tmp_path: Path, m
             {
                 "path": request.path,
                 "auth": request.headers.get("Authorization"),
-                "session_id": request.headers.get("X-Session-Id"),
+                "session_id": request.headers.get("X-Hermes-Session-Id"),
                 "body": body,
             }
         )
@@ -923,7 +923,7 @@ async def test_hermes_api_sse_streaming_auth_session_and_tools(tmp_path: Path, m
             status=200,
             headers={
                 "Content-Type": "text/event-stream",
-                "X-Session-Id": "hermes-sess-42",
+                "X-Hermes-Session-Id": "hermes-sess-42",
             },
         )
         await resp.prepare(request)
@@ -1002,7 +1002,7 @@ async def test_hermes_api_sse_streaming_auth_session_and_tools(tmp_path: Path, m
         assert "".join(m["text"] for m in ws1.sent if m.get("event") == "delta") == "Hello from Hermes API!"
         assert runner._sessions[("home-chrome", "ivy")] == "hermes-sess-42"
 
-        # Second turn sends persisted X-Session-Id header
+        # Second turn sends persisted X-Hermes-Session-Id header
         ws2 = _FakeWS()
         await asyncio.wait_for(
             runner.handle_chat_send(

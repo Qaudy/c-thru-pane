@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -10,13 +11,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from c_thru_pane import cli, permission_hook
 from c_thru_pane.activity import MAX_BYTES, activity_path, read_activity
-from c_thru_pane.chat_runner import build_agent_argv, write_permission_hook_settings
+from c_thru_pane.chat_runner import build_agent_argv, write_antigravity_hooks, write_permission_hook_settings
 from c_thru_pane.config import ConfigStore
-from c_thru_pane.hub import BridgeHub, HubError, describe_tool_use, is_harmless_tool
+from c_thru_pane.hub import AGY_TOOL_DOCS, BridgeHub, HubError, describe_tool_use, is_harmless_tool
 from c_thru_pane.mcp_server import build_mcp_app
 
 
@@ -149,6 +151,66 @@ def test_hook_denies_when_it_cannot_ask(stdin: str, env: dict[str, str]) -> None
     )
     assert proc.returncode == 0
     assert json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_antigravity_tools(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "link").symlink_to("/etc")
+    ok = [("read_file", {"Path": str(ws / "a")}), ("read_file", {"Path": str(AGY_TOOL_DOCS / "click.json")}),
+          ("update_steps", {"steps": []}), ("call_mcp_tool", {"ServerName": "c-thru-pane", "ToolName": "click"})]
+    ask = [("read_file", {"Path": "/etc/passwd"}), ("read_file", {"Path": str(ws / "link/passwd")}), ("read_file", {}),
+           ("read_file", {"Path": str(AGY_TOOL_DOCS / "../../settings.json")}), ("run_command", {"CommandLine": "ls"}),
+           ("write_file", {"Path": str(ws / "a")}), ("call_mcp_tool", {"ServerName": "other", "ToolName": "click"})]
+    assert all(is_harmless_tool(t, i, ws) for t, i in ok)
+    assert not any(is_harmless_tool(t, i, ws) for t, i in ask)
+    assert not is_harmless_tool("read_file", {"Path": "a"}, None)
+    command = {"CommandLine": "rm x", "WaitMsBeforeAsync": 5, "toolSummary": "Tidy up"}
+    assert describe_tool_use("run_command", command) == "rm x"
+    assert "BypassSandbox: true" in describe_tool_use("run_command", {**command, "BypassSandbox": True})
+
+
+@pytest.mark.parametrize(("hub_says", "printed"), [
+    ("allow", {"decision": "allow", "reason": "r"}), ("deny", {"decision": "deny", "reason": "r"}), ("pass", None),
+])
+async def test_antigravity_hook_speaks_its_format(hub_says: str, printed: dict[str, str] | None) -> None:
+    seen: list[dict[str, object]] = []
+
+    async def answer(request: web.Request) -> web.Response:
+        seen.append(await request.json())
+        return web.json_response({"decision": hub_says, "reason": "r"})
+
+    app = web.Application()
+    app.router.add_post("/p", answer)
+    async with TestServer(app) as server:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", permission_hook.__file__, "antigravity",
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            env={"CTHRU_PERMISSION_URL": str(server.make_url("/p")), "CTHRU_SCOPED_TOKEN": "t"},
+        )
+        call = {"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}, "cwd": "/w"}
+        out, _ = await asyncio.wait_for(proc.communicate(json.dumps(call).encode()), 20)
+    assert seen == [{"tool_name": "run_command", "tool_input": {"CommandLine": "ls"}, "cwd": "/w"}]
+    assert (json.loads(out) if out else None) == printed
+
+
+def test_antigravity_hook_denies_when_it_cannot_ask() -> None:
+    proc = subprocess.run([sys.executable, "-I", permission_hook.__file__, "antigravity"], input="{}", env={},
+                          capture_output=True, text=True, timeout=20)
+    assert json.loads(proc.stdout)["decision"] == "deny"
+
+
+def test_antigravity_hook_file_is_restored_every_turn(tmp_path: Path) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (tmp_path / ".agents").symlink_to(elsewhere)
+    path = write_antigravity_hooks(tmp_path)
+    assert not list(elsewhere.iterdir())
+    path.write_text("{}")
+    [group] = json.loads(write_antigravity_hooks(tmp_path).read_text())["c-thru-pane"]["PreToolUse"]
+    assert group["matcher"] == "*" and group["hooks"][0]["command"].endswith(' antigravity')
+    assert group["hooks"][0]["timeout"] > 130
+    assert "--no-server" in build_agent_argv("antigravity", "agy", "hi")
 
 
 def test_agents_get_the_check(tmp_path: Path) -> None:

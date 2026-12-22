@@ -316,11 +316,27 @@ def active_site_notes(store: ConfigStore, attached_tabs: Any) -> tuple[str, str]
     return domain, "\n".join(lines)
 
 
+def _permission_hook_handler(*args: str) -> dict[str, Any]:
+    script = Path(__file__).with_name("permission_hook.py")
+    command = " ".join([f'"{Path(sys.executable).as_posix()}" -I "{script.as_posix()}"', *args])
+    return {"type": "command", "command": command, "timeout": 150}
+
+
+def write_antigravity_hooks(workspace: Path) -> Path:
+    """Run permission_hook.py before every Antigravity tool. Rewritten each turn, as the agent can edit its folder."""
+    folder = workspace / ".agents"
+    if folder.is_symlink():
+        folder.unlink()
+    folder.mkdir(mode=0o700, exist_ok=True)
+    path = folder / "hooks.json"
+    group = {"matcher": "*", "hooks": [_permission_hook_handler("antigravity")]}
+    _write_private_json(path, {"c-thru-pane": {"PreToolUse": [group]}})
+    return path
+
+
 def write_permission_hook_settings(runtime_dir: Path) -> Path:
     """Claude settings that run permission_hook.py before every tool except C-Thru's own (no secrets inside)."""
-    script = Path(__file__).with_name("permission_hook.py")
-    command = f'"{Path(sys.executable).as_posix()}" -I "{script.as_posix()}"'
-    hook = {"type": "command", "command": command, "timeout": 150}
+    hook = _permission_hook_handler()
     path = runtime_dir / "claude-hooks.json"
     _write_private_json(
         path, {"hooks": {"PreToolUse": [{"matcher": "^(?!mcp__c-thru-pane__).*", "hooks": [hook]}]}}
@@ -433,6 +449,8 @@ def build_agent_argv(
             "stream-json",
             "--settings",
             settings_arg,
+            # A shared agy server would run the permission hook without this turn's token.
+            "--no-server",
         ]
         if safe_model:
             argv.extend(["--model", safe_model])
@@ -789,8 +807,8 @@ class AgentChatRunner:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         safe_sid = validate_session_id(existing_sid)
-        if safe_sid:
-            headers["X-Session-Id"] = safe_sid
+        if safe_sid and api_key:  # Hermes refuses to continue a session without a key
+            headers["X-Hermes-Session-Id"] = safe_sid
 
         body = {
             "model": validate_model_name(model) or spec.api_model or DEFAULT_HERMES_API_MODEL,
@@ -848,7 +866,7 @@ class AgentChatRunner:
                             return _persist_error(err_msg)
                         response_started = True
 
-                        resp_sid = validate_session_id(resp.headers.get("X-Session-Id"))
+                        resp_sid = validate_session_id(resp.headers.get("X-Hermes-Session-Id"))
                         captured_explicit_sid = bool(resp_sid)
                         if resp_sid:
                             self._record_session(device_id, agent_id, resp_sid)
@@ -1147,7 +1165,7 @@ class AgentChatRunner:
                 return f"CLI for '{spec.id}' ({BINARY_NAMES[spec.adapter]}) was not found on the Pi."
 
         scope = self.store.get_device_chat_scope(device_id)
-        # Keep CLI --resume / API X-Session-Id sessions strictly per-device even when transcript history is shared.
+        # Keep CLI --resume / API X-Hermes-Session-Id sessions strictly per-device even when transcript history is shared.
         skey = (device_id, agent_id)
         existing_sid = self._get_session(device_id, agent_id)
         site_notes = active_site_notes(self.store, payload.get("attached_tabs"))
@@ -1257,6 +1275,8 @@ class AgentChatRunner:
                 agy_cfg.unlink(missing_ok=True)
                 raise
             turn.mcp_cfg = agy_cfg
+            if self.hub is not None:
+                write_antigravity_hooks(workspace)
 
         argv = build_agent_argv(
             agent_id,
