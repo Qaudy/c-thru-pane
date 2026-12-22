@@ -267,6 +267,45 @@
         <!-- Settings Pane (clear connection card + instant-save guardrails) -->
         <div id="pane-settings" class="drawer-pane active" role="region" aria-label="Configuration">
           <h1 class="pane-title">Configuration</h1>
+          <details id="automationsSection" class="settings-disclosure">
+            <summary class="disclosure-summary">
+              <span class="disclosure-title">Automations <span id="automationsCount" class="muted-count"></span></span>
+              <span class="disclosure-right"><svg class="icon disclosure-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg></span>
+            </summary>
+            <div class="disclosure-body">
+              <p class="hint">Run a prompt on a timer, or pick an element on a page (the crosshair in the composer) and press Watch to hear when it changes. They run while this browser is open.</p>
+              <div id="automationsList"></div>
+              <button id="newScheduleBtn" class="btn-subtle btn-sm" type="button">New schedule</button>
+              <form id="automationForm" class="site-note-form field hidden">
+                <input id="autoName" type="text" maxlength="80" placeholder="Name" aria-label="Name" autocomplete="off" />
+                <p id="autoTarget" class="hint automation-watch"></p>
+                <select id="autoCondition" class="automation-watch" aria-label="Tell me when it">
+                  <option value="changes">Tell me when it changes</option>
+                  <option value="below">Tell me when it goes below…</option>
+                  <option value="above">Tell me when it goes above…</option>
+                  <option value="contains">Tell me when it says…</option>
+                  <option value="not_contains">Tell me when it stops saying…</option>
+                </select>
+                <input id="autoValue" type="text" maxlength="200" placeholder="Number or text" aria-label="Number or text to compare with" autocomplete="off" />
+                <label id="autoFirstWrap" class="handoff-check"><input id="autoFirst" type="checkbox" /><span>Tell me right away (skips the second check)</span></label>
+                <input id="autoUrl" class="automation-schedule" type="url" placeholder="Page to open (optional)" aria-label="Page to open" autocomplete="off" />
+                <div class="handoff-row">
+                  <select id="autoEvery" aria-label="How often"></select>
+                  <input id="autoTime" type="time" value="08:00" aria-label="Time of day" />
+                </div>
+                <textarea id="autoPrompt" rows="2" maxlength="4000" aria-label="What should the agent do?"></textarea>
+                <select id="autoAgent" aria-label="Agent"></select>
+                <label class="handoff-check"><input id="autoReadOnly" type="checkbox" checked /><span>Read-only (recommended)</span></label>
+                <p class="hint">Read-only runs can't click, type or navigate, and Claude and Codex can't change files. Hermes and Antigravity keep their own tools.</p>
+                <p id="autoError" class="handoff-error" role="alert"></p>
+                <div class="site-note-form-actions">
+                  <button id="autoCancelBtn" class="text-action-btn" type="button">Cancel</button>
+                  <button class="btn-subtle btn-sm" type="submit">Save</button>
+                </div>
+              </form>
+            </div>
+          </details>
+
           <form id="settingsForm" class="settings-form">
             <section class="flat-section">
               <div class="section-head">

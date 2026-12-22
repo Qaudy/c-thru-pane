@@ -80,6 +80,7 @@ const state = {
   approvedDomains: new Set(), // per-agent session allowlist: `${agentId}:${host}`
   siteNotes: {}, // domain -> { your_note, agent_tips, last_used }
   siteHabits: {}, // domain -> { days, last, agents, can_trust }
+  automations: [], // this device's watches and schedules; the Hub runs the timers
   trustedSites: {}, // domain -> day added; only the user can change this
   pendingApprovals: new Map(), // id -> { record, resolve }
   auditLog: [], // bounded ring buffer (max 200)
@@ -255,6 +256,7 @@ function clearCachedChatHistory() {
   state.siteNotes = {};
   state.trustedSites = {};
   state.siteHabits = {};
+  state.automations = [];
   clearPendingSiteNotesAcks("Connection identity changed.");
   chrome.storage.local.remove(["cthru_chat_history"]).catch(() => {});
   broadcastUi({
@@ -832,6 +834,7 @@ async function buildUiStateSnapshot() {
     siteNotes: state.siteNotes || {},
     trustedSites: state.trustedSites || {},
     siteHabits: state.siteHabits || {},
+    automations: state.automations,
     attachedTabs,
     pendingApprovals: Array.from(state.pendingApprovals.values()).map((p) => p.record),
     auditLog: state.auditLog.slice(-60),
@@ -1075,6 +1078,7 @@ async function connectToHub({ reconnect = false } = {}) {
       state.siteNotes = msg.site_notes && typeof msg.site_notes === "object" ? msg.site_notes : {};
       state.trustedSites = msg.trusted_sites && typeof msg.trusted_sites === "object" ? msg.trusted_sites : {};
       state.siteHabits = msg.site_habits && typeof msg.site_habits === "object" ? msg.site_habits : {};
+      state.automations = Array.isArray(msg.automations) ? msg.automations : [];
       await setOffscreenKeepalive(true);
       if (ws !== socket || state.wsStatus !== "connected") return;
       await pushStateToHub();
@@ -1094,6 +1098,17 @@ async function connectToHub({ reconnect = false } = {}) {
     } else if (msg.type === "chat_history_sync") {
       applyHubChatHistory(msg.history, msg.scope);
       await broadcastUiState();
+    } else if (msg.type === "automations_sync") {
+      state.automations = Array.isArray(msg.automations) ? msg.automations : [];
+      await broadcastUiState();
+    } else if (msg.type === "automation_alert") {
+      // The chat_ prefix makes a click open the side panel.
+      chrome.notifications?.create(`chat_auto_${Date.now().toString(36)}`, {
+        type: "basic",
+        iconUrl: "icons/icon128.png",
+        title: `${String(msg.title || "Automation").slice(0, 80)} · C-Thru`,
+        message: String(msg.message || "").slice(0, 240),
+      }, () => void chrome.runtime.lastError);
     } else if (msg.type === "site_notes_sync") {
       if (msg.site_notes && typeof msg.site_notes === "object") {
         state.siteNotes = msg.site_notes;
@@ -1561,9 +1576,88 @@ async function startChatTurn(msg) {
       attached_tabs: attachedTabs,
       picked_element: safePicked,
       ...(msg.handoff ? { handoff: msg.handoff } : {}),
+      ...(msg.automationId ? { automation_id: msg.automationId } : {}),
     })
   );
   return { ok: true };
+}
+
+async function waitForTabLoad(tabId, signal) {
+  const until = performance.now() + 20_000;
+  while (performance.now() < until) {
+    signal.throwIfAborted();
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.status === "complete" && !isBlankOrNewTabUrl(tab.url || "")) return tab;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error("The page took too long to load.");
+}
+
+function requireAllowedPage(url) {
+  const check = checkUrlAllowed(url, state.settings.blockedDomains);
+  if (!check.allowed) throw new Error(check.reason);
+}
+
+// Opens a page the user chose to watch in a background tab outside every agent's group, reads one element, closes it.
+async function runWatchCheck({ url, selector, number }, signal) {
+  requireAllowedPage(url);
+  const { id: tabId } = await chrome.tabs.create({ url, active: false });
+  try {
+    const tab = await waitForTabLoad(tabId, signal);
+    if (new URL(tab.url).hostname !== new URL(url).hostname) {
+      return { error: `The page now opens ${new URL(tab.url).hostname}. Are you still signed in?` };
+    }
+    // Pages often show a placeholder first, so take the text once it has stopped changing.
+    let last = "";
+    for (let i = 0; i < 8; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      signal.throwIfAborted();
+      const [{ result: text = "" } = {}] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: (css) => {
+          const el = document.querySelector(css);
+          return el && !el.matches("input, textarea, select") ? el.innerText.trim().slice(0, 2000) : "";
+        },
+        args: [String(selector)],
+      });
+      if (i > 1 && text && text === last && (!number || /\d/.test(text))) return { text };
+      last = text;
+    }
+    return { text: last };
+  } finally {
+    await chrome.tabs.remove(tabId).catch(() => {});
+  }
+}
+
+const automationTabs = new Map(); // automation id -> tab it opened last time, reused so tabs don't pile up
+
+async function runAutomation(agentId, { id, name, prompt, url }, signal) {
+  if (!state.allowChat) throw new Error("Side-panel chat is disabled for this device on the Pi.");
+  if (activeChatAgents.has(agentId)) return { status: "busy" };
+  if (url) {
+    requireAllowedPage(url);
+    let tab = automationTabs.has(id) ? await chrome.tabs.get(automationTabs.get(id)).catch(() => null) : null;
+    if (tab && await tabGroups.getTabOwner(tab) === agentId) {
+      await chrome.tabs.update(tab.id, { url });
+    } else {
+      tab = await chrome.tabs.create({ url, active: false });
+      automationTabs.set(id, tab.id);
+      await cdp.enqueueTab(tab.id, async () => {
+        await tabGroups.attachTab(agentId, tab.id, resolveAgentMeta(agentId));
+        await cdp.setTabOwner(tab.id, agentId, url);
+      });
+    }
+    await waitForTabLoad(tab.id, signal);
+    await pushStateToHub();
+    await broadcastUiState();
+    if (activeChatAgents.has(agentId)) return { status: "busy" };
+  }
+  const requestId = `req_auto_${crypto.randomUUID()}`;
+  const message = `⏱ ${name}: ${prompt}`;
+  const started = await startChatTurn({ agentId, requestId, message, automationId: id });
+  if (!started.ok) throw new Error(started.error);
+  broadcastUi({ type: "ui:turn_started", agentId, requestId, text: message });
+  return { status: "started" };
 }
 
 // Moves tabs between agents. All or nothing: if one can't move, the others go back.
@@ -1654,6 +1748,8 @@ async function handleRpcRequest(msg, originSocket) {
     await settingsReady;
     rpc.check();
     if (!isValidAgentSlug(rawAgent)) throw new Error(`Invalid agent_id '${rawAgent}'`);
+    // The Hub's own timer, not an agent: must not be registered as one.
+    if (tool === "watch_check") return runWatchCheck(params, rpc.signal);
     const agentId = rawAgent.trim().toLowerCase();
     rpc.agentId = agentId;
     const agentMeta = resolveAgentMeta(agentId, rawAgentMeta);
@@ -1686,6 +1782,9 @@ async function handleRpcRequest(msg, originSocket) {
       });
       return { approved: outcome.approved, trust_sites: outcome.approved && outcome.trustSites === true };
     }
+
+    // Only the Hub's own timers send this; it is not a tool agents can call.
+    if (tool === "automation_run") return runAutomation(agentId, params, rpc.signal);
 
     // Starts another agent with its own powers, so the user approves the full brief in every mode.
     if (tool === "handoff") {
@@ -3122,6 +3221,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         const ack = await sendSiteNotesRequest({ type: "site_notes_set", domain, note });
         sendResponse(ack);
+        return;
+      }
+
+      case "ui:automation": {
+        const item = { ...msg.item };
+        if (msg.op === "create" && item.tabId) {
+          // The panel only has a scrubbed URL; the watch needs the exact one.
+          item.url = (await chrome.tabs.get(Number(item.tabId)).catch(() => null))?.url || "";
+          delete item.tabId;
+        }
+        sendResponse(await sendSiteNotesRequest({ type: "automation", op: msg.op, item }));
         return;
       }
 

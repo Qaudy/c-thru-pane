@@ -295,6 +295,7 @@ def build_ws_gateway_app(
                         "site_notes": store.list_site_notes(),
                         "trusted_sites": store.list_trusted_sites(),
                         "site_habits": store.list_site_habits(),
+                        "automations": hub.automations.snapshot(conn.device_id),
                     }
                 )
             )
@@ -478,6 +479,15 @@ def build_ws_gateway_app(
                                 err_msg = str(exc)
                         if isinstance(req_id, str) and req_id:
                             await ws.send_json({"type": "site_notes_ack", "id": req_id, "ok": ok, **({"error": err_msg} if err_msg else {})})
+                    elif mtype == "automation":
+                        if not await hub.enforce_live_device_validity(conn.device_id):
+                            break
+                        reply = {"type": "site_notes_ack", "id": data.get("id"), "ok": True}
+                        try:
+                            await hub.automations.handle(conn.device_id, data.get("op"), data.get("item"))
+                        except ValueError as exc:
+                            reply.update(ok=False, error=str(exc))
+                        await ws.send_json(reply)
                     elif mtype in ("site_notes_delete", "site_notes_tip_delete", "trusted_site_set", "site_habits_clear"):
                         if not await hub.enforce_live_device_validity(conn.device_id):
                             break

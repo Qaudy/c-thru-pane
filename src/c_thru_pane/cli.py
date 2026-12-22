@@ -102,6 +102,7 @@ async def _run_servers(
 
     # Fill the model-list cache now, so the first browser to connect does not wait for it.
     warm_models = asyncio.create_task(asyncio.to_thread(hub.list_agents))
+    automations = asyncio.create_task(hub.automations.run_forever())
 
     print("C-Thru Pane Hub running:")
     print(f"  Extension WS Gateway (expose via tailscale serve): ws://127.0.0.1:{ws_port}/ws")
@@ -125,6 +126,7 @@ async def _run_servers(
         await stop_event.wait()
     finally:
         warm_models.cancel()
+        automations.cancel()
         await ws_runner.cleanup()
         await mcp_runner.cleanup()
 

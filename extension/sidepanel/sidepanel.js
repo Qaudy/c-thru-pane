@@ -1600,6 +1600,15 @@ function renderContextBar() {
 
     chip.append(icon, label, x);
     pickedWrap.appendChild(chip);
+    if (pickedElement.element.selector) {
+      const watch = document.createElement("button");
+      watch.type = "button";
+      watch.className = "tab-chip";
+      watch.textContent = "Watch";
+      watch.title = "Tell me when this changes";
+      watch.addEventListener("click", () => openAutomationForm(pickedElement));
+      pickedWrap.appendChild(watch);
+    }
   } else {
     pickedWrap.classList.add("hidden");
   }
@@ -2172,6 +2181,7 @@ function renderAll({ forceSettings = false } = {}) {
   renderApprovals();
   renderSiteNotes();
   renderTrustedSites();
+  renderAutomations();
   renderContextBar();
   renderAudit();
   renderSettings({ force: forceSettings });
@@ -2757,6 +2767,160 @@ $("chatForm").addEventListener("submit", async (e) => {
     input.value = "";
     resizeChatInput();
   }
+});
+
+// --- Automations ---
+
+const WEEKDAYS = [0, 1, 2, 3, 4];
+const CADENCES = {
+  watch: [[5, "Every 5 minutes"], [15, "Every 15 minutes"], [30, "Every 30 minutes"], [60, "Every hour"], [360, "Every 6 hours"], [1440, "Every day"]],
+  schedule: [["weekdays", "Weekdays at"], ["daily", "Every day at"], ["weekly", "Every Monday at"], [60, "Every hour"], [360, "Every 6 hours"]],
+};
+let watchTarget = null; // the picked element while the form makes a watch
+
+function describeAutomation(item) {
+  const cadence = item.every
+    ? CADENCES.watch.find(([value]) => value === item.every)?.[1] || `Every ${item.every} minutes`
+    : `${item.days.length === 7 ? "Every day" : item.days.length === 1 ? "Mondays" : "Weekdays"} ${item.at}`;
+  if (item.kind === "schedule") return `${getAgentMeta(item.agent).name} · ${cadence}${item.read_only ? " · read-only" : ""}`;
+  const condition = { changes: "changes", below: "below", above: "above", contains: "says", not_contains: "stops saying" }[item.condition];
+  return [`${condition} ${item.target}`.trim(), item.value && `now ${item.value.slice(0, 40)}`, cadence].filter(Boolean).join(" · ");
+}
+
+async function automationAction(op, item) {
+  const res = await sendBg({ type: "ui:automation", op, item });
+  if (!res?.ok) showLocalError(res?.error || "Could not update the automation.");
+}
+
+function renderAutomations() {
+  const items = currentState?.automations || [];
+  $("automationsCount").textContent = items.length ? `(${items.length})` : "";
+  const open = new Set([...$("automationsList").querySelectorAll("details[open]")].map((el) => el.dataset.id));
+  $("automationsList").replaceChildren(...items.map((item) => {
+    const row = document.createElement("details");
+    row.className = "automation-row";
+    row.dataset.id = item.id;
+    row.open = open.has(item.id);
+    const summary = document.createElement("summary");
+    const name = document.createElement("span");
+    name.className = "site-note-domain";
+    name.textContent = `${item.enabled ? "" : "⏸ "}${item.name}`;
+    const meta = document.createElement("span");
+    meta.className = "hint";
+    meta.textContent = describeAutomation(item);
+    meta.title = meta.textContent;
+    summary.append(name, meta);
+    row.append(summary);
+    if (item.status) {
+      const status = document.createElement("p");
+      status.className = "hint";
+      status.textContent = item.status;
+      row.append(status);
+    }
+    for (const entry of [...item.history].reverse().slice(0, 5)) {
+      const line = document.createElement("p");
+      line.className = "hint";
+      line.textContent = `${entry.at.replace("T", " ")}  ${entry.text}`;
+      row.append(line);
+    }
+    const actions = document.createElement("div");
+    actions.className = "site-note-form-actions";
+    for (const [op, label] of [["run", "Run now"], item.enabled ? ["pause", "Pause"] : ["resume", "Resume"], ["delete", "Delete"]]) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "text-action-btn";
+      btn.textContent = label;
+      btn.setAttribute("aria-label", `${label}: ${item.name}`);
+      btn.addEventListener("click", () => automationAction(op, { id: item.id }));
+      actions.append(btn);
+    }
+    row.append(actions);
+    return row;
+  }));
+}
+
+function updateAutomationForm() {
+  const kind = watchTarget ? "watch" : "schedule";
+  for (const el of $("automationForm").querySelectorAll(".automation-watch")) el.classList.toggle("hidden", kind !== "watch");
+  for (const el of $("automationForm").querySelectorAll(".automation-schedule")) el.classList.toggle("hidden", kind !== "schedule");
+  const changes = $("autoCondition").value === "changes";
+  $("autoValue").classList.toggle("hidden", kind !== "watch" || changes);
+  $("autoFirstWrap").classList.toggle("hidden", kind !== "watch" || !changes);
+  $("autoTime").classList.toggle("hidden", /^\d+$/.test($("autoEvery").value));
+}
+
+function openAutomationForm(picked) {
+  watchTarget = picked;
+  const kind = picked ? "watch" : "schedule";
+  $("automationForm").reset();
+  $("autoError").textContent = "";
+  $("autoName").value = picked ? (picked.tabTitle || "").slice(0, 80) : "";
+  $("autoTarget").textContent = picked ? `Watching: ${picked.element.text || picked.element.tag}` : "";
+  $("autoPrompt").placeholder = picked
+    ? "Then ask an agent to… (optional)"
+    : "What should the agent do? e.g. Summarise what's new on this page";
+  const option = ([value, label]) => {
+    const el = document.createElement("option");
+    el.value = String(value);
+    el.textContent = label;
+    return el;
+  };
+  $("autoEvery").replaceChildren(...CADENCES[kind].map(option));
+  if (picked) $("autoEvery").value = "60";
+  $("autoAgent").replaceChildren(...getAgentsList()
+    .filter((agent) => agent.adapter !== "mcp" && agent.installed !== false)
+    .map((agent) => option([agent.id, agent.name])));
+  $("autoAgent").value = selectedAgent;
+  updateAutomationForm();
+  switchView("drawer", "settings");
+  $("automationsSection").open = true;
+  $("automationForm").classList.remove("hidden");
+  $("newScheduleBtn").classList.add("hidden");
+  $("autoName").focus();
+}
+
+function closeAutomationForm() {
+  watchTarget = null;
+  $("automationForm").classList.add("hidden");
+  $("newScheduleBtn").classList.remove("hidden");
+}
+
+$("newScheduleBtn").addEventListener("click", () => openAutomationForm(null));
+$("autoCancelBtn").addEventListener("click", closeAutomationForm);
+$("autoCondition").addEventListener("change", updateAutomationForm);
+$("autoEvery").addEventListener("change", updateAutomationForm);
+
+$("automationForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const every = $("autoEvery").value;
+  const days = { weekdays: WEEKDAYS, daily: [0, 1, 2, 3, 4, 5, 6], weekly: [0] }[every];
+  const item = {
+    kind: watchTarget ? "watch" : "schedule",
+    name: $("autoName").value,
+    prompt: $("autoPrompt").value,
+    agent: $("autoAgent").value,
+    read_only: $("autoReadOnly").checked,
+    ...(days ? { at: $("autoTime").value, days } : { every: Number(every) }),
+    ...(watchTarget
+      ? {
+          tabId: watchTarget.tabId,
+          selector: watchTarget.element.selector,
+          condition: $("autoCondition").value,
+          target: $("autoCondition").value === "changes" ? "" : $("autoValue").value,
+          first_change: $("autoFirst").checked,
+        }
+      : { url: $("autoUrl").value.trim() }),
+  };
+  const res = await sendBg({ type: "ui:automation", op: "create", item });
+  if (!res?.ok) {
+    $("autoError").textContent = res?.error || "Could not save.";
+    return;
+  }
+  if (watchTarget) {
+    pickedElement = null;
+    renderContextBar();
+  }
+  closeAutomationForm();
 });
 
 // --- Handoff ---

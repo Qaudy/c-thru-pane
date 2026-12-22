@@ -909,6 +909,30 @@
     pickerLabelEl.textContent = `Click to ask ${pickerAgent?.name || "agent"} · <${tag}${idPart}> (Esc cancels)`;
   }
 
+  // A selector that should still find the element after a reload; "" when there is none (shadow DOM).
+  function cssPath(el) {
+    const unique = (css) => {
+      try {
+        return document.querySelectorAll(css).length === 1;
+      } catch {
+        return false;
+      }
+    };
+    const parts = [];
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+      const attr = ["id", "data-testid"].find((name) => node.getAttribute(name));
+      if (attr) {
+        const css = `[${attr}="${CSS.escape(node.getAttribute(attr))}"]`;
+        if (unique(css)) return [css, ...parts].join(" > ");
+      }
+      const twins = [...(node.parentElement?.children || [])].filter((c) => c.tagName === node.tagName);
+      const tag = CSS.escape(node.tagName.toLowerCase());
+      parts.unshift(twins.length > 1 ? `${tag}:nth-of-type(${twins.indexOf(node) + 1})` : tag);
+    }
+    const css = parts.join(" > ");
+    return unique(css) ? css : "";
+  }
+
   function onPickerClick(e) {
     if (!pickerActive || !e.isTrusted) return;
     e.preventDefault();
@@ -940,6 +964,7 @@
           id: el.id || "",
           role: el.getAttribute("role") || "",
           sensitive,
+          selector: sensitive ? "" : cssPath(el),
           text,
           rect: {
             x: Math.round(r.left),

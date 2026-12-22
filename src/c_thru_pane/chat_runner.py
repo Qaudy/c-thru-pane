@@ -1054,6 +1054,9 @@ class AgentChatRunner:
         turn = self._running[key] = _ChatTurn(request_id, task, ws=ws)
         error = None
         cancelled = False
+        automation = self.hub.automations.get(device_id, payload.get("automation_id")) if self.hub is not None else None
+        if automation and automation["read_only"]:
+            self.hub.read_only_turns.add(key)
         try:
             try:
                 async with asyncio.timeout(self.wall_timeout) as wall:
@@ -1089,6 +1092,11 @@ class AgentChatRunner:
                 pass
         finally:
             self._running.pop(key)
+            if self.hub is not None:
+                self.hub.read_only_turns.discard(key)
+                if automation:
+                    stopped = "Stopped before it finished" if cancelled or turn.cancel_requested else None
+                    await self.hub.automations.finished(device_id, automation["id"], error or stopped)
 
     def _read_handoff(self, device_id: str, agent_id: str, raw: Any, scope: str) -> tuple[str, str] | None:
         """The agent this task came from and, if asked for, its last reply."""
@@ -1154,7 +1162,9 @@ class AgentChatRunner:
             untrusted = self.hub.untrusted_chat_sites(device_id, agent_id)
             await self.hub.record_habit(agent_id, tabs)
             self.hub._audit("chat_turn", device_id=device_id, agent_id=agent_id)
-        read_only = spec.adapter == "codex" and bool(untrusted)
+        unattended = self.hub is not None and skey in self.hub.read_only_turns
+        read_only = spec.adapter == "codex" and (bool(untrusted) or unattended)
+        automation = self.hub.automations.get(device_id, payload.get("automation_id")) if self.hub is not None else None
         prompt = build_prompt_with_context(
             raw_message,
             device_id=device_id,
@@ -1163,7 +1173,14 @@ class AgentChatRunner:
             site_notes=None if already_sent else site_notes,
             handoff=handoff,
         )
-        if read_only:
+        if automation:
+            note = f"This turn was started by the user's automation \"{automation['name']}\"; they may not be watching."
+            if unattended:
+                note += " It is read-only: don't click, type, navigate or change anything. Report what you find."
+            if automation["kind"] == "watch":
+                note += "\nThe watched text is now:\n" + frame_untrusted_browser_data("watch", automation.get("value", ""))
+            prompt = f"[C-Thru: {note}]\n\n{prompt}"
+        if read_only and untrusted:
             prompt = (
                 f"[C-Thru: your shell is read-only in this chat because it involves {', '.join(untrusted)}, which the "
                 "user has not trusted. If you need to change files or use the network, tell them they can add the site "

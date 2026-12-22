@@ -19,8 +19,9 @@ from aiohttp import web
 from . import __version__
 from .activity import append_activity
 from .agents import AgentSpec, discover_agents, resolve_agent_spec
+from .automations import Automations
 from .config import LOCAL_FILE_SITE, CompanionRecord, ConfigStore, DeviceRecord, can_trust_site
-from .protocol import BROWSER_NAMES, MUTATING_TOOLS, RAW_OUTPUT_TOOLS
+from .protocol import BROWSER_NAMES, MUTATING_TOOLS, RAW_OUTPUT_TOOLS, READ_ONLY_TOOLS
 from .security import (
     ActionRateLimiter,
     check_url_allowed,
@@ -177,6 +178,8 @@ class BridgeHub:
         self._last_wake: dict[str, float] = {}
         self.devices: dict[str, ConnectedDevice] = {}
         # (agent, site) -> browser actions since that agent last saved a tip or was reminded to
+        self.automations = Automations(self)
+        self.read_only_turns: set[tuple[str, str]] = set()  # (device, agent) running unattended, read-only
         self._actions_since_tip: dict[tuple[str, str], int] = {}
         self._active_sockets: dict[str, set[web.WebSocketResponse]] = {}
         self._device_locks: dict[str, asyncio.Lock] = {}
@@ -291,6 +294,9 @@ class BridgeHub:
             "agent_id": agent_id, "device_id": device_id, "tool": tool,
             "detail": self.store.sanitize_site_note_text(detail)[:500],
         }
+        if (device_id, agent_id) in self.read_only_turns:
+            self._audit("agent_tool", decision="denied", reason="read_only_run", **logged)
+            return "deny", "This scheduled run is read-only: report what you see and what you would do."
         conn = self.devices.get(device_id)
         if conn:  # a tab may have moved to another site since the last browser call
             self.note_chat_sites(device_id, agent_id, (t.get("url") for t in conn.attached_tabs.get(agent_id, [])))
@@ -863,6 +869,11 @@ class BridgeHub:
             raise HubError(
                 f"Device '{conn.device_id}' is currently PAUSED via the browser's Kill/Pause switch."
             )
+        if (conn.device_id, agent_id) in self.read_only_turns:
+            # Enforced here, not in the browser, so a service-worker restart can't drop it.
+            used = [step.get("tool") for step in params.get("steps") or []] if tool == "batch" else [tool]
+            if any(name not in READ_ONLY_TOOLS | {"scroll", "hover", "chat_post"} for name in used):
+                raise HubError("This scheduled run is read-only: report what you see and what you would do.")
         if tool == "batch":
             steps = params.get("steps") or []
             mutating_cost = sum(
@@ -919,7 +930,7 @@ class BridgeHub:
             self._run_tool_event_hooks(conn.device_id, agent_id, tool)
             await conn.ws.send_str(json.dumps(payload, allow_nan=False))
             result = await asyncio.wait_for(fut, timeout=timeout)
-            if tool != "agent_permission":
+            if tool not in ("agent_permission", "watch_check", "automation_run"):
                 site = urlparse(str(result.get("url") or "")).hostname if isinstance(result, dict) else None
                 self._audit(
                     "tool_ok", device_id=conn.device_id, agent_id=agent_id, tool=tool, **({"site": site} if site else {})
