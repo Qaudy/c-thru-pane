@@ -2,7 +2,7 @@
 
 All notable changes to **C-Thru Pane** are documented here.
 
-## Unreleased
+## v1.0.3 — 2026-12-22
 
 ### Added
 - **Site notes agents actually use:** side-panel chat now includes the saved tips for the site in the active tab (that site only, and only when they are new to the chat). Each site keeps an optional note of yours, which agents cannot change, and up to 8 short dated tips from agents. Existing notes are converted automatically.
@@ -10,6 +10,7 @@ All notable changes to **C-Thru Pane** are documented here.
 - **Automatic tidy-up:** sites no agent has used for 90 days move to `site_notes.archive.json` the next time notes are saved. Sites with a note of yours are never archived.
 
 ### Changed
+- Side-panel Claude streams its reply token by token and needs fewer model round-trips per turn.
 - `site_notes_get` without a domain returns site names only, and `site_notes_set` adds one tip at a time (`replaces` fixes or deletes one) for sites open in the agent's attached tabs. `example.com` and `www.example.com` now share an entry.
 
 ### Fixed
