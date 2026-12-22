@@ -7,6 +7,7 @@ All notable changes to **C-Thru Pane** are documented here.
 ### Added
 - **Asks before an agent uses your Hub machine:** when a side-panel chat involves a site you haven't trusted, Claude's own tools (shell, files, web fetches) need your approval, shown in full in the panel. **Allow, and trust this site** stops the questions for that site. Codex runs with a read-only sandbox in those chats. Trust is set only by you, under **Settings → Trusted Sites**; email, social and forum sites always ask.
 - **Lasting activity log:** what agents did is kept across Hub restarts in `activity.jsonl` (private, secrets redacted, size-limited). Read it with `cthru log`.
+- **Every side-panel agent starts with the page:** Codex, Antigravity and Hermes now get the snapshot of the active tab that only Claude had, which saves them a step.
 
 ### Fixed
 - Very long text could freeze the Hub for half a minute while it was checked for secrets.

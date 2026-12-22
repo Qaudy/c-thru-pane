@@ -9,7 +9,7 @@ import signal
 import stat
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
 import pytest
@@ -1365,3 +1365,26 @@ async def test_claude_turn_without_snapshot_when_read_fails_or_no_usable_tab(tmp
     ]
     info, calls = await _run_echo_turn(tmp_path / "b", unusable, never)
     assert calls == [] and "Snapshot of tab_id" not in info["stdin"]
+
+
+@pytest.mark.parametrize("agent_id", ["codex", "antigravity", "hermes"])
+async def test_every_agent_gets_the_page_snapshot(tmp_path: Path, agent_id: str):
+    seen = tmp_path / "stdin"
+    script = tmp_path / "agent"
+    script.write_text(f"#!{sys.executable}\nimport sys\nopen({str(seen)!r}, 'w').write(sys.stdin.read())\n")
+    script.chmod(0o755)
+    store = ConfigStore(tmp_path / "cfg")
+    hub = BridgeHub(store, which_fn=lambda b: str(script))
+    hub.execute_mcp_tool = AsyncMock(return_value=[{"type": "text", "text": "PAGE-CONTENT"}])
+    runner = AgentChatRunner(store, hub=hub, hermes_transport="cli")
+    payload = {"request_id": "r", "agent_id": agent_id, "message": "hi",
+               "attached_tabs": [{"tab_id": 9, "url": "https://a.example/", "active": True}]}
+    with patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=str(script)):
+        await asyncio.wait_for(runner.handle_chat_send("d", _FakeWS(), payload), 10)
+    assert "PAGE-CONTENT" in seen.read_text()
+
+    if agent_id == "hermes":
+        runner = AgentChatRunner(store, hub=hub, hermes_transport="api")
+        runner._run_hermes_api_turn = AsyncMock(return_value=None)
+        await runner.handle_chat_send("d", _FakeWS(), payload)
+        assert "PAGE-CONTENT" in runner._run_hermes_api_turn.await_args.kwargs["prompt"]

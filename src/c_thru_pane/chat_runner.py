@@ -269,6 +269,10 @@ PAGE_SNAPSHOT_TIMEOUT = 2.5
 PAGE_SNAPSHOT_MAX_CHARS = 12_000
 
 
+def add_page_snapshot(prompt: str, snapshot: str) -> str:
+    return prompt.replace("\nUser request:\n", f"\n{snapshot}\n\nUser request:\n", 1) if snapshot else prompt
+
+
 def pick_snapshot_tab(attached_tabs: Any) -> int | None:
     """The agent's active attached tab (else its first) that is neither blocked nor blank."""
     if not isinstance(attached_tabs, list):
@@ -1148,7 +1152,11 @@ class AgentChatRunner:
         self.store.append_chat_entries(device_id, agent_id, [user_record], scope=scope)
 
         selected_model = validate_model_name(payload.get("model"))
+        has_snapshot = False
         if spec.adapter == "hermes" and eff_transport in {"api", "auto"}:
+            if self.hub is not None and (snapshot_tab := pick_snapshot_tab(payload.get("attached_tabs"))) is not None:
+                has_snapshot = True
+                prompt = add_page_snapshot(prompt, await self._page_snapshot(device_id, agent_id, snapshot_tab))
             api_result = await self._run_hermes_api_turn(
                 spec=spec,
                 device_id=device_id,
@@ -1174,7 +1182,7 @@ class AgentChatRunner:
         # Read the active tab while the CLI starts (~1s), so the model can act on refs in its first step
         # instead of spending round-trips discovering the page.
         snapshot_task: asyncio.Task[str] | None = None
-        if spec.adapter == "claude" and self.hub is not None:
+        if self.hub is not None and not has_snapshot:
             snapshot_tab = pick_snapshot_tab(payload.get("attached_tabs"))
             if snapshot_tab is not None:
                 snapshot_task = asyncio.create_task(self._page_snapshot(device_id, agent_id, snapshot_tab))
@@ -1261,9 +1269,7 @@ class AgentChatRunner:
         try:
             async with asyncio.timeout(self.idle_timeout) as idle:
                 if snapshot_task is not None:
-                    snapshot = await snapshot_task
-                    if snapshot:
-                        prompt = prompt.replace("\nUser request:\n", f"\n{snapshot}\n\nUser request:\n", 1)
+                    prompt = add_page_snapshot(prompt, await snapshot_task)
                 if use_stdin and proc.stdin is not None:
                     try:
                         stdin_payload = (
