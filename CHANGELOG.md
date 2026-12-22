@@ -11,6 +11,8 @@ All notable changes to **C-Thru Pane** are documented here.
 - **Easier updates:** when newer files are in the extension's folder, the side panel offers a one-click **Reload**. It also says when the Hub is the older one, and `cthru status` and `cthru doctor` name any browser on a different version.
 - **Learns the sites you use:** C-Thru counts, on your Hub only, how many days you chat about each site and with which agent. **Settings → Sites You Use** shows the list, suggests trusting sites you use often, and can clear the history. It never trusts a site by itself.
 - **Hand off to another agent:** **Hand off** on the newest reply passes the task, the tabs you tick and the last reply to another agent. Agents can ask to do it themselves with the new `handoff` tool, which always needs your approval of the full brief.
+- **Watches:** pick an element on a page and press **Watch** to get a notification when it changes, passes a number, or says something. Checks open the page briefly in a background tab and use no AI. Optionally an agent then takes over with a prompt.
+- **Schedules:** run a prompt with an agent on a timer, under **Settings → Automations**. Runs are read-only unless you say otherwise, and pause themselves after three failures.
 
 ### Fixed
 - Checkboxes and fields wrapped in their label (`<label><input> I agree</label>`) now show their name to agents, and can be found by it.

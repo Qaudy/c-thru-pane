@@ -622,7 +622,8 @@ assert.equal(
 );
 
 // Browser API doubles exercise the background modules through their real entry points.
-const { CdpEngine, REF_REGISTRY_FN } = await import("../extension/background/cdp_engine.js");
+const { CdpEngine } = await import("../extension/background/cdp_engine.js");
+const { REF_REGISTRY_FN } = await import("../extension/background/page_scripts.js");
 const { TabGroupManager } = await import("../extension/background/tab_groups.js");
 
 function event() {
