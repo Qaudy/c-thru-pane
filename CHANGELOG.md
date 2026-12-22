@@ -2,7 +2,7 @@
 
 All notable changes to **C-Thru Pane** are documented here.
 
-## Unreleased
+## v1.1.0 — 2026-12-22
 
 ### Added
 - **Asks before an agent uses your Hub machine:** when a side-panel chat involves a site you haven't trusted, Claude's own tools (shell, files, web fetches) need your approval, shown in full in the panel. **Allow, and trust this site** stops the questions for that site. Codex runs with a read-only sandbox in those chats. Trust is set only by you, under **Settings → Sites You Use**; email, social, forum and code-hosting sites always ask.
