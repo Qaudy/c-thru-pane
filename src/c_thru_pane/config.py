@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from .security import generate_token, hash_token, normalize_agent_id, validate_device_id, validate_session_id, verify_token
 
@@ -97,6 +97,21 @@ def _ensure_workspace_dir(path: Path) -> None:
     if path.is_symlink():
         raise ValueError("Workspace directory cannot be a symlink")
     _ensure_private_dir(path)
+
+
+# Sites that mostly show text written by other people: trusting the site would mean trusting strangers.
+UNTRUSTABLE_SITES = (
+    "bsky.app", "discord.com", "facebook.com", "instagram.com", "linkedin.com", "mail.google.com", "mail.proton.me",
+    "mail.yahoo.com", "messenger.com", "news.ycombinator.com", "outlook.com", "outlook.live.com",
+    "outlook.office.com", "outlook.office365.com", "pinterest.com", "quora.com", "reddit.com", "slack.com",
+    "stackexchange.com", "stackoverflow.com", "t.me", "teams.microsoft.com", "telegram.org", "threads.net",
+    "tiktok.com", "tumblr.com", "twitter.com", "web.whatsapp.com", "whatsapp.com", "x.com", "youtube.com",
+)
+LOCAL_FILE_SITE = "a local file"
+
+
+def can_trust_site(domain: str) -> bool:
+    return domain != LOCAL_FILE_SITE and not any(domain == s or domain.endswith(f".{s}") for s in UNTRUSTABLE_SITES)
 
 
 def _write_private_text(path: Path, text: str) -> None:
@@ -805,6 +820,67 @@ class ConfigStore:
             except OSError:
                 pass
 
+    # --- Trusted sites (set by the user in the browser only) and the sites each chat has seen ---
+
+    @property
+    def trusted_sites_path(self) -> Path:
+        return self.config_dir / "trusted_sites.json"
+
+    def _read_map(self, path: Path, key: str) -> dict[str, Any]:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))[key]
+        except (OSError, ValueError, KeyError, TypeError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def list_trusted_sites(self) -> dict[str, str]:
+        """Exact domains the user trusts -> the day they were added."""
+        with self._locked(exclusive=False):
+            sites = self._read_map(self.trusted_sites_path, "sites")
+        return {dom: str(day)[:10] for dom, day in sites.items() if can_trust_site(dom)}
+
+    def set_site_trusted(self, domain: str, trusted: bool) -> None:
+        dom = self.normalize_site_domain(domain)
+        if trusted and not can_trust_site(dom):
+            raise ValueError(f"{dom} shows messages or posts from other people, so C-Thru always asks there.")
+        with self._locked(exclusive=True):
+            sites = self._read_map(self.trusted_sites_path, "sites")
+            sites.pop(dom, None)
+            if trusted:
+                sites[dom] = date.today().isoformat()
+            _write_private_json(self.trusted_sites_path, {"version": 1, "sites": sites})
+
+    @property
+    def _chat_sites_path(self) -> Path:
+        return self.chats_dir / "sites.json"
+
+    def chat_sites(self, device_id: str, agent_id: str) -> list[str]:
+        """Sites whose content may be in this chat's memory. Survives Hub restarts, like the session."""
+        with self._locked(exclusive=False):
+            return list(self._read_map(self._chat_sites_path, "chats").get(f"{device_id}/{agent_id}", []))
+
+    def add_chat_sites(self, device_id: str, agent_id: str, sites: Iterable[str]) -> None:
+        known = self.chat_sites(device_id, agent_id)
+        new = sorted(set(sites) - set(known))
+        if not new:
+            return
+        with self._locked(exclusive=True):
+            chats = self._read_map(self._chat_sites_path, "chats")
+            key = f"{device_id}/{agent_id}"
+            chats[key] = sorted({*chats.get(key, []), *new})
+            _write_private_json(self._chat_sites_path, {"chats": chats})
+
+    def clear_chat_sites(self, device_id: str, agent_id: str | None = None) -> None:
+        with self._locked(exclusive=True):
+            chats = self._read_map(self._chat_sites_path, "chats")
+            keep = {
+                k: v
+                for k, v in chats.items()
+                if (k != f"{device_id}/{agent_id}" if agent_id else not k.startswith(f"{device_id}/"))
+            }
+            if keep != chats:
+                _write_private_json(self._chat_sites_path, {"chats": keep})
+
     # --- Per-Device Persisted CLI / API Session IDs (survive Hub restarts) ---
 
     def _chat_sessions_path(self, device_id: str) -> Path:
@@ -944,7 +1020,8 @@ class ConfigStore:
     def sanitize_site_note_text(cls, raw: str) -> str:
         if not isinstance(raw, str):
             raise ValueError("Note must be a string.")
-        cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", raw).strip()
+        # Only the first MAX_SITE_NOTE_CHARS are kept; the wider cut bounds the time these patterns can take.
+        cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", raw[:20_000]).strip()
         if not cleaned:
             return ""
         # Redact credential/token patterns before saving to disk
@@ -954,7 +1031,7 @@ class ConfigStore:
             cleaned,
             flags=re.I,
         )
-        cleaned = re.sub(r"([a-z][a-z0-9+.-]*://)([^/\s@]+)@", r"\1[REDACTED]@", cleaned, flags=re.I)
+        cleaned = re.sub(r"([a-z][a-z0-9+.-]{0,30}://)([^/\s@]+)@", r"\1[REDACTED]@", cleaned, flags=re.I)
         cleaned = re.sub(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", r"\1 [REDACTED]", cleaned, flags=re.I)
         cleaned = re.sub(r"(?<![A-Za-z0-9_-])(?:ctmcp|ctadm|ctdev|ctc|cts|ct)_[A-Za-z0-9._-]+", "[REDACTED]", cleaned, flags=re.I)
         # Common token formats: JWT, AWS Access Key, GitHub, OpenAI/Anthropic, Slack

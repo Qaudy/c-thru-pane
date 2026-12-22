@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
+import unicodedata
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from urllib.parse import urlparse
 
 from aiohttp import web
 
+from .activity import append_activity
 from .agents import AgentSpec, discover_agents, resolve_agent_spec
-from .config import CompanionRecord, ConfigStore, DeviceRecord
+from .config import LOCAL_FILE_SITE, can_trust_site, CompanionRecord, ConfigStore, DeviceRecord
 from .protocol import BROWSER_NAMES, MUTATING_TOOLS, RAW_OUTPUT_TOOLS
 from .security import (
     ActionRateLimiter,
@@ -45,6 +48,39 @@ class HubError(RuntimeError):
     def __init__(self, message: str, *, browser_detail: str | None = None):
         super().__init__(message)
         self.browser_detail = browser_detail
+
+
+logger = logging.getLogger("c_thru_pane.hub")
+
+MAX_REVIEW_CHARS = 60_000
+# Built-in tools that only touch the agent's own notes or load local instructions.
+HARMLESS_TOOLS = frozenset({"TodoWrite", "ToolSearch", "Skill", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet"})
+
+
+def is_harmless_tool(tool: str, tool_input: dict[str, Any], workspace: Path | None) -> bool:
+    if tool in HARMLESS_TOOLS:
+        return True
+    if workspace is None or tool not in {"Read", "Glob", "Grep"}:
+        return False
+    # Reading is fine inside the chat's own folder. A glob can climb out with "..", so it must not.
+    raw = str(tool_input.get("file_path") or tool_input.get("path") or ".")
+    pattern = str(tool_input.get("pattern") or "") if tool == "Glob" else ""
+    if ".." in pattern or pattern.startswith(("/", "~")) or raw.startswith("~"):
+        return False
+    root = workspace.resolve()
+    return (root / raw).resolve().is_relative_to(root)
+
+
+def describe_tool_use(tool: str, tool_input: dict[str, Any]) -> str:
+    """Everything the tool would do, as text the user can judge."""
+    if tool == "Bash" and set(tool_input) <= {"command", "description", "timeout"}:
+        text = str(tool_input.get("command") or "")
+    else:
+        text = "\n".join(f"{k}: {v if isinstance(v, str) else json.dumps(v)}" for k, v in tool_input.items())
+    # Show invisible and direction-changing characters, which could make a command look like another one.
+    return "".join(
+        c if c in "\n\t" or unicodedata.category(c) not in {"Cc", "Cf"} else f"\\u{ord(c):04x}" for c in text
+    )
 
 
 TIP_REMINDER_ACTIONS = 10
@@ -205,7 +241,82 @@ class BridgeHub:
         return lock
 
     def _audit(self, event: str, **fields: Any) -> None:
-        self.audit_log.append({"ts": time.time(), "event": event, **fields})
+        entry = {"ts": time.time(), "event": event, **fields}
+        self.audit_log.append(entry)
+        try:
+            append_activity(self.store.config_dir, entry)
+        except OSError:
+            logger.warning("Could not write the activity log", exc_info=True)
+
+    # --- Ask before a chat that has read an untrusted site uses the agent's own tools ---
+
+    def note_chat_sites(self, device_id: str, agent_id: str, urls: Iterable[Any]) -> None:
+        """Remember which sites' content may have reached this side-panel chat."""
+        sites = set()
+        for url in urls:
+            if str(url or "").lower().startswith("file:"):
+                sites.add(LOCAL_FILE_SITE)
+                continue
+            try:
+                sites.add(self.store.normalize_site_domain(str(url or "")))
+            except ValueError:  # blank tab
+                continue
+        self.store.add_chat_sites(device_id, agent_id, sites)
+
+    def untrusted_chat_sites(self, device_id: str, agent_id: str) -> list[str]:
+        trusted = self.store.list_trusted_sites()
+        return [s for s in self.store.chat_sites(device_id, agent_id) if s not in trusted]
+
+    async def review_tool_use(
+        self, agent_id: str, device_id: str, tool: str, tool_input: dict[str, Any], workspace: Path | None
+    ) -> tuple[str, str]:
+        """Decide one built-in tool call of a side-panel agent: ("pass" | "allow" | "deny", reason)."""
+        if tool.startswith("mcp__c-thru-pane__") or is_harmless_tool(tool, tool_input, workspace):
+            return "pass", ""
+        detail = describe_tool_use(tool, tool_input)
+        logged = {
+            "agent_id": agent_id, "device_id": device_id, "tool": tool,
+            "detail": self.store.sanitize_site_note_text(detail)[:500],
+        }
+        conn = self.devices.get(device_id)
+        if conn:  # a tab may have moved to another site since the last browser call
+            self.note_chat_sites(device_id, agent_id, (t.get("url") for t in conn.attached_tabs.get(agent_id, [])))
+        sites = self.untrusted_chat_sites(device_id, agent_id)
+        if tool == "WebFetch":  # what it fetches enters the chat too
+            self.note_chat_sites(device_id, agent_id, [tool_input.get("url")])
+        if not sites:
+            self._audit("agent_tool", decision="not_asked", **logged)
+            return "pass", ""
+        if len(detail) > MAX_REVIEW_CHARS:
+            self._audit("agent_tool", decision="denied", reason="too_long", **logged)
+            return "deny", "This is too long for the user to review in the browser. Do it in smaller steps."
+        try:
+            _, result = await self.call_device(
+                device_id,
+                agent_id=agent_id,
+                tool="agent_permission",
+                params={
+                    "action": tool,
+                    "detail": detail,
+                    "sites": sites,
+                    "can_trust": all(can_trust_site(s) for s in sites),
+                },
+                timeout=120.0,
+            )
+        except HubError as exc:
+            self._audit("agent_tool", decision="denied", reason="no_answer", **logged)
+            return "deny", f"C-Thru could not get the user's approval, so this was not run: {exc}"
+        if result.get("approved") is not True:
+            self._audit("agent_tool", decision="denied", **logged)
+            return "deny", "The user did not approve this in the C-Thru side panel. Do not retry or work around it."
+        if result.get("trust_sites") is True:
+            for site in sites:
+                if can_trust_site(site):
+                    self.store.set_site_trusted(site, True)
+                    self._audit("site_trusted", device_id=device_id, site=site)
+            await self.broadcast_site_notes()
+        self._audit("agent_tool", decision="approved", **logged)
+        return "allow", "Approved by the user in the C-Thru side panel."
 
     def register_chat_cancel_hook(
         self, device_id: str, ws: web.WebSocketResponse, callback: Callable[[], None]
@@ -795,7 +906,11 @@ class BridgeHub:
             self._run_tool_event_hooks(conn.device_id, agent_id, tool)
             await conn.ws.send_str(json.dumps(payload, allow_nan=False))
             result = await asyncio.wait_for(fut, timeout=timeout)
-            self._audit("tool_ok", device_id=conn.device_id, agent_id=agent_id, tool=tool)
+            if tool != "agent_permission":
+                site = urlparse(str(result.get("url") or "")).hostname if isinstance(result, dict) else None
+                self._audit(
+                    "tool_ok", device_id=conn.device_id, agent_id=agent_id, tool=tool, **({"site": site} if site else {})
+                )
             return conn, result
         except asyncio.TimeoutError as exc:
             self._pending_rpcs.pop(req_id, None)
@@ -1028,6 +1143,10 @@ class BridgeHub:
             timeout=timeout,
         )
 
+        if locked_device_id:  # only side-panel chats use a device-locked token
+            tabs = conn.attached_tabs.get(clean_agent, [])
+            self.note_chat_sites(conn.device_id, clean_agent, [result.get("url"), *(t.get("url") for t in tabs)])
+
         # Screenshot / zoom_screenshot returns an MCP image block + framed metadata text
         if tool_name in {"screenshot", "zoom_screenshot"} and isinstance(result.get("data_base64"), str):
             mime = result.get("mime_type", "image/jpeg")
@@ -1109,7 +1228,11 @@ class BridgeHub:
     async def broadcast_site_notes(self) -> None:
         """Push updated site_notes.json to all connected browser extensions."""
         payload = json.dumps(
-            {"type": "site_notes_sync", "site_notes": self.store.list_site_notes()},
+            {
+                "type": "site_notes_sync",
+                "site_notes": self.store.list_site_notes(),
+                "trusted_sites": self.store.list_trusted_sites(),
+            },
             ensure_ascii=False,
         )
         for conn in list(self.devices.values()):

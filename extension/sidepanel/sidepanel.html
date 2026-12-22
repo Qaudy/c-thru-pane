@@ -373,6 +373,27 @@
 
               <details class="settings-disclosure">
                 <summary class="disclosure-summary">
+                  <span class="disclosure-title">Trusted Sites <span id="trustedSitesCount" class="muted-count"></span></span>
+                  <span class="disclosure-right">
+                    <svg class="icon disclosure-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </span>
+                </summary>
+                <div class="disclosure-body">
+                  <p class="hint">When a chat involves a site that isn't listed here, Claude asks before it runs commands or changes files on your Hub machine, and Codex can only read. Email and social sites always ask.</p>
+                  <div id="trustedSitesList" class="site-notes-list"></div>
+                  <form id="trustSiteForm" class="site-note-form">
+                    <input id="trustSiteInput" type="text" placeholder="Domain (e.g. app.stripe.com)" aria-label="Domain to trust" autocomplete="off" />
+                    <div class="site-note-form-actions">
+                      <button class="btn-subtle btn-sm" type="submit">Trust site</button>
+                    </div>
+                  </form>
+                </div>
+              </details>
+
+              <details class="settings-disclosure">
+                <summary class="disclosure-summary">
                   <span class="disclosure-title">Site Notes <span id="siteNotesCount" class="muted-count"></span></span>
                   <span class="disclosure-right">
                     <span id="siteNotesSavedToast" class="saved-toast hidden" role="status" aria-live="polite">Saved</span>

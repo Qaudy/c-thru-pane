@@ -30,7 +30,9 @@ All Hub config files live under `~/.cthru` (`0700` directory, `0600` files; lega
 - Side-panel chat adapters launch allowlisted CLIs (`agy`, `claude`, `codex`, `hermes`) via `create_subprocess_exec` (never shell strings). Claude, Codex, and Hermes receive prompts over `stdin` rather than command-line arguments, keeping prompts out of process lists and avoiding OS argument-length limits.
 - Session IDs, model names, device IDs, and Hermes profile names pass strict regex validators to prevent flag injection.
 - Claude side-panel turns receive a transient `0600` `O_NOFOLLOW` scoped MCP config outside the agent workspace, revoked immediately when the turn finishes or cancels.
-- Side-panel agents keep their own tools (including shell and file access) under your CLI permission settings. A hostile page on an attached tab could try to steer an agent into using them on the Hub machine, so only attach pages you trust.
+- Side-panel agents keep their own tools (including shell and file access), so a hostile page could try to steer one into using them on the Hub machine. Once a chat involves a site you have not trusted (an attached tab, a page it read, or a page Claude fetched itself), Claude's own tools need your approval in the browser, whatever your CLI settings or safety mode allow, and Codex runs with a read-only sandbox. No answer means no. Only you can trust a site, in the browser; email, social and forum sites always ask.
+- This does not cover Antigravity or Hermes, web search results, output of commands an agent ran itself, or agents used outside the side panel. Only attach pages you trust to those agents. Trusting a site trusts everything it shows, including text written by other people.
+- What agents did is logged to `activity.jsonl` in the config directory (0600, secrets redacted). An agent with shell access runs as your user and could edit that file, so treat it as a record, not as tamper-proof evidence.
 
 ## 4. Trust Boundaries & Out of Scope
 

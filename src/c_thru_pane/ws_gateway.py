@@ -293,6 +293,7 @@ def build_ws_gateway_app(
                         "chat_history_scope": chat_scope,
                         "chat_history": chat_history,
                         "site_notes": store.list_site_notes(),
+                        "trusted_sites": store.list_trusted_sites(),
                     }
                 )
             )
@@ -476,7 +477,7 @@ def build_ws_gateway_app(
                                 err_msg = str(exc)
                         if isinstance(req_id, str) and req_id:
                             await ws.send_json({"type": "site_notes_ack", "id": req_id, "ok": ok, **({"error": err_msg} if err_msg else {})})
-                    elif mtype in ("site_notes_delete", "site_notes_tip_delete"):
+                    elif mtype in ("site_notes_delete", "site_notes_tip_delete", "trusted_site_set"):
                         if not await hub.enforce_live_device_validity(conn.device_id):
                             break
                         req_id = data.get("id")
@@ -487,7 +488,15 @@ def build_ws_gateway_app(
                             err_msg = "Domain must be a string."
                         else:
                             try:
-                                if mtype == "site_notes_tip_delete":
+                                if mtype == "trusted_site_set":
+                                    trusted = data.get("trusted") is True
+                                    store.set_site_trusted(raw_dom, trusted)
+                                    hub._audit(
+                                        "site_trusted" if trusted else "site_untrusted",
+                                        device_id=conn.device_id,
+                                        site=raw_dom[:253],
+                                    )
+                                elif mtype == "site_notes_tip_delete":
                                     store.delete_site_tip(raw_dom, str(data.get("tip") or ""))
                                 else:
                                     store.delete_site_note(raw_dom)

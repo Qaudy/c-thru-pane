@@ -78,7 +78,8 @@ const state = {
   paused: false,
   policyRevision: 0,
   approvedDomains: new Set(), // per-agent session allowlist: `${agentId}:${host}`
-  siteNotes: {}, // domain -> { note, updated_at, updated_by }
+  siteNotes: {}, // domain -> { your_note, agent_tips, last_used }
+  trustedSites: {}, // domain -> day added; only the user can change this
   pendingApprovals: new Map(), // id -> { record, resolve }
   auditLog: [], // bounded ring buffer (max 200)
   hubVersion: "",
@@ -248,6 +249,7 @@ function clearCachedChatHistory() {
   }
   chatHistoryByAgent.clear();
   state.siteNotes = {};
+  state.trustedSites = {};
   clearPendingSiteNotesAcks("Connection identity changed.");
   chrome.storage.local.remove(["cthru_chat_history"]).catch(() => {});
   broadcastUi({
@@ -807,6 +809,7 @@ async function buildUiStateSnapshot() {
     paused: state.paused,
     approvedDomains: Array.from(state.approvedDomains),
     siteNotes: state.siteNotes || {},
+    trustedSites: state.trustedSites || {},
     attachedTabs,
     pendingApprovals: Array.from(state.pendingApprovals.values()).map((p) => p.record),
     auditLog: state.auditLog.slice(-60),
@@ -1048,6 +1051,7 @@ async function connectToHub({ reconnect = false } = {}) {
         applyHubChatHistory(msg.chat_history, msg.chat_history_scope);
       }
       state.siteNotes = msg.site_notes && typeof msg.site_notes === "object" ? msg.site_notes : {};
+      state.trustedSites = msg.trusted_sites && typeof msg.trusted_sites === "object" ? msg.trusted_sites : {};
       await setOffscreenKeepalive(true);
       if (ws !== socket || state.wsStatus !== "connected") return;
       await pushStateToHub();
@@ -1070,6 +1074,7 @@ async function connectToHub({ reconnect = false } = {}) {
     } else if (msg.type === "site_notes_sync") {
       if (msg.site_notes && typeof msg.site_notes === "object") {
         state.siteNotes = msg.site_notes;
+        if (msg.trusted_sites && typeof msg.trusted_sites === "object") state.trustedSites = msg.trusted_sites;
         await broadcastUiState();
       }
     } else if (msg.type === "site_notes_ack") {
@@ -1476,7 +1481,7 @@ async function handleRpcRequest(msg, originSocket) {
   };
 
   const controller = new AbortController();
-  const needsApprovalBudget = MUTATING_TOOLS.has(tool) || (tool === "tabs_context" && params.create_if_empty);
+  const needsApprovalBudget = tool === "agent_permission" || MUTATING_TOOLS.has(tool) || (tool === "tabs_context" && params.create_if_empty);
   // Leave time to deliver the result before the hub's 35s / 120s deadline.
   const deadline = performance.now() + (needsApprovalBudget ? 118_000 : 33_000);
   const revision = state.policyRevision;
@@ -1527,6 +1532,29 @@ async function handleRpcRequest(msg, originSocket) {
     if (tool !== "batch" && MUTATING_TOOLS.has(tool) && !rateLimiter.allow(agentId)) {
       await setPaused(true, `Circuit breaker tripped: ${agentMeta.name} exceeded 30 actions/min`);
       throw new Error(`Circuit breaker tripped for ${agentMeta.name}; browser paused automatically.`);
+    }
+
+    // The Hub asks before an agent uses its own shell or files in a chat that involves an untrusted site.
+    // This applies in every safety mode: it protects the Hub machine, not the page.
+    if (tool === "agent_permission") {
+      const sites = (Array.isArray(params.sites) ? params.sites : []).map(String);
+      const outcome = await requestUserApproval({
+        agentId,
+        agentName: agentMeta.name,
+        agentColor: agentMeta.color,
+        tool,
+        action: String(params.action || "a tool"),
+        summary: String(params.detail || ""),
+        reason: `This would run on your Hub machine, and this chat involves ${sites.join(", ")}, which you haven't trusted.`,
+        trustSites: params.can_trust === true ? sites : [],
+      }, rpc);
+      addAudit({
+        agent: agentId,
+        tool,
+        status: outcome.approved ? "ok" : "denied",
+        detail: `${params.action}: ${String(params.detail || "").slice(0, 120)}`,
+      });
+      return { approved: outcome.approved, trust_sites: outcome.approved && outcome.trustSites === true };
     }
 
     // 0. Handle chat_post (post an agent message into the side-panel chat without touching any webpage)
@@ -2717,6 +2745,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           pending.resolve({
             approved: Boolean(msg.approved),
             allowDomain: Boolean(msg.allowDomain),
+            trustSites: Boolean(msg.trustSites),
             reason: msg.approved ? "" : "Denied by user",
           });
         }
@@ -2967,6 +2996,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
         const ack = await sendSiteNotesRequest({ type: "site_notes_set", domain, note });
+        sendResponse(ack);
+        return;
+      }
+
+      case "ui:trusted_site_set": {
+        const ack = await sendSiteNotesRequest({
+          type: "trusted_site_set",
+          domain: String(msg.domain || ""),
+          trusted: msg.trusted === true,
+        });
         sendResponse(ack);
         return;
       }

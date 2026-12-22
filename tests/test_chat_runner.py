@@ -591,7 +591,7 @@ async def test_chat_cancel_during_spawn_keeps_slot_through_cleanup(tmp_path):
     assert ws.sent[-1]["request_id"] == "first"
     assert runner._running == {}
     assert hub._scoped_tokens == {}
-    assert list(store.runtime_dir.iterdir()) == []
+    assert [p.name for p in store.runtime_dir.iterdir()] == ["claude-hooks.json"]  # reusable, holds no secrets
 
 
 async def test_chat_reaps_group_when_leader_exits_first(tmp_path):

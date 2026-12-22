@@ -1142,6 +1142,41 @@ function renderAgentPopoverList() {
   });
 }
 
+async function setTrustedSite(domain, trusted) {
+  const res = await sendBg({ type: "ui:trusted_site_set", domain, trusted });
+  if (!res?.ok) showLocalError(res?.error || "Could not update trusted sites.");
+  return Boolean(res?.ok);
+}
+
+function renderTrustedSites() {
+  const listEl = $("trustedSitesList");
+  if (!listEl) return;
+  const domains = Object.keys(currentState?.trustedSites || {}).sort();
+  $("trustedSitesCount").textContent = domains.length ? `(${domains.length})` : "";
+  listEl.replaceChildren(...domains.map((domain) => {
+    const row = document.createElement("div");
+    row.className = "site-note-header";
+    const name = document.createElement("span");
+    name.className = "site-note-domain";
+    name.textContent = domain;
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "text-action-btn";
+    removeBtn.textContent = "Remove";
+    removeBtn.setAttribute("aria-label", `Stop trusting ${domain}`);
+    removeBtn.addEventListener("click", () => setTrustedSite(domain, false));
+    row.append(name, removeBtn);
+    return row;
+  }));
+}
+
+$("trustSiteForm")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = $("trustSiteInput");
+  const domain = input.value.trim();
+  if (domain && await setTrustedSite(domain, true)) input.value = "";
+});
+
 function renderSiteNotes() {
   const listEl = $("siteNotesList");
   const countEl = $("siteNotesCount");
@@ -1302,7 +1337,10 @@ function renderApprovals() {
 
   const title = document.createElement("span");
   title.className = "approval-title";
-  title.textContent = `${item.agentName || agentMeta.name} wants to ${formatApprovalVerb(item.tool)}`;
+  const verb = item.tool === "agent_permission"
+    ? (item.action === "Bash" ? "run a command" : `use ${item.action}`)
+    : formatApprovalVerb(item.tool);
+  title.textContent = `${item.agentName || agentMeta.name} wants to ${verb}`;
   titleWrap.append(dot, title);
   head.appendChild(titleWrap);
 
@@ -1421,6 +1459,17 @@ function renderApprovals() {
       sendBg({ type: "ui:approval_response", id: item.id, approved: true, allowDomain: true });
     });
     actions.appendChild(allowDomain);
+  }
+
+  if (item.trustSites?.length) {
+    const trust = document.createElement("button");
+    trust.type = "button";
+    trust.className = "approval-domain-link";
+    trust.textContent = `Allow, and trust ${item.trustSites.join(", ")} from now on`;
+    trust.addEventListener("click", () => {
+      sendBg({ type: "ui:approval_response", id: item.id, approved: true, trustSites: true });
+    });
+    actions.appendChild(trust);
   }
 
   sheet.appendChild(actions);
@@ -2079,6 +2128,7 @@ function renderAll({ forceSettings = false } = {}) {
   renderUpdateBanner();
   renderApprovals();
   renderSiteNotes();
+  renderTrustedSites();
   renderContextBar();
   renderAudit();
   renderSettings({ force: forceSettings });

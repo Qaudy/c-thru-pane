@@ -11,6 +11,7 @@ Global flag: `-v` / `--verbose` enables debug logging.
 | `cthru serve` | `--ws-port`, `--mcp-port`, `--chat-idle-timeout`, `--chat-wall-timeout`, `--allow-legacy-shared-token`, `--hermes-transport`, `--hermes-api-url`, `--hermes-api-key-env`, `--allow-remote-hermes-api` | Run the WS Gateway (`:8765`) + localhost MCP Server (`:8766`) |
 | `cthru pair <device>` | `--label`, `--no-chat`, `--no-mcp` | Pair a browser device and print its 256-bit token (shown once, reused on reconnect) |
 | `cthru devices` | — | List paired devices, permissions, and persisted `last_seen` timestamps |
+| `cthru log` | `-n`, `--agent` | Show what agents did, kept across Hub restarts |
 | `cthru status` | `--mcp-port` | Show live connected devices, attached tabs, and Hub state |
 | `cthru doctor` | `--json`, `--ws-port`, `--mcp-port`, `--hermes-api-url` | Run non-destructive config, Hub, paired-device, systemd linger, Tailscale, and Hermes API diagnostics |
 | `cthru update` | `--dry-run`, `--no-restart`, `--repo-url` | Update C-Thru Hub (auto-restarts Linux `systemd` service or hands off cleanly on Windows) |
@@ -42,6 +43,8 @@ Global flag: `-v` / `--verbose` enables debug logging.
 - `admin.token` / `mcp.token` / `agent_tokens/<agent>.token` — local auth credentials
 - `agents.json` — optional custom agents, display names, and Hermes overrides
 - `chats/` — persisted side-panel transcripts (`devices/<device>/`, `shared/`, `sessions/`)
+- `trusted_sites.json` — sites where side-panel agents may use their own tools without asking (managed in **Settings → Trusted Sites**)
+- `activity.jsonl` — what agents did (secret-redacted; rotates to `activity.old.jsonl` at 5 MB)
 - `site_notes.json` — per-site `your_note` plus up to 8 dated `agent_tips` (secret-redacted, managed in **Settings → Site Notes**); sites unused for 90 days move to `site_notes.archive.json` unless you wrote a note there
 - `workspaces/<device>/<agent>/` — isolated CLI working directories
 - `companion.json` — saved `cthru companion` settings (browser machine)

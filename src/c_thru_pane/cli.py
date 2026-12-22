@@ -19,11 +19,13 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
 from aiohttp import web
 
+from .activity import read_activity
 from .agents import ENV_VAR_NAME_RE, VALID_TRANSPORTS, discover_agents
 from .chat_runner import (
     DEFAULT_CHAT_IDLE_TIMEOUT,
@@ -899,6 +901,23 @@ def _cmd_update(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_log(store: ConfigStore, lines: int, agent: str | None) -> int:
+    recent = deque(
+        (e for e in read_activity(store.config_dir) if agent is None or e.get("agent_id") == agent), maxlen=max(lines, 1)
+    )
+    if not recent:
+        print("Nothing logged yet.")
+    for e in recent:
+        when = datetime.fromtimestamp(float(e.get("ts") or 0)).strftime("%Y-%m-%d %H:%M:%S")
+        rest = " ".join(
+            f"{k}={json.dumps(v, ensure_ascii=False) if isinstance(v, str) and not v.isalnum() else v}"
+            for k, v in e.items()
+            if k not in {"ts", "event"}
+        )
+        print(f"{when}  {e.get('event')}  {rest}")
+    return 0
+
+
 def _cmd_doctor(store: ConfigStore, args: argparse.Namespace) -> int:
     ws_port = args.ws_port if args.ws_port is not None else store.config.ws_port
     mcp_port = args.mcp_port if args.mcp_port is not None else store.config.mcp_port
@@ -1169,6 +1188,10 @@ def main(argv: list[str] | None = None) -> int:
     p_status = sub.add_parser("status", help="Show live connected browsers from the running hub")
     p_status.add_argument("--mcp-port", type=int, default=None)
 
+    p_log = sub.add_parser("log", help="Show what agents did (kept across Hub restarts)")
+    p_log.add_argument("-n", "--lines", type=int, default=40, help="How many recent entries (default: 40)")
+    p_log.add_argument("--agent", default=None, help="Only this agent")
+
     p_tok = sub.add_parser(
         "mcp-token",
         help="Show, rotate, or revoke the local MCP bearer token (global or per-agent bound)",
@@ -1349,6 +1372,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_devices(store)
     if args.command == "revoke":
         return _cmd_revoke(store, args.device_id, mcp_port=args.mcp_port)
+    if args.command == "log":
+        return _cmd_log(store, args.lines, args.agent)
     if args.command == "status":
         return _cmd_status(store, mcp_port=args.mcp_port)
     if args.command == "mcp-token":

@@ -148,7 +148,7 @@ Password, payment, OTP fields, and uninspectable cross-origin payment iframes **
 | :--- | :--- | :--- |
 | **How-To** | **[Running, Deployment & Startup](docs/deployment-and-startup.md)** | Tailscale / SSH / TLS proxies, Linux `systemd`, macOS `launchd`, Windows Task Scheduler, WSL2, `cthru companion` wake, Updating & Uninstalling |
 | **How-To** | **[Agents, Wiring & Hermes Setup](docs/agents-and-hermes.md)** | `cthru agents` / `cthru wire`, `SKILL.md` installation, Hermes Gateway API (`cli`/`auto`/`api`), `agents.json` overrides |
-| **Reference** | **[CLI & MCP Reference](docs/cli-and-mcp-reference.md)** | All 14 `cthru` commands & flags, environment variables, `~/.cthru` layout, all 28 MCP tools, requirements |
+| **Reference** | **[CLI & MCP Reference](docs/cli-and-mcp-reference.md)** | All 15 `cthru` commands & flags, environment variables, `~/.cthru` layout, all 28 MCP tools, requirements |
 | **Runbook** | **[Troubleshooting](docs/troubleshooting.md)** | Fixes for offline status, 401 after upgrade, Windows locks, `file://` tabs, Hermes CLI, and corrupt `state.json` |
 | **Explanation** | **[Security Architecture](SECURITY.md)** & **[Design System](DESIGN.md)** | Zero-trust threat model, vulnerability reporting, and side-panel visual design tokens |
 

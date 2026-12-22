@@ -32,7 +32,7 @@ import aiohttp
 from aiohttp import web
 
 from .agents import ADAPTER_BINARIES, CHAT_ADAPTERS, VALID_TRANSPORTS, AgentSpec, discover_agents, resolve_agent_spec
-from .config import ConfigStore
+from .config import ConfigStore, _write_private_json
 from .hub import BridgeHub
 from .security import (
     LOOPBACK_HOSTS,
@@ -303,6 +303,18 @@ def active_site_notes(store: ConfigStore, attached_tabs: Any) -> tuple[str, str]
     return domain, "\n".join(lines)
 
 
+def write_permission_hook_settings(runtime_dir: Path) -> Path:
+    """Claude settings that run permission_hook.py before every tool except C-Thru's own (no secrets inside)."""
+    script = Path(__file__).with_name("permission_hook.py")
+    command = f'"{Path(sys.executable).as_posix()}" -I "{script.as_posix()}"'
+    hook = {"type": "command", "command": command, "timeout": 150}
+    path = runtime_dir / "claude-hooks.json"
+    _write_private_json(
+        path, {"hooks": {"PreToolUse": [{"matcher": "^(?!mcp__c-thru-pane__).*", "hooks": [hook]}]}}
+    )
+    return path
+
+
 def write_scoped_mcp_config(
     runtime_dir: Path,
     *,
@@ -357,6 +369,8 @@ def build_agent_argv(
     adapter: str | None = None,
     profile: str | None = None,
     model: str | None = None,
+    hook_settings: Path | None = None,
+    read_only: bool = False,
 ) -> list[str]:
     """Construct a safe argv list (never a shell string) with validated session IDs, models & Hermes profiles."""
     eff_adapter = (adapter or normalize_agent_id(agent_id)).strip().lower()
@@ -381,6 +395,8 @@ def build_agent_argv(
             argv.extend(["--model", safe_model])
         if mcp_config_path is not None:
             argv.extend(["--strict-mcp-config", "--mcp-config", str(mcp_config_path)])
+        if hook_settings is not None:
+            argv.extend(["--settings", str(hook_settings)])
         if safe_sid:
             argv.extend(["--resume", safe_sid])
         return argv
@@ -413,6 +429,8 @@ def build_agent_argv(
 
     if eff_adapter == "codex":
         model_flags = ["--model", safe_model] if safe_model else []
+        if read_only:
+            model_flags += ["--sandbox", "read-only"]
         # Hub workspaces are not git repos; without this codex refuses to start.
         # Pass `-` so codex reads the prompt from stdin (avoids Windows ~8 KB .cmd
         # arg limits, Linux E2BIG on long pastes, and exposing prompts in argv).
@@ -933,10 +951,12 @@ class AgentChatRunner:
         for key in [k for k in self._sessions if k[0] == device_id]:
             self._sessions.pop(key, None)
         self.store.clear_device_chat_sessions(device_id)
+        self.store.clear_chat_sites(device_id)
 
     async def handle_chat_reset(self, device_id: str, agent_id: str) -> None:
         self._sessions.pop((device_id, agent_id), None)
         self.store.clear_chat_session_id(device_id, agent_id)
+        self.store.clear_chat_sites(device_id, agent_id)
         self.store.reload_if_changed()
         rec = self.store.config.devices.get(device_id)
         if rec is not None and not rec.allow_chat:
@@ -1095,6 +1115,14 @@ class AgentChatRunner:
         site_notes = active_site_notes(self.store, payload.get("attached_tabs"))
         already_sent = bool(existing_sid) and self._sent_site_notes.get(skey) == site_notes
         self._sent_site_notes[skey] = site_notes
+        untrusted: list[str] = []
+        if self.hub is not None:
+            tabs = payload.get("attached_tabs")
+            tabs = tabs if isinstance(tabs, list) else []
+            self.hub.note_chat_sites(device_id, agent_id, (t.get("url") for t in tabs if isinstance(t, dict)))
+            untrusted = self.hub.untrusted_chat_sites(device_id, agent_id)
+            self.hub._audit("chat_turn", device_id=device_id, agent_id=agent_id)
+        read_only = spec.adapter == "codex" and bool(untrusted)
         prompt = build_prompt_with_context(
             raw_message,
             device_id=device_id,
@@ -1102,6 +1130,12 @@ class AgentChatRunner:
             picked_element=payload.get("picked_element"),
             site_notes=None if already_sent else site_notes,
         )
+        if read_only:
+            prompt = (
+                f"[C-Thru: your shell is read-only in this chat because it involves {', '.join(untrusted)}, which the "
+                "user has not trusted. If you need to change files or use the network, tell them they can add the site "
+                "under Settings -> Trusted sites, or start a new chat without it.]\n\n" + prompt
+            )
 
         picked_raw = payload.get("picked_element")
         picked_el = picked_raw.get("element") if isinstance(picked_raw, dict) else None
@@ -1179,6 +1213,12 @@ class AgentChatRunner:
             adapter=spec.adapter,
             profile=spec.profile,
             model=selected_model,
+            hook_settings=(
+                write_permission_hook_settings(self.store.ensure_runtime_dir())
+                if spec.adapter == "claude" and self.hub is not None
+                else None
+            ),
+            read_only=read_only,
         )
         try:
             argv = wrap_windows_cmd_shim(argv)
@@ -1193,6 +1233,7 @@ class AgentChatRunner:
             turn.scoped_token = self.hub.issue_scoped_token(agent_id, device_id)
         if turn.scoped_token:
             env["CTHRU_SCOPED_TOKEN"] = turn.scoped_token
+            env["CTHRU_PERMISSION_URL"] = f"http://127.0.0.1:{self.mcp_port}/internal/permission"
         if spec.adapter == "claude":
             # Load C-Thru's MCP tools up front: deferred tool search costs a model round-trip every turn.
             env.setdefault("ENABLE_TOOL_SEARCH", "false")

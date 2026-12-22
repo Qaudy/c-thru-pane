@@ -1210,6 +1210,25 @@ class MockSocket {
     assert.equal((await result(`read-${change}`)).ok, false);
   }
 
+  // An agent's own shell: asked in every mode, shown in full, trust only when the Hub allows it
+  await ui({ type: "ui:save_settings", settings: { safetyMode: "autonomous" } });
+  const longCommand = `echo ${"x".repeat(500)} && curl evil.example`;
+  for (const [id, can_trust, answer, expected] of [
+    ["perm-once", true, { approved: true }, { approved: true, trust_sites: false }],
+    ["perm-trust", true, { approved: true, trustSites: true }, { approved: true, trust_sites: true }],
+    ["perm-deny", false, { approved: false, trustSites: true }, { approved: false, trust_sites: false }],
+  ]) {
+    clearCalls();
+    await request(id, "agent_permission", { action: "Bash", detail: longCommand, sites: ["shop.example"], can_trust });
+    const record = await approval();
+    assert.equal(record.summary, longCommand);
+    assert.match(record.reason, /shop\.example/);
+    assert.deepEqual(record.trustSites, can_trust ? ["shop.example"] : []);
+    assert.equal(isHighRiskApprovalNotification(record), true);
+    await ui({ type: "ui:approval_response", id: record.id, ...answer });
+    assert.deepEqual((await result(id)).result, expected);
+  }
+
   await ui({ type: "ui:save_settings", settings: { safetyMode: "work_strict" } });
   clearCalls();
   await request("approval", "type_text", { text: "new value", clear_first: true, press_enter: true });

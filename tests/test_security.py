@@ -869,6 +869,13 @@ def test_site_note_secret_redaction_and_user_note_protection(tmp_path: Path) -> 
     ):
         assert leaked not in sanitized
 
+    # Runs on the event loop with agent-supplied text, so no input may make a pattern crawl
+    import time
+    for chunk in ("x", "x-", "a.", "a:", "://", "token=", "eyJaaaaaaaa.", '"', "Bearer ", "sk-", "-----BEGIN PRIVATE KEY-----"):
+        started = time.perf_counter()
+        store.sanitize_site_note_text(chunk * (60_000 // len(chunk)))
+        assert time.perf_counter() - started < 1, chunk
+
     # User-authored notes cannot be silently overwritten or deleted by any MCP agent (even slug 'user'); paused / read_only blocks writes
     store.set_site_note("app.example.com", "User curated workflow")
     hub = BridgeHub(store)

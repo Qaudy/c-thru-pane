@@ -7,6 +7,7 @@ import logging
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from aiohttp import web
@@ -426,6 +427,32 @@ def build_mcp_app(
         revoked = await hub.revoke_and_disconnect(device_id)
         return web.json_response({"device_id": device_id, "revoked": revoked})
 
+    async def handle_permission(request: web.Request) -> web.Response:
+        """Side-panel Claude's PreToolUse hook. Only the running chat turn's own token is accepted."""
+        denied = _guard_host_headers(request)
+        if denied is not None:
+            return denied
+        scoped = hub.resolve_scoped_token(_extract_bearer(request))
+        if scoped is None:
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        try:
+            body = await request.json()
+            tool, tool_input = body["tool_name"], body["tool_input"]
+            if not isinstance(tool, str) or not isinstance(tool_input, dict):
+                raise TypeError
+        except (ValueError, KeyError, TypeError):
+            return web.json_response({"error": "Invalid request"}, status=400)
+        workspace: Path | None = store.ensure_workspace(scoped.locked_device_id, scoped.agent_id)
+        # A `cd` moves the agent, and relative paths with it: only its own folder counts as harmless.
+        cwd = str(body.get("cwd") or "")
+        if Path(cwd or "/").resolve() != workspace.resolve():
+            workspace = None
+        decision, reason = await hub.review_tool_use(
+            scoped.agent_id, scoped.locked_device_id, tool, tool_input, workspace
+        )
+        return web.json_response({"decision": decision, "reason": reason})
+
+    app.router.add_post("/internal/permission", handle_permission)
     app.router.add_post("/mcp", handle_mcp_post)
     app.router.add_delete("/mcp", handle_mcp_delete)
     app.router.add_get("/internal/status", handle_internal_status)
