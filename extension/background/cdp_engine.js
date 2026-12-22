@@ -1428,13 +1428,12 @@ export class CdpEngine {
           }
           const explicit = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title');
           if (explicit) return explicit;
-          if (el.id) {
-            try {
-              const root = el.getRootNode && el.getRootNode();
-              const scope = (root && typeof root.querySelector === 'function') ? root : document;
-              const lbl = scope.querySelector('label[for="' + CSS.escape(el.id) + '"]');
-              if (lbl && lbl.innerText) return lbl.innerText;
-            } catch {}
+          for (const lbl of el.labels || []) {
+            // A wrapping label's innerText would include the options or text of a select/textarea inside it
+            const text = ['SELECT', 'TEXTAREA'].includes(el.tagName) && lbl.contains(el)
+              ? [...lbl.childNodes].filter((n) => !n.contains(el)).map((n) => n.textContent).join(' ')
+              : lbl.innerText;
+            if (text && text.trim()) return text;
           }
           if (el.tagName === 'SELECT') {
             return el.getAttribute('name') || '';
@@ -2050,7 +2049,7 @@ export class CdpEngine {
           if (isCandidate) {
             const r = node.getBoundingClientRect();
             if (r.width > 0 || r.height > 0) {
-              const label = (node.getAttribute('aria-label') || node.getAttribute('placeholder') || node.innerText || '').trim();
+              const label = (node.getAttribute('aria-label') || node.getAttribute('placeholder') || node.innerText || node.labels?.[0]?.innerText || '').trim();
               const labelLow = label.toLowerCase();
               const role = effectiveRole || tag.toLowerCase();
               const hit = isCssHit

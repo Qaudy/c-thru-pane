@@ -10,6 +10,7 @@ All notable changes to **C-Thru Pane** are documented here.
 - **Every side-panel agent starts with the page:** Codex, Antigravity and Hermes now get the snapshot of the active tab that only Claude had, which saves them a step.
 
 ### Fixed
+- Checkboxes and fields wrapped in their label (`<label><input> I agree</label>`) now show their name to agents, and can be found by it.
 - Very long text could freeze the Hub for half a minute while it was checked for secrets.
 - The whole Hub froze for several seconds while listing Antigravity's models (on browser connect and `cthru status`). The list now loads in the background.
 - `cthru doctor` warns when an older service file caps the Hub at 180 MB, which slowed side-panel agents down. New installs already use 2 GB.

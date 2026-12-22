@@ -6,6 +6,7 @@
 //   1. An attached tab can be read via MCP (tabs_context + get_page_text).
 //   2. An unattached tab cannot be read via MCP and never leaks page text.
 //   3. Denying an approval prompt in work_strict mode leaves the page unchanged.
+//   4. Every other page action (typing, forms, files, dialogs, batch, screenshots, ...) really works.
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
@@ -95,12 +96,40 @@ function startFixtureServer() {
   </body>
 </html>`;
 
+  const actionsHtml = `<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Actions</title></head>
+  <body>
+    <input id="name" aria-label="Full name" />
+    <select id="size" aria-label="Size"><option value="s">Small</option><option value="l">Large</option></select>
+    <label><input id="agree" type="checkbox" /> I agree</label>
+    <input id="file" type="file" aria-label="Attachment" />
+    <button id="ask" onclick="this.dataset.answer=String(prompt('Your code?'))">Ask me</button>
+    <button id="hoverme" onmouseenter="this.dataset.hovered='yes'">Hover me</button>
+    <div id="track" style="width:300px;height:30px;background:#ccc"><button id="knob" style="position:relative">Drag knob</button></div>
+    <div style="height:3000px"></div><p>Bottom</p>
+    <script>
+      let start = null;
+      knob.onmousedown = (e) => { start = e.clientX; };
+      window.onmouseup = (e) => { if (start !== null) knob.dataset.moved = String(Math.round(e.clientX - start)); start = null; };
+      document.getElementById("name").onkeydown = (e) => { document.body.dataset.key = e.key; };
+      console.error("SMOKE_CONSOLE_MARKER");
+      fetch("/ping");
+    </script>
+  </body>
+</html>`;
+
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       const urlPath = (req.url || "/").split("?")[0];
       if (urlPath === "/attached") {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(attachedHtml);
+        return;
+      }
+      if (urlPath === "/actions") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(actionsHtml);
         return;
       }
       if (urlPath === "/unattached") {
@@ -485,6 +514,95 @@ async function main() {
       `Expected #status to remain 'unchanged' after denied click, got: ${statusText}`
     );
     console.log("[smoke] PASS Check 3: Denied click left #status unchanged.");
+
+    // --- Check 4: every other page action works, driven only through MCP ---
+    await sendUi({ type: "ui:save_settings", settings: { safetyMode: "autonomous" } });
+    const tab = { tab_id: tabAInfo.id };
+    const act = async (name, args = {}) => {
+      const res = await mcpCallTool(name, { ...tab, ...args });
+      assert.equal(res?.result?.isError, false, `${name} failed: ${JSON.stringify(res).slice(0, 600)}`);
+      return res;
+    };
+    // javascript_eval must ask even in Autonomous mode
+    const actApproved = async (name, args) => {
+      const pending = act(name, args);
+      const record = await Promise.race([
+        pending.then(() => assert.fail(`${name} ran without asking`)),
+        waitFor(async () => (await sendUi({ type: "ui:get_state" })).state.pendingApprovals.find((a) => a.tool === name),
+          { label: `${name} approval` }),
+      ]);
+      await sendUi({ type: "ui:approval_response", id: record.id, approved: true });
+      return pending;
+    };
+    const dom = (selector, fn) => tabA.locator(selector).evaluate(fn);
+
+    await act("navigate", { url: `${httpBase}/actions` });
+    const page = extractTextContent(await act("read_page", { interactive_only: true }));
+    const ref = (label) => {
+      const line = page.split(/\r?\n/).find((l) => l.includes(label));
+      const match = line?.match(/\b(e\d+)\b/);
+      assert(match, `No ref for "${label}" in:\n${page}`);
+      return match[1];
+    };
+
+    await act("type_text", { ref: ref("Full name"), text: "Ada Lovelace" });
+    assert.equal(await dom("#name", (el) => el.value), "Ada Lovelace");
+    await act("press_key", { key: "End" });
+    assert.equal(await dom("body", (el) => el.dataset.key), "End");
+    await act("form_input", { ref: ref("Size"), value: "l" });
+    assert.equal(await dom("#size", (el) => el.value), "l");
+    await act("hover", { ref: ref("Hover me") });
+    assert.equal(await dom("#hoverme", (el) => el.dataset.hovered), "yes");
+    const knob = await tabA.locator("#knob").boundingBox();
+    const [kx, ky] = [Math.round(knob.x + 5), Math.round(knob.y + 5)];
+    await act("drag", { from_x: kx, from_y: ky, to_x: kx + 100, to_y: ky });
+    assert.equal(await dom("#knob", (el) => el.dataset.moved), "100");
+
+    await act("batch", {
+      steps: [
+        { tool: "type_text", params: { ref: ref("Full name"), text: "Grace", clear_first: true } },
+        { tool: "form_input", params: { ref: ref("I agree"), value: true } },
+        { tool: "wait", params: { seconds: 0.2 } },
+      ],
+    });
+    assert.deepEqual([await dom("#name", (el) => el.value), await dom("#agree", (el) => el.checked)], ["Grace", true]);
+
+    await act("file_upload", {
+      ref: ref("Attachment"),
+      files: [{ name: "note.txt", mime_type: "text/plain", content_base64: Buffer.from("hello").toString("base64") }],
+    });
+    assert.equal(await dom("#file", (el) => el.files[0].text()), "hello");
+
+    // Playwright would dismiss the dialog itself; leave it for the agent.
+    tabA.on("dialog", () => {});
+    await act("click", { ref: ref("Ask me") });
+    await act("handle_dialog", { accept: true, prompt_text: "4711" });
+    await waitFor(() => dom("#ask", (el) => el.dataset.answer === "4711"), { label: "dialog answer" });
+
+    for (const [name, args] of [["screenshot", {}], ["zoom_screenshot", { ref: ref("Size") }]]) {
+      const image = (await act(name, args)).result.content.find((c) => c.type === "image");
+      assert(image?.data.length > 500, `${name} returned no image`);
+    }
+    await act("scroll", { direction: "down", amount: 500 });
+    await waitFor(() => tabA.evaluate(() => window.scrollY > 0), { label: "scroll" });
+    assert.match(extractTextContent(await act("find_elements", { query: "Full name" })), /\be\d+\b/);
+    assert.match(extractTextContent(await act("find_elements", { query: "I agree" })), /checkbox/);
+
+    // Console and network recording may start with the first read, so load the page again afterwards.
+    await act("read_console_messages");
+    await act("read_network_requests");
+    await act("navigate", { url: "reload" });
+    await waitFor(async () => /SMOKE_CONSOLE_MARKER/.test(extractTextContent(await act("read_console_messages"))), { label: "console" });
+    await waitFor(async () => /\/ping/.test(extractTextContent(await act("read_network_requests"))), { label: "network" });
+    assert.match(extractTextContent(await actApproved("javascript_eval", { expression: "document.title + '!'" })), /Actions!/);
+
+    const created = extractTextContent(await mcpCallTool("tabs_create", { url: `${httpBase}/attached` }));
+    const newTab = Number(created.match(/"(?:tab_id|id)":\s*(\d+)/)?.[1]);
+    assert(newTab && newTab !== tabAInfo.id, `tabs_create gave no new tab: ${created}`);
+    await act("tabs_close", { tab_id: newTab });
+    const open = await extPage.evaluate(() => chrome.tabs.query({}).then((all) => all.map((t) => t.id)));
+    assert(!open.includes(newTab), "tabs_close left the tab open");
+    console.log("[smoke] PASS Check 4: typing, keys, forms, hover, drag, batch, upload, dialog, screenshots, scroll, find, console, network, JS and tabs.");
     console.log("[smoke] All real-browser Chromium smoke checks passed!");
   } catch (err) {
     if (hubLogs.trim()) {
