@@ -170,6 +170,8 @@ const activeOverlays = new Map(); // tabId -> { agentMeta, action, idleTimer }
 const activeChatAgents = new Set(); // agentIds currently running a side-panel chat turn
 const chatHistoryByAgent = new Map(); // agentId -> Array<{ role, text, tools?, requestId? }>
 const activeChatRequests = new Map(); // agentId -> requestId
+const MAX_AGENT_HANDOFFS = 3; // in a row, before the user has to send a message themselves
+let agentHandoffs = 0;
 let chatPersistTimer = null;
 
 function getBgChatHistory(agentId) {
@@ -1493,6 +1495,112 @@ function authorizationOrigin(url) {
   return origin === "null" ? url : origin;
 }
 
+// Starts a side-panel turn, whether the user typed it or handed a task over.
+async function startChatTurn(msg) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    return { ok: false, error: "Not connected to Pi Hub." };
+  }
+  if (!state.allowChat) {
+    return { ok: false, error: "Side-panel chat is disabled for this device on the Pi." };
+  }
+  const chatAgentId = isValidAgentSlug(msg.agentId)
+    ? msg.agentId.trim().toLowerCase()
+    : state.agents[0]?.id || "antigravity";
+  const chatAgentMeta = resolveAgentMeta(chatAgentId);
+  activeChatAgents.add(chatAgentId);
+  activeChatRequests.set(chatAgentId, msg.requestId);
+  const bgHist = getBgChatHistory(chatAgentId);
+  const attachedTabs = await tabGroups.getAgentTabs(
+    chatAgentId,
+    state.settings.blockedDomains,
+    chatAgentMeta
+  );
+  let safePicked = msg.pickedElement || null;
+  if (safePicked) {
+    const pickedAgent = typeof safePicked.agentId === "string"
+      ? safePicked.agentId.trim().toLowerCase()
+      : "";
+    if (pickedAgent && pickedAgent !== chatAgentId) {
+      safePicked = null;
+    } else if (Number.isInteger(Number(safePicked.tabId))) {
+      const liveTab = await chrome.tabs.get(Number(safePicked.tabId)).catch(() => null);
+      const liveOwner = liveTab ? await tabGroups.getTabOwner(liveTab) : null;
+      if (!liveTab || (liveOwner && liveOwner !== chatAgentId)) {
+        safePicked = null;
+      }
+    }
+  }
+  const pickedSummary = safePicked?.element
+    ? {
+        tag: String(safePicked.element.tag || "").slice(0, 32),
+        label: String(
+          safePicked.element.text || safePicked.element.ref || ""
+        ).slice(0, 120),
+      }
+    : null;
+  bgHist.push(
+    {
+      role: "user",
+      text: String(msg.message || ""),
+      ...(pickedSummary ? { picked: pickedSummary } : {}),
+    },
+    { role: "assistant", text: "", tools: [], requestId: msg.requestId }
+  );
+  if (bgHist.length > MAX_CHAT_HISTORY_PER_AGENT) {
+    bgHist.splice(0, bgHist.length - MAX_CHAT_HISTORY_PER_AGENT);
+  }
+  scheduleChatHistoryPersist(true);
+  const rawModel = typeof msg.model === "string" ? msg.model.trim() : "";
+  ws.send(
+    JSON.stringify({
+      type: "chat_send",
+      request_id: msg.requestId,
+      agent_id: chatAgentId,
+      message: msg.message,
+      ...(rawModel ? { model: rawModel.slice(0, 128) } : {}),
+      attached_tabs: attachedTabs,
+      picked_element: safePicked,
+      ...(msg.handoff ? { handoff: msg.handoff } : {}),
+    })
+  );
+  return { ok: true };
+}
+
+// Moves tabs between agents. All or nothing: if one can't move, the others go back.
+async function moveTabs(from, to, tabIds) {
+  const target = state.agents.find((a) => a.id === to);
+  if (!target || target.adapter === "mcp") throw new Error(`${to} can't chat in the side panel.`);
+  if (to === from) throw new Error("Pick a different agent to hand off to.");
+  if (activeChatAgents.has(to)) throw new Error(`${target.name} is busy. Try again when it has finished.`);
+  const tabs = [];
+  for (const id of new Set(tabIds.map(Number))) {
+    const tab = await chrome.tabs.get(id).catch(() => null);
+    if (!tab) continue; // closed meanwhile
+    if (await tabGroups.getTabOwner(tab) !== from) throw new Error(`Tab ${id} is not attached to ${resolveAgentMeta(from).name}.`);
+    tabs.push(tab);
+  }
+  const assign = (agentId, tab) => cdp.enqueueTab(tab.id, async () => {
+    await tabGroups.attachTab(agentId, tab.id, resolveAgentMeta(agentId));
+    await cdp.setTabOwner(tab.id, agentId, tab.url || "");
+  });
+  const moved = [];
+  try {
+    for (const tab of tabs) {
+      cancelRpcs("Tab was handed to another agent.", (rpc) => rpc.tabId === tab.id);
+      moved.push(tab);
+      await assign(to, tab);
+    }
+  } catch (error) {
+    for (const tab of moved) await assign(from, tab).catch(() => {});
+    throw error;
+  } finally {
+    await pushStateToHub();
+    await broadcastUiState();
+  }
+  addAudit({ agent: from, tool: "handoff", status: "ok", detail: `To ${target.name} with ${tabs.length} tab(s)` });
+  return tabs.length;
+}
+
 async function handleRpcRequest(msg, originSocket) {
   const { id, agent_id: rawAgent, agent_meta: rawAgentMeta, tool, params = {} } = msg;
   const reply = (ok, value) => {
@@ -1577,6 +1685,46 @@ async function handleRpcRequest(msg, originSocket) {
         detail: `${params.action}: ${String(params.detail || "").slice(0, 120)}`,
       });
       return { approved: outcome.approved, trust_sites: outcome.approved && outcome.trustSites === true };
+    }
+
+    // Starts another agent with its own powers, so the user approves the full brief in every mode.
+    if (tool === "handoff") {
+      if (!state.allowChat) throw new Error("Side-panel chat is disabled for this device on the Pi.");
+      if (safetyMode === "read_only") throw new Error("Handoff is disabled in Read-Only mode.");
+      if (agentHandoffs >= MAX_AGENT_HANDOFFS) {
+        throw new Error("Too many handoffs in a row. Ask the user to continue in the side panel.");
+      }
+      const to = String(params.to_agent || "").trim().toLowerCase();
+      const target = state.agents.find((a) => a.id === to && a.adapter !== "mcp");
+      if (!target) throw new Error(`Unknown agent '${to}'. Available: ${state.agents.filter((a) => a.adapter !== "mcp").map((a) => a.id).join(", ")}.`);
+      const brief = String(params.brief || "").trim().slice(0, 2000);
+      if (!brief) throw new Error("Missing non-empty 'brief' parameter.");
+      const tabIds = Array.isArray(params.tab_ids) ? params.tab_ids : [];
+      const tabs = await Promise.all(tabIds.map((id) => chrome.tabs.get(Number(id)).catch(() => null)));
+      for (const tab of tabs) {
+        if (!tab || await tabGroups.getTabOwner(tab) !== agentId) throw new Error("You can only hand over tabs attached to you.");
+      }
+      const outcome = await requestUserApproval({
+        agentId,
+        agentName: agentMeta.name,
+        agentColor: agentMeta.color,
+        tool,
+        action: target.name,
+        summary: brief,
+        reason: tabs.length
+          ? `${target.name} gets these instructions and takes over: ${tabs.map((t) => `${t.title || "Untitled"} (${URL.parse?.(t.url)?.hostname || "blank"})`).join(", ")}`
+          : `${target.name} gets these instructions. No tabs move.`,
+      }, rpc);
+      if (!outcome.approved) throw new Error("User denied the handoff.");
+      rpc.check();
+      await moveTabs(agentId, to, tabIds);
+      agentHandoffs += 1;
+      const requestId = `req_handoff_${crypto.randomUUID()}`;
+      const message = `From ${agentMeta.name}: ${brief}`;
+      const started = await startChatTurn({ agentId: to, requestId, message, handoff: { from: agentId } });
+      if (!started.ok) throw new Error(started.error);
+      broadcastUi({ type: "ui:turn_started", agentId: to, requestId, text: message });
+      return { status: "started", agent: to, tabs_moved: tabs.length };
     }
 
     // 0. Handle chat_post (post an agent message into the side-panel chat without touching any webpage)
@@ -2894,74 +3042,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case "ui:chat_send": {
-        if (!ws || ws.readyState !== WebSocket.OPEN) {
-          sendResponse({ ok: false, error: "Not connected to Pi Hub." });
+        agentHandoffs = 0;
+        sendResponse(await startChatTurn(msg));
+        return;
+      }
+
+      case "ui:handoff_tabs": {
+        const from = String(msg.from || "");
+        if (activeChatAgents.has(from)) {
+          sendResponse({ ok: false, error: `${resolveAgentMeta(from).name} is still working. Stop it first.` });
           return;
         }
-        if (!state.allowChat) {
-          sendResponse({ ok: false, error: "Side-panel chat is disabled for this device on the Pi." });
-          return;
+        try {
+          sendResponse({ ok: true, moved: await moveTabs(from, String(msg.to || ""), msg.tabIds || []) });
+        } catch (error) {
+          sendResponse({ ok: false, error: error.message });
         }
-        const chatAgentId = isValidAgentSlug(msg.agentId)
-          ? msg.agentId.trim().toLowerCase()
-          : state.agents[0]?.id || "antigravity";
-        const chatAgentMeta = resolveAgentMeta(chatAgentId);
-        activeChatAgents.add(chatAgentId);
-        activeChatRequests.set(chatAgentId, msg.requestId);
-        const bgHist = getBgChatHistory(chatAgentId);
-        const attachedTabs = await tabGroups.getAgentTabs(
-          chatAgentId,
-          state.settings.blockedDomains,
-          chatAgentMeta
-        );
-        let safePicked = msg.pickedElement || null;
-        if (safePicked) {
-          const pickedAgent = typeof safePicked.agentId === "string"
-            ? safePicked.agentId.trim().toLowerCase()
-            : "";
-          if (pickedAgent && pickedAgent !== chatAgentId) {
-            safePicked = null;
-          } else if (Number.isInteger(Number(safePicked.tabId))) {
-            const liveTab = await chrome.tabs.get(Number(safePicked.tabId)).catch(() => null);
-            const liveOwner = liveTab ? await tabGroups.getTabOwner(liveTab) : null;
-            if (!liveTab || (liveOwner && liveOwner !== chatAgentId)) {
-              safePicked = null;
-            }
-          }
-        }
-        const pickedSummary = safePicked?.element
-          ? {
-              tag: String(safePicked.element.tag || "").slice(0, 32),
-              label: String(
-                safePicked.element.text || safePicked.element.ref || ""
-              ).slice(0, 120),
-            }
-          : null;
-        bgHist.push(
-          {
-            role: "user",
-            text: String(msg.message || ""),
-            ...(pickedSummary ? { picked: pickedSummary } : {}),
-          },
-          { role: "assistant", text: "", tools: [], requestId: msg.requestId }
-        );
-        if (bgHist.length > MAX_CHAT_HISTORY_PER_AGENT) {
-          bgHist.splice(0, bgHist.length - MAX_CHAT_HISTORY_PER_AGENT);
-        }
-        scheduleChatHistoryPersist(true);
-        const rawModel = typeof msg.model === "string" ? msg.model.trim() : "";
-        ws.send(
-          JSON.stringify({
-            type: "chat_send",
-            request_id: msg.requestId,
-            agent_id: chatAgentId,
-            message: msg.message,
-            ...(rawModel ? { model: rawModel.slice(0, 128) } : {}),
-            attached_tabs: attachedTabs,
-            picked_element: safePicked,
-          })
-        );
-        sendResponse({ ok: true });
         return;
       }
 

@@ -101,7 +101,7 @@ def _ensure_workspace_dir(path: Path) -> None:
 
 # Sites that mostly show text written by other people: trusting the site would mean trusting strangers.
 UNTRUSTABLE_SITES = (
-    "bsky.app", "discord.com", "facebook.com", "instagram.com", "linkedin.com", "mail.google.com", "mail.proton.me",
+    "bsky.app", "discord.com", "facebook.com", "github.com", "gitlab.com", "instagram.com", "linkedin.com", "mail.google.com", "mail.proton.me",
     "mail.yahoo.com", "messenger.com", "news.ycombinator.com", "outlook.com", "outlook.live.com",
     "outlook.office.com", "outlook.office365.com", "pinterest.com", "quora.com", "reddit.com", "slack.com",
     "stackexchange.com", "stackoverflow.com", "t.me", "teams.microsoft.com", "telegram.org", "threads.net",

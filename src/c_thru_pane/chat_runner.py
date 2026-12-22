@@ -212,6 +212,7 @@ def build_prompt_with_context(
     attached_tabs: list[dict[str, Any]] | None = None,
     picked_element: dict[str, Any] | None = None,
     site_notes: tuple[str, str] | None = None,
+    handoff: tuple[str, str] | None = None,
 ) -> str:
     """Attach safe browser context (device, opted-in tabs, optional picked element) to the user's message."""
     lines = [
@@ -241,6 +242,13 @@ def build_prompt_with_context(
             else f"No saved tips for {domain} yet."
         )
 
+    if handoff:
+        source, reply = handoff
+        lines.append(f"The user handed this task to you from {source}. The request below is the brief they approved.")
+        if reply:
+            lines.append(f"{source}'s last reply, for context:")
+            lines.append(frame_untrusted_browser_data("handoff", reply))
+
     if isinstance(picked_element, dict) and isinstance(picked_element.get("element"), dict):
         el = picked_element["element"]
         picked_json = json.dumps(
@@ -265,6 +273,7 @@ def build_prompt_with_context(
     return "\n".join(lines)
 
 
+HANDOFF_REPLY_CHARS = 4_000
 PAGE_SNAPSHOT_TIMEOUT = 2.5
 PAGE_SNAPSHOT_MAX_CHARS = 12_000
 
@@ -1081,6 +1090,23 @@ class AgentChatRunner:
         finally:
             self._running.pop(key)
 
+    def _read_handoff(self, device_id: str, agent_id: str, raw: Any, scope: str) -> tuple[str, str] | None:
+        """The agent this task came from and, if asked for, its last reply."""
+        if not isinstance(raw, dict):
+            return None
+        try:
+            source = normalize_agent_id(str(raw.get("from") or "-"))
+        except ValueError:
+            return None
+        # What the first agent read may be in its reply or brief, so its untrusted sites come along.
+        self.store.add_chat_sites(device_id, agent_id, self.store.chat_sites(device_id, source))
+        reply = ""
+        if raw.get("include_reply") is True:
+            history = self.store.load_chat_history(device_id, scope=scope).get(source, [])
+            reply = next((str(e.get("text")) for e in reversed(history) if e.get("role") == "assistant" and e.get("text")), "")
+        name = self.hub.get_agent_spec(source).name if self.hub is not None else source
+        return name, reply[:HANDOFF_REPLY_CHARS]
+
     async def _run_turn(
         self,
         device_id: str,
@@ -1119,6 +1145,7 @@ class AgentChatRunner:
         site_notes = active_site_notes(self.store, payload.get("attached_tabs"))
         already_sent = bool(existing_sid) and self._sent_site_notes.get(skey) == site_notes
         self._sent_site_notes[skey] = site_notes
+        handoff = self._read_handoff(device_id, agent_id, payload.get("handoff"), scope)
         untrusted: list[str] = []
         if self.hub is not None:
             tabs = payload.get("attached_tabs")
@@ -1134,12 +1161,13 @@ class AgentChatRunner:
             attached_tabs=payload.get("attached_tabs"),
             picked_element=payload.get("picked_element"),
             site_notes=None if already_sent else site_notes,
+            handoff=handoff,
         )
         if read_only:
             prompt = (
                 f"[C-Thru: your shell is read-only in this chat because it involves {', '.join(untrusted)}, which the "
                 "user has not trusted. If you need to change files or use the network, tell them they can add the site "
-                "under Settings -> Trusted sites, or start a new chat without it.]\n\n" + prompt
+                "under Settings -> Sites You Use, or start a new chat without it.]\n\n" + prompt
             )
 
         picked_raw = payload.get("picked_element")

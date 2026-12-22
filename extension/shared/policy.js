@@ -98,6 +98,7 @@ export function appendBoundedStreamText(current, delta, maxChars = MAX_STREAM_CH
 }
 
 const HIGH_RISK_NOTIFICATION_TOOLS = new Set([
+  "handoff",
   "agent_permission",
   "javascript_eval",
   "type_text",

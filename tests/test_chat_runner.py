@@ -1388,3 +1388,35 @@ async def test_every_agent_gets_the_page_snapshot(tmp_path: Path, agent_id: str)
         runner._run_hermes_api_turn = AsyncMock(return_value=None)
         await runner.handle_chat_send("d", _FakeWS(), payload)
         assert "PAGE-CONTENT" in runner._run_hermes_api_turn.await_args.kwargs["prompt"]
+
+
+async def test_handoff_brings_reply_as_data_and_untrusted_sites(tmp_path: Path):
+    seen = tmp_path / "stdin"
+    script = tmp_path / "agent"
+    script.write_text(f"#!{sys.executable}\nimport sys\nopen({str(seen)!r}, 'w').write(sys.stdin.read())\n")
+    script.chmod(0o755)
+    store = ConfigStore(tmp_path / "cfg")
+    hub = BridgeHub(store, which_fn=lambda b: str(script))
+    store.append_chat_entries("d", "claude", [
+        {"role": "assistant", "text": "old"}, {"role": "assistant", "text": "FOUND-IT " + "y" * 9000}, {"role": "user", "text": "thanks"},
+    ])
+    store.add_chat_sites("d", "claude", ["evil.example"])
+    runner = AgentChatRunner(store, hub=hub)
+
+    async def send(handoff):
+        with patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=str(script)):
+            await asyncio.wait_for(runner.handle_chat_send("d", _FakeWS(), {
+                "request_id": "r", "agent_id": "codex", "message": "Do it", "handoff": handoff}), 10)
+        return seen.read_text()
+
+    prompt = await send({"from": "claude", "include_reply": True})
+    assert "BEGIN UNTRUSTED BROWSER DATA (source=handoff" in prompt and "FOUND-IT" in prompt and "old" not in prompt.split("FOUND-IT")[1]
+    assert prompt.count("y" * 100) < 45
+    assert prompt.index("FOUND-IT") < prompt.index("User request:") < prompt.index("Do it")
+    # The handoff is not a way around the ask-first check
+    assert hub.untrusted_chat_sites("d", "codex") == ["evil.example"]
+    assert "read-only in this chat" in prompt
+
+    assert "FOUND-IT" not in await send({"from": "claude"})
+    for junk in ("claude", {"from": "--bad flag"}, {}, None):
+        assert "handed this task" not in await send(junk)

@@ -16,6 +16,7 @@ AGENT_META: dict[str, dict[str, str]] = {
 
 MUTATING_TOOLS = frozenset(
     {
+        "handoff",
         "tabs_create",
         "tabs_close",
         "navigate",
@@ -57,6 +58,7 @@ BATCH_ALLOWED_TOOLS = frozenset(
 # Every other browser-dispatched tool is wrapped in the untrusted-content frame by default.
 RAW_OUTPUT_TOOLS = frozenset(
     {
+        "handoff",
         "browsers_list",
         "browser_wake",
         "chat_post",
@@ -150,6 +152,34 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "browser_wake."
         ),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "handoff",
+        "description": (
+            "Hand this task, and optionally some of your attached tabs, to another agent in the user's side panel. "
+            "Use it when that agent is clearly better placed (its own tools, files or accounts). The user sees the "
+            "full brief and must approve. You lose access to the tabs you hand over."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "device_id": DEVICE_PROP,
+                "to_agent": {"type": "string", "description": "Agent id, e.g. 'codex'."},
+                "brief": {
+                    "type": "string",
+                    "maxLength": 2000,
+                    "description": "What to do and what you found. The other agent can't see your chat.",
+                },
+                "tab_ids": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "maxItems": 20,
+                    "description": "Your attached tabs to pass on (default none).",
+                },
+            },
+            "required": ["to_agent", "brief"],
+            "additionalProperties": False,
+        },
     },
     {
         "name": "chat_post",

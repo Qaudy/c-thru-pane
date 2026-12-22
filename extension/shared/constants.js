@@ -279,6 +279,7 @@ export const READ_ONLY_TOOLS = new Set([
 ]);
 
 export const MUTATING_TOOLS = new Set([
+  "handoff",
   "tabs_create",
   "tabs_close",
   "navigate",

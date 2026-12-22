@@ -855,6 +855,7 @@ function selectAgent(agentId) {
     });
     pickedElement = null;
   }
+  if (!sameAgent) closeHandoff();
   selectedAgent = agentId;
   chrome.storage.local.set({ cthru_selected_agent: selectedAgent }).catch(() => {});
   setAgentTheme(selectedAgent);
@@ -1179,7 +1180,7 @@ function renderTrustedSites() {
     const [usual] = Object.entries(habits[domain]?.agents || {}).sort((a, b) => b[1].days - a[1].days)[0] || [];
     meta.textContent = [
       days(domain) && `${days(domain)} ${days(domain) === 1 ? "day" : "days"}`,
-      usual && `mostly ${getAgentMeta(usual).name}`,
+      usual && getAgentMeta(usual).name,
     ].filter(Boolean).join(" · ");
     row.append(name, meta);
     if (isTrusted || habits[domain]?.can_trust) {
@@ -1372,7 +1373,7 @@ function renderApprovals() {
   title.className = "approval-title";
   const verb = item.tool === "agent_permission"
     ? (item.action === "Bash" ? "run a command" : `use ${item.action}`)
-    : formatApprovalVerb(item.tool);
+    : item.tool === "handoff" ? `hand this to ${item.action}` : formatApprovalVerb(item.tool);
   title.textContent = `${item.agentName || agentMeta.name} wants to ${verb}`;
   titleWrap.append(dot, title);
   head.appendChild(titleWrap);
@@ -1733,7 +1734,16 @@ function appendChatDom(entry, isStreaming = false) {
       copyBtnEl.addEventListener("click", () => {
         handleCopyClick(copyBtnEl, entry.text || "", "");
       });
-      header.appendChild(copyBtnEl);
+      const handoffBtn = document.createElement("button");
+      handoffBtn.type = "button";
+      handoffBtn.className = "msg-copy-btn msg-handoff-btn";
+      handoffBtn.textContent = "Hand off";
+      handoffBtn.title = "Continue this with another agent";
+      handoffBtn.addEventListener("click", () => openHandoff(entry.text || ""));
+      const msgActions = document.createElement("div");
+      msgActions.className = "msg-actions";
+      msgActions.append(handoffBtn, copyBtnEl);
+      header.appendChild(msgActions);
     }
 
     msgEl.appendChild(header);
@@ -2667,46 +2677,12 @@ $("chatInput").addEventListener("input", () => {
   updateChatComposerControls();
 });
 
-$("chatForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  if (activeStreamsByAgent.has(selectedAgent)) return;
-  const input = $("chatInput");
-  const text = input.value.trim();
-  if (!text) return;
-
-  const history = getAgentHistory(selectedAgent);
-  if (currentState?.wsStatus !== "connected") {
-    history.push({
-      role: "error",
-      text: "Connect to your Hub in Settings first.",
-      _animate: true,
-    });
-    renderChat();
-    return;
-  }
-
-  const agentForTurn = selectedAgent;
-  const requestId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-  const pickedSummary = pickedElement?.element
-    ? {
-        tag: String(pickedElement.element.tag || ""),
-        label: String(pickedElement.element.text || pickedElement.element.ref || ""),
-      }
-    : null;
-  const userEntry = {
-    role: "user",
-    text,
-    ...(pickedSummary ? { picked: pickedSummary } : {}),
-    _animate: true,
-  };
+function beginTurn(agentId, requestId, userEntry) {
   const assistantEntry = { role: "assistant", text: "", tools: [], _animate: true };
-  history.push(userEntry, assistantEntry);
-  input.value = "";
-  resizeChatInput();
-
-  activeStreamsByAgent.set(agentForTurn, {
+  getAgentHistory(agentId).push(userEntry, assistantEntry);
+  activeStreamsByAgent.set(agentId, {
     requestId,
-    agentId: agentForTurn,
+    agentId,
     entry: assistantEntry,
     bodyEl: null,
     copyBtnEl: null,
@@ -2720,6 +2696,34 @@ $("chatForm").addEventListener("submit", async (e) => {
   userScrolledUp = false;
   renderChat();
   updateChatComposerControls();
+  return assistantEntry;
+}
+
+async function sendTurn(text, handoff = null) {
+  if (currentState?.wsStatus !== "connected") {
+    getAgentHistory(selectedAgent).push({
+      role: "error",
+      text: "Connect to your Hub in Settings first.",
+      _animate: true,
+    });
+    renderChat();
+    return false;
+  }
+
+  const agentForTurn = selectedAgent;
+  const requestId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const pickedSummary = pickedElement?.element
+    ? {
+        tag: String(pickedElement.element.tag || ""),
+        label: String(pickedElement.element.text || pickedElement.element.ref || ""),
+      }
+    : null;
+  const assistantEntry = beginTurn(agentForTurn, requestId, {
+    role: "user",
+    text,
+    ...(pickedSummary ? { picked: pickedSummary } : {}),
+    _animate: true,
+  });
 
   const chosenModel = getSelectedModel(agentForTurn);
   const payload = {
@@ -2728,18 +2732,94 @@ $("chatForm").addEventListener("submit", async (e) => {
     agentId: agentForTurn,
     message: text,
     ...(chosenModel ? { model: chosenModel } : {}),
+    ...(handoff ? { handoff } : {}),
     pickedElement,
   };
   pickedElement = null;
   renderContextBar();
 
-  const res = await sendBg(payload);
-  if (!res?.ok) {
+  sendBg(payload).then((res) => {
+    if (res?.ok) return;
     assistantEntry.text = res?.error || "Failed to send message.";
     activeStreamsByAgent.delete(agentForTurn);
     updateChatComposerControls();
     renderChat();
+  });
+  return true;
+}
+
+$("chatForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (activeStreamsByAgent.has(selectedAgent)) return;
+  const input = $("chatInput");
+  const text = input.value.trim();
+  if (text && await sendTurn(text)) {
+    input.value = "";
+    resizeChatInput();
   }
+});
+
+// --- Handoff ---
+
+function openHandoff(replyText) {
+  const from = selectedAgent;
+  const targets = getAgentsList().filter((a) => a.id !== from && a.adapter !== "mcp" && a.installed !== false);
+  if (!targets.length) {
+    showLocalError("No other agent is available to hand off to.");
+    return;
+  }
+  $("handoffTo").replaceChildren(...targets.map((agent) => {
+    const busy = activeStreamsByAgent.has(agent.id);
+    const option = document.createElement("option");
+    option.value = agent.id;
+    option.textContent = busy ? `${agent.name} (busy)` : agent.name;
+    option.disabled = busy;
+    return option;
+  }));
+  $("handoffTabs").replaceChildren(...(currentState?.attachedTabs?.[from] || []).map((tab) => {
+    const label = document.createElement("label");
+    label.className = "handoff-check";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = true;
+    box.value = String(tab.tab_id ?? tab.id);
+    const title = document.createElement("span");
+    title.textContent = tab.title || tab.url || "Tab";
+    label.append(box, title);
+    return label;
+  }));
+  const firstLine = replyText.trim().split("\n")[0].slice(0, 160);
+  $("handoffBrief").value = `Continue from ${getAgentMeta(from).name}: ${firstLine}`;
+  $("handoffReply").checked = true;
+  $("handoffError").textContent = "";
+  $("handoffForm").dataset.from = from;
+  $("handoffForm").classList.remove("hidden");
+  $("handoffBrief").focus();
+}
+
+function closeHandoff() {
+  $("handoffForm").classList.add("hidden");
+}
+
+$("handoffCancelBtn").addEventListener("click", closeHandoff);
+
+$("handoffForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const { from } = event.currentTarget.dataset;
+  const to = $("handoffTo").value;
+  const brief = $("handoffBrief").value.trim();
+  if (!to || !brief || $("handoffGoBtn").disabled) return;
+  $("handoffGoBtn").disabled = true;
+  const tabIds = [...$("handoffTabs").querySelectorAll("input:checked")].map((box) => Number(box.value));
+  const res = await sendBg({ type: "ui:handoff_tabs", from, to, tabIds });
+  $("handoffGoBtn").disabled = false;
+  if (!res?.ok) {
+    $("handoffError").textContent = res?.error || "Could not hand off.";
+    return;
+  }
+  closeHandoff();
+  selectAgent(to);
+  await sendTurn(brief, { from, include_reply: $("handoffReply").checked });
 });
 
 $("chatInput").addEventListener("keydown", (e) => {
@@ -2843,6 +2923,8 @@ chrome.runtime.onMessage.addListener((msg) => {
       renderChat();
       if (popoverOpen) renderAgentPopoverList();
     }
+  } else if (msg.type === "ui:turn_started" && msg.agentId && msg.requestId) {
+    beginTurn(msg.agentId, msg.requestId, { role: "user", text: msg.text || "", _animate: true });
   } else if (msg.type === "ui:chat_post" && msg.agentId && msg.entry) {
     const history = getAgentHistory(msg.agentId);
     history.push({

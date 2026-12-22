@@ -138,6 +138,21 @@
             <div id="pickedChipWrap" class="context-chips hidden"></div>
           </div>
 
+          <form id="handoffForm" class="handoff-sheet field hidden" aria-label="Hand off to another agent">
+            <div class="handoff-row">
+              <label for="handoffTo">Hand off to</label>
+              <select id="handoffTo"></select>
+            </div>
+            <div id="handoffTabs"></div>
+            <textarea id="handoffBrief" rows="3" maxlength="2000" aria-label="What should it do?"></textarea>
+            <label class="handoff-check"><input id="handoffReply" type="checkbox" checked /><span>Include the last reply</span></label>
+            <p id="handoffError" class="handoff-error" role="alert"></p>
+            <div class="site-note-form-actions">
+              <button id="handoffCancelBtn" class="text-action-btn" type="button">Cancel</button>
+              <button id="handoffGoBtn" class="btn-subtle btn-sm" type="submit">Hand off</button>
+            </div>
+          </form>
+
           <form id="chatForm" class="composer-shell">
             <textarea
               id="chatInput"
@@ -382,9 +397,9 @@
                   </span>
                 </summary>
                 <div class="disclosure-body">
-                  <p class="hint">C-Thru counts the days you chat about a site, on your Hub only. When a chat involves a site you haven't trusted, Claude asks before it runs commands or changes files on your Hub machine, and Codex can only read. Email and social sites always ask.</p>
+                  <p class="hint">C-Thru counts the days you chat about a site, on your Hub only. When a chat involves a site you haven't trusted, Claude asks before it runs commands or changes files on your Hub machine, and Codex can only read. Email, social and code-hosting sites always ask, because strangers write there.</p>
                   <div id="trustedSitesList" class="site-notes-list"></div>
-                  <form id="trustSiteForm" class="site-note-form">
+                  <form id="trustSiteForm" class="site-note-form field">
                     <input id="trustSiteInput" type="text" placeholder="Domain (e.g. app.stripe.com)" aria-label="Domain to trust" autocomplete="off" />
                     <div class="site-note-form-actions">
                       <button class="btn-subtle btn-sm" type="submit">Trust site</button>
@@ -407,7 +422,7 @@
                 <div class="disclosure-body">
                   <p class="hint">Tips your agents learn about each site, saved on the Hub (<code>~/.cthru/site_notes.json</code>). Never store passwords or tokens here.</p>
                   <div id="siteNotesList" class="site-notes-list"></div>
-                  <div class="site-note-form">
+                  <div class="site-note-form field">
                     <input id="siteNoteDomainInput" type="text" placeholder="Domain (e.g. app.stripe.com)" autocomplete="off" />
                     <textarea id="siteNoteTextInput" rows="2" maxlength="1500" placeholder="Optional note of your own; agents can read it but not change it"></textarea>
                     <div class="site-note-form-actions">

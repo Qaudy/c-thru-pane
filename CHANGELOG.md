@@ -5,11 +5,12 @@ All notable changes to **C-Thru Pane** are documented here.
 ## Unreleased
 
 ### Added
-- **Asks before an agent uses your Hub machine:** when a side-panel chat involves a site you haven't trusted, Claude's own tools (shell, files, web fetches) need your approval, shown in full in the panel. **Allow, and trust this site** stops the questions for that site. Codex runs with a read-only sandbox in those chats. Trust is set only by you, under **Settings → Sites You Use**; email, social and forum sites always ask.
+- **Asks before an agent uses your Hub machine:** when a side-panel chat involves a site you haven't trusted, Claude's own tools (shell, files, web fetches) need your approval, shown in full in the panel. **Allow, and trust this site** stops the questions for that site. Codex runs with a read-only sandbox in those chats. Trust is set only by you, under **Settings → Sites You Use**; email, social, forum and code-hosting sites always ask.
 - **Lasting activity log:** what agents did is kept across Hub restarts in `activity.jsonl` (private, secrets redacted, size-limited). Read it with `cthru log`.
 - **Every side-panel agent starts with the page:** Codex, Antigravity and Hermes now get the snapshot of the active tab that only Claude had, which saves them a step.
 - **Easier updates:** when newer files are in the extension's folder, the side panel offers a one-click **Reload**. It also says when the Hub is the older one, and `cthru status` and `cthru doctor` name any browser on a different version.
 - **Learns the sites you use:** C-Thru counts, on your Hub only, how many days you chat about each site and with which agent. **Settings → Sites You Use** shows the list, suggests trusting sites you use often, and can clear the history. It never trusts a site by itself.
+- **Hand off to another agent:** **Hand off** on the newest reply passes the task, the tabs you tick and the last reply to another agent. Agents can ask to do it themselves with the new `handoff` tool, which always needs your approval of the full brief.
 
 ### Fixed
 - Checkboxes and fields wrapped in their label (`<label><input> I agree</label>`) now show their name to agents, and can be found by it.

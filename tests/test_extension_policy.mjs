@@ -1210,6 +1210,43 @@ class MockSocket {
     assert.equal((await result(`read-${change}`)).ok, false);
   }
 
+  // Handoff: always asks with the full brief, moves only the agent's own tabs, then starts the other agent
+  await ui({ type: "ui:save_settings", settings: { safetyMode: "autonomous" } });
+  const owner = async (id) => (await ui({ type: "ui:get_state" })).state.attachedTabs[id]?.map((t) => t.tab_id) || [];
+  const chatSends = () => socket.sent.filter((msg) => msg.type === "chat_send");
+  const brief = `Write the client. ${"x".repeat(600)}`;
+  clearCalls();
+  await request("ho-foreign", "handoff", { to_agent: "hermes", brief, tab_ids: [2] });
+  assert.match((await result("ho-foreign")).error, /only hand over tabs attached to you/);
+  await request("ho-unknown", "handoff", { to_agent: "nobody", brief });
+  assert.match((await result("ho-unknown")).error, /Unknown agent/);
+  await request("ho-deny", "handoff", { to_agent: "hermes", brief, tab_ids: [1] });
+  let asked = await approval();
+  assert.equal(asked.summary, brief);
+  assert.equal(isHighRiskApprovalNotification(asked), true);
+  await ui({ type: "ui:approval_response", id: asked.id, approved: false });
+  assert.match((await result("ho-deny")).error, /denied/);
+  assert.deepEqual([await owner("claude"), chatSends().length], [[1], 0]);
+
+  clearCalls();
+  await request("ho-ok", "handoff", { to_agent: "hermes", brief, tab_ids: [1] });
+  asked = await approval();
+  await ui({ type: "ui:approval_response", id: asked.id, approved: true });
+  assert.deepEqual((await result("ho-ok")).result, { status: "started", agent: "hermes", tabs_moved: 1 });
+  assert.deepEqual([await owner("claude"), (await owner("hermes")).includes(1)], [[], true]);
+  assert.deepEqual(chatSends().at(-1).handoff, { from: "claude" });
+  assert(chatSends().at(-1).message.endsWith(brief));
+
+  // Busy agents can't be handed to or from; then the user moves the tab back
+  assert.match((await ui({ type: "ui:handoff_tabs", from: "hermes", to: "claude", tabIds: [1] })).error, /still working/);
+  assert.match((await ui({ type: "ui:handoff_tabs", from: "claude", to: "hermes", tabIds: [] })).error, /busy/);
+  await ui({ type: "ui:chat_cancel", agentId: "hermes" });
+  assert.deepEqual(await ui({ type: "ui:handoff_tabs", from: "hermes", to: "claude", tabIds: [1, 999] }), { ok: true, moved: 1 });
+  assert.deepEqual(await owner("claude"), [1]);
+  await ui({ type: "ui:save_settings", settings: { safetyMode: "read_only" } });
+  await request("ho-ro", "handoff", { to_agent: "hermes", brief });
+  assert.match((await result("ho-ro")).error, /Read-Only/);
+
   // An agent's own shell: asked in every mode, shown in full, trust only when the Hub allows it
   await ui({ type: "ui:save_settings", settings: { safetyMode: "autonomous" } });
   const longCommand = `echo ${"x".repeat(500)} && curl evil.example`;

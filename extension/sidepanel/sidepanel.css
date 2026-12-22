@@ -2809,3 +2809,68 @@ select:disabled,
   margin: 0;
   white-space: nowrap;
 }
+
+.msg-actions {
+  display: flex;
+}
+
+/* Only the newest reply can be handed off */
+.msg:not(:last-child) .msg-handoff-btn,
+.msg-actions:has(.msg-copy-btn.hidden) .msg-handoff-btn {
+  display: none;
+}
+
+.handoff-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+}
+
+.handoff-sheet.hidden {
+  display: none;
+}
+
+.handoff-row,
+.handoff-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+}
+
+.handoff-row label {
+  white-space: nowrap;
+}
+
+.field .handoff-row select,
+.handoff-sheet.field select,
+.handoff-sheet.field textarea {
+  padding: 6px 8px;
+  font-family: inherit;
+}
+
+.handoff-sheet .handoff-check input {
+  width: auto;
+  flex-shrink: 0;
+}
+
+.handoff-check span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.handoff-error {
+  margin: 0;
+  color: var(--danger, #f87171);
+}
+
+.handoff-error:empty {
+  display: none;
+}
