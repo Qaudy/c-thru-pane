@@ -182,3 +182,38 @@ async def test_activity_log_survives_restart_redacts_and_rotates(tmp_path: Path,
     hub._audit("after_rotation")
     assert path.stat().st_size < 200
     assert [e["event"] for e in read_activity(hub.store.config_dir)][-1] == "after_rotation"
+
+
+async def test_habits_count_days_of_the_tab_in_view_only(tmp_path: Path, monkeypatch) -> None:
+    from datetime import date
+
+    from c_thru_pane import config
+
+    hub = _hub(tmp_path)
+    day = "2026-12-01"
+    monkeypatch.setattr(config, "date", SimpleNamespace(today=lambda: date.fromisoformat(day)))
+    tabs = [
+        {"url": "https://www.shop.example/secret-page?q=1", "active": True},
+        {"url": "https://opened-by-agent.example/", "active": False},
+        {"url": "file:///home/x", "active": True},
+        "junk",
+    ]
+    for _ in range(3):
+        await hub.record_habit("claude", tabs)
+    assert hub.devices["d"].ws.send_str.await_count == 1  # nothing written or sent again the same day
+    day = "2026-12-02"
+    await hub.record_habit("claude", tabs)
+    await hub.record_habit("codex", tabs)
+    [(domain, entry)] = hub.store.list_site_habits().items()
+    assert domain == "shop.example" and entry["days"] == 2 and entry["can_trust"] is True
+    assert {a: e["days"] for a, e in entry["agents"].items()} == {"claude": 2, "codex": 1}
+    assert "secret-page" not in hub.store.site_habits_path.read_text()
+    assert hub.store.list_trusted_sites() == {}  # habits never grant trust
+    hub.store.clear_site_habits()
+    assert hub.store.list_site_habits() == {}
+
+    monkeypatch.setattr(ConfigStore, "MAX_SITE_NOTES", 2)
+    for i, dom in enumerate(("a.example", "b.example", "c.example")):
+        day = f"2026-12-0{i + 3}"
+        hub.store.record_site_use("claude", dom)
+    assert sorted(hub.store.list_site_habits()) == ["b.example", "c.example"]

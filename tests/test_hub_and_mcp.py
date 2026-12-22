@@ -1339,4 +1339,16 @@ async def test_mcp_protocol_negotiation_ws_version_and_chat_post_delivery(tmp_pa
         await ws.send_json({"type": "site_notes_tip_delete", "id": "t1", "domain": "example.com", "tip": "Click Export -> CSV"})
         assert (await ws.receive_json(timeout=2))["site_notes"] == {}
         assert (await ws.receive_json(timeout=2))["ok"] is True
+
+        # 5. Trust is set from the browser only, refused for sites full of strangers' messages; habits can be cleared
+        store.record_site_use("claude", "example.com")
+        await ws.send_json({"type": "trusted_site_set", "id": "t2", "domain": "https://www.example.com/a", "trusted": True})
+        sync = await ws.receive_json(timeout=2)
+        assert list(sync["trusted_sites"]) == ["example.com"] and sync["site_habits"]["example.com"]["days"] == 1
+        assert (await ws.receive_json(timeout=2))["ok"] is True
+        await ws.send_json({"type": "trusted_site_set", "id": "t3", "domain": "mail.google.com", "trusted": True})
+        assert (await ws.receive_json(timeout=2))["ok"] is False
+        await ws.send_json({"type": "site_habits_clear", "id": "t4", "domain": ""})
+        assert (await ws.receive_json(timeout=2))["site_habits"] == {}
+        assert (await ws.receive_json(timeout=2))["ok"] is True
         await ws.close()

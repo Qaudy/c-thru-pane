@@ -850,6 +850,45 @@ class ConfigStore:
                 sites[dom] = date.today().isoformat()
             _write_private_json(self.trusted_sites_path, {"version": 1, "sites": sites})
 
+    # --- Habits: which sites the user chats about, and with which agent (never which pages) ---
+
+    @property
+    def site_habits_path(self) -> Path:
+        return self.config_dir / "site_habits.json"
+
+    def list_site_habits(self) -> dict[str, dict[str, Any]]:
+        with self._locked(exclusive=False):
+            sites = self._read_map(self.site_habits_path, "sites")
+        return {dom: {**entry, "can_trust": can_trust_site(dom)} for dom, entry in sites.items() if isinstance(entry, dict)}
+
+    def record_site_use(self, agent_id: str, domain: str) -> bool:
+        """Count a day of use per site and per agent; returns False when today is already counted."""
+        today = date.today().isoformat()
+
+        def counted(entry: Any) -> dict[str, Any]:
+            entry = entry if isinstance(entry, dict) else {}
+            if entry.get("last") == today:
+                return entry
+            return {**entry, "days": int(entry.get("days") or 0) + 1, "last": today}
+
+        with self._locked(exclusive=True):
+            sites = self._read_map(self.site_habits_path, "sites")
+            old = sites.get(domain)
+            new = counted(old)
+            agents = new.get("agents") or {}
+            new = {**new, "agents": {**agents, agent_id: counted(agents.get(agent_id))}}
+            if new == old:
+                return False
+            sites[domain] = new
+            if len(sites) > self.MAX_SITE_NOTES:
+                del sites[min(sites, key=lambda dom: str(sites[dom].get("last")))]
+            _write_private_json(self.site_habits_path, {"version": 1, "sites": sites})
+        return True
+
+    def clear_site_habits(self) -> None:
+        with self._locked(exclusive=True):
+            self.site_habits_path.unlink(missing_ok=True)
+
     @property
     def _chat_sites_path(self) -> Path:
         return self.chats_dir / "sites.json"

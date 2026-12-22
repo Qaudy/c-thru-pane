@@ -2789,3 +2789,23 @@ select:disabled,
     scroll-behavior: auto !important;
   }
 }
+
+.site-use-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+}
+
+.site-use-row .site-note-domain {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.site-use-row .hint {
+  margin: 0;
+  white-space: nowrap;
+}

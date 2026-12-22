@@ -265,6 +265,17 @@ class BridgeHub:
                 continue
         self.store.add_chat_sites(device_id, agent_id, sites)
 
+    async def record_habit(self, agent_id: str, tabs: Iterable[Any]) -> None:
+        """Count the tab the user is looking at; tabs an agent opened in the background don't count."""
+        for tab in tabs:
+            if isinstance(tab, dict) and tab.get("active") is True and str(tab.get("url") or "").startswith("http"):
+                try:
+                    domain = self.store.normalize_site_domain(tab["url"])
+                except ValueError:
+                    continue
+                if self.store.record_site_use(agent_id, domain):
+                    await self.broadcast_site_notes()
+
     def untrusted_chat_sites(self, device_id: str, agent_id: str) -> list[str]:
         trusted = self.store.list_trusted_sites()
         return [s for s in self.store.chat_sites(device_id, agent_id) if s not in trusted]
@@ -1234,6 +1245,7 @@ class BridgeHub:
                 "type": "site_notes_sync",
                 "site_notes": self.store.list_site_notes(),
                 "trusted_sites": self.store.list_trusted_sites(),
+                "site_habits": self.store.list_site_habits(),
             },
             ensure_ascii=False,
         )

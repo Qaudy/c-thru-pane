@@ -1154,27 +1154,54 @@ async function setTrustedSite(domain, trusted) {
   return Boolean(res?.ok);
 }
 
+const SUGGEST_TRUST_DAYS = 5;
+
 function renderTrustedSites() {
   const listEl = $("trustedSitesList");
   if (!listEl) return;
-  const domains = Object.keys(currentState?.trustedSites || {}).sort();
+  const trusted = currentState?.trustedSites || {};
+  const habits = currentState?.siteHabits || {};
+  const days = (domain) => Number(habits[domain]?.days) || 0;
+  const domains = [...new Set([...Object.keys(trusted), ...Object.keys(habits)])]
+    .sort((a, b) => days(b) - days(a) || a.localeCompare(b));
   $("trustedSitesCount").textContent = domains.length ? `(${domains.length})` : "";
+  $("clearHabitsBtn").classList.toggle("hidden", !Object.keys(habits).length);
   listEl.replaceChildren(...domains.map((domain) => {
+    const isTrusted = domain in trusted;
     const row = document.createElement("div");
-    row.className = "site-note-header";
+    row.className = "site-use-row";
     const name = document.createElement("span");
     name.className = "site-note-domain";
     name.textContent = domain;
-    const removeBtn = document.createElement("button");
-    removeBtn.type = "button";
-    removeBtn.className = "text-action-btn";
-    removeBtn.textContent = "Remove";
-    removeBtn.setAttribute("aria-label", `Stop trusting ${domain}`);
-    removeBtn.addEventListener("click", () => setTrustedSite(domain, false));
-    row.append(name, removeBtn);
+    name.title = domain;
+    const meta = document.createElement("span");
+    meta.className = "hint";
+    const [usual] = Object.entries(habits[domain]?.agents || {}).sort((a, b) => b[1].days - a[1].days)[0] || [];
+    meta.textContent = [
+      days(domain) && `${days(domain)} ${days(domain) === 1 ? "day" : "days"}`,
+      usual && `mostly ${getAgentMeta(usual).name}`,
+    ].filter(Boolean).join(" · ");
+    row.append(name, meta);
+    if (isTrusted || habits[domain]?.can_trust) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "text-action-btn";
+      const suggest = !isTrusted && days(domain) >= SUGGEST_TRUST_DAYS;
+      btn.textContent = isTrusted ? "Stop trusting" : suggest ? "Trust? Used often" : "Trust";
+      btn.setAttribute("aria-label", `${isTrusted ? "Stop trusting" : "Trust"} ${domain}`);
+      btn.addEventListener("click", () => setTrustedSite(domain, !isTrusted));
+      row.append(btn);
+    } else {
+      meta.textContent += " · always asks";
+    }
     return row;
   }));
 }
+
+$("clearHabitsBtn")?.addEventListener("click", async () => {
+  const res = await sendBg({ type: "ui:site_habits_clear" });
+  if (!res?.ok) showLocalError(res?.error || "Could not clear the history.");
+});
 
 $("trustSiteForm")?.addEventListener("submit", async (event) => {
   event.preventDefault();

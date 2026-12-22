@@ -1125,6 +1125,7 @@ class AgentChatRunner:
             tabs = tabs if isinstance(tabs, list) else []
             self.hub.note_chat_sites(device_id, agent_id, (t.get("url") for t in tabs if isinstance(t, dict)))
             untrusted = self.hub.untrusted_chat_sites(device_id, agent_id)
+            await self.hub.record_habit(agent_id, tabs)
             self.hub._audit("chat_turn", device_id=device_id, agent_id=agent_id)
         read_only = spec.adapter == "codex" and bool(untrusted)
         prompt = build_prompt_with_context(

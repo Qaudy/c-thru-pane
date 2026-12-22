@@ -79,6 +79,7 @@ const state = {
   policyRevision: 0,
   approvedDomains: new Set(), // per-agent session allowlist: `${agentId}:${host}`
   siteNotes: {}, // domain -> { your_note, agent_tips, last_used }
+  siteHabits: {}, // domain -> { days, last, agents, can_trust }
   trustedSites: {}, // domain -> day added; only the user can change this
   pendingApprovals: new Map(), // id -> { record, resolve }
   auditLog: [], // bounded ring buffer (max 200)
@@ -251,6 +252,7 @@ function clearCachedChatHistory() {
   chatHistoryByAgent.clear();
   state.siteNotes = {};
   state.trustedSites = {};
+  state.siteHabits = {};
   clearPendingSiteNotesAcks("Connection identity changed.");
   chrome.storage.local.remove(["cthru_chat_history"]).catch(() => {});
   broadcastUi({
@@ -827,6 +829,7 @@ async function buildUiStateSnapshot() {
     approvedDomains: Array.from(state.approvedDomains),
     siteNotes: state.siteNotes || {},
     trustedSites: state.trustedSites || {},
+    siteHabits: state.siteHabits || {},
     attachedTabs,
     pendingApprovals: Array.from(state.pendingApprovals.values()).map((p) => p.record),
     auditLog: state.auditLog.slice(-60),
@@ -1069,6 +1072,7 @@ async function connectToHub({ reconnect = false } = {}) {
       }
       state.siteNotes = msg.site_notes && typeof msg.site_notes === "object" ? msg.site_notes : {};
       state.trustedSites = msg.trusted_sites && typeof msg.trusted_sites === "object" ? msg.trusted_sites : {};
+      state.siteHabits = msg.site_habits && typeof msg.site_habits === "object" ? msg.site_habits : {};
       await setOffscreenKeepalive(true);
       if (ws !== socket || state.wsStatus !== "connected") return;
       await pushStateToHub();
@@ -1092,6 +1096,7 @@ async function connectToHub({ reconnect = false } = {}) {
       if (msg.site_notes && typeof msg.site_notes === "object") {
         state.siteNotes = msg.site_notes;
         if (msg.trusted_sites && typeof msg.trusted_sites === "object") state.trustedSites = msg.trusted_sites;
+        if (msg.site_habits && typeof msg.site_habits === "object") state.siteHabits = msg.site_habits;
         await broadcastUiState();
       }
     } else if (msg.type === "site_notes_ack") {
@@ -3021,6 +3026,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         const ack = await sendSiteNotesRequest({ type: "site_notes_set", domain, note });
         sendResponse(ack);
+        return;
+      }
+
+      case "ui:site_habits_clear": {
+        sendResponse(await sendSiteNotesRequest({ type: "site_habits_clear", domain: "" }));
         return;
       }
 
