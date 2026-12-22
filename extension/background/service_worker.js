@@ -1357,7 +1357,7 @@ function summarizeParams(tool, params, probe = null) {
     const raw = String(params.text || "");
     const preview = (probe?.sensitive || probe?.status === "unknown")
       ? "[SENSITIVE INPUT REDACTED]"
-      : JSON.stringify(raw.slice(0, 120)) + (raw.length > 120 ? "..." : "");
+      : JSON.stringify(raw); // full text: a cut preview could hide data being sent out
     const target = probe?.label || params.ref;
     const effects = [
       params.clear_first && "[clears field]",
@@ -1366,7 +1366,7 @@ function summarizeParams(tool, params, probe = null) {
     return [...effects, `type ${preview}${target ? ` into ${target}` : ""}`].join(" ");
   }
   if (tool === "form_input") {
-    const preview = probe?.sensitive || probe?.status === "unknown" ? "[REDACTED]" : JSON.stringify(params.value ?? null).slice(0, 100);
+    const preview = probe?.sensitive || probe?.status === "unknown" ? "[REDACTED]" : JSON.stringify(params.value ?? null);
     return `${probe?.label || params.ref} = ${preview}`;
   }
   if (tool === "file_upload") {
@@ -1430,7 +1430,7 @@ function summarizeParams(tool, params, probe = null) {
   if (tool === "handle_dialog") {
     const acc = normalizeDialogAccept(params.accept);
     const verb = acc === false ? "dismiss" : "accept";
-    return params.prompt_text ? `${verb} dialog with prompt text` : `${verb} dialog`;
+    return params.prompt_text ? `${verb} dialog with prompt text ${JSON.stringify(String(params.prompt_text))}` : `${verb} dialog`;
   }
   if (tool === "batch") {
     const count = Array.isArray(params.steps) ? params.steps.length : 0;
@@ -1743,6 +1743,10 @@ async function handleRpcRequest(msg, originSocket) {
         return freshUrl;
       };
       rpc.verifyTab = verifyTab;
+      const frameOrigin = () => cdp.frameOriginFor(
+        tabId,
+        stepTool === "drag" ? [stepParams.from_ref, stepParams.to_ref] : [stepParams.ref]
+      );
       const evaluate = (url, probe) => evaluateActionPolicy({
         tool: stepTool,
         agentId,
@@ -1751,6 +1755,7 @@ async function handleRpcRequest(msg, originSocket) {
         currentUrl: url,
         targetUrl: stepTool === "navigate" ? stepParams.url : undefined,
         isSensitiveTarget: Boolean(probe?.sensitive || probe?.status === "unknown"),
+        frameOrigin: frameOrigin(),
         approvedDomains: state.approvedDomains,
         extraBlockedDomains: state.settings.blockedDomains,
       });
@@ -1799,6 +1804,7 @@ async function handleRpcRequest(msg, originSocket) {
       rpc.check();
       checkProbe(probe);
       const policy = evaluate(currentUrl, probe);
+      const approvedFrameOrigin = frameOrigin();
 
       if (policy.decision === "deny") {
         if (audit) addAudit({ agent: agentId, tool: stepTool, status: "denied", detail: policy.reason });
@@ -1811,7 +1817,7 @@ async function handleRpcRequest(msg, originSocket) {
         let domain = "";
         try {
           if (!isBlankOrNewTabUrl(currentUrl)) {
-            domain = new URL(currentUrl).hostname.toLowerCase().replace(/\.$/, "");
+            domain = new URL(approvedFrameOrigin || currentUrl).hostname.toLowerCase().replace(/\.$/, "");
           }
         } catch {}
         const outcome = await requestUserApproval({
@@ -1867,6 +1873,9 @@ async function handleRpcRequest(msg, originSocket) {
           await markOverlayBusy(tabId, agentMeta, busyLabel);
           const freshUrl = await verifyTab();
           rpc.check();
+          if (frameOrigin() !== approvedFrameOrigin) {
+            throw new Error("Aborted: embedded frame changed while the action was pending. Call read_page again.");
+          }
           const livePolicy = evaluate(freshUrl, liveProbe);
           if (livePolicy.decision === "deny") throw new Error(livePolicy.reason);
           if ((livePolicy.decision === "prompt" && policy.decision !== "prompt") ||

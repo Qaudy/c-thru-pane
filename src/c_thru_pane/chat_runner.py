@@ -347,6 +347,10 @@ def build_agent_argv(
             "--verbose",
             # Token-level stream_event deltas; without it the panel waits for each whole message.
             "--include-partial-messages",
+            # No built-in tools: a hostile page must not be able to talk Claude into Bash/Read/Write
+            # on the Hub machine. --allowedTools only pre-approves; it does not remove the others.
+            "--tools",
+            "",
             "--allowedTools",
             "mcp__c-thru-pane__*",
         ]

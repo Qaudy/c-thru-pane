@@ -194,6 +194,21 @@ for (const invalidMode of ["", "bogus", null, undefined, 42]) {
   const lowRiskOpts = buildApprovalNotificationOptions(lowRiskRecord);
   assert.deepEqual(lowRiskOpts.buttons, [{ title: "Allow" }, { title: "Deny" }]);
   assert.ok(lowRiskOpts.message.includes("click Next"));
+  // A request too long for the notification must be reviewed in the panel.
+  const longOpts = buildApprovalNotificationOptions({ ...lowRiskRecord, summary: "x".repeat(400) });
+  assert.deepEqual(longOpts.buttons, [{ title: "Open C-Thru" }, { title: "Deny" }]);
+}
+
+// 3e1. Embedded cross-origin frames need their own approval in Home Balanced
+{
+  const decide = (frameOrigin, approved) => evaluateActionPolicy({
+    tool: "click", agentId: "claude", safetyMode: "home_balanced", currentUrl: "https://outer.example/",
+    frameOrigin, approvedDomains: new Set(approved.map((h) => `claude:${h}`)),
+  }).decision;
+  assert.equal(decide("", ["outer.example"]), "allow");
+  assert.equal(decide("https://inner.example", ["outer.example"]), "prompt");
+  assert.equal(decide("https://inner.example", ["inner.example"]), "allow");
+  assert.equal(decide("null", ["outer.example", "inner.example"]), "prompt");
 }
 
 // 3e2. Finished / failed chat turn notifications (panel closed)
@@ -1006,6 +1021,25 @@ function mockBrowser({ mode = "work_strict", autoDiscardable = true, session = {
   assert.equal(queryCalls, 0, "Ref lookup must not querySelector('[data-cthru-ref=...]')");
 }
 
+// Refs resolve to the origin of the cross-origin iframe they point into
+{
+  mockBrowser();
+  const engine = new CdpEngine();
+  const topOrigin = "https://outer.example";
+  engine.frameWorlds.set(1, new Map([
+    ["f1", { origin: "https://inner.example", topOrigin }],
+    ["f2", { origin: topOrigin, topOrigin }],
+    ["f3", { origin: "null", topOrigin }],
+  ]));
+  assert.equal(engine.frameOriginFor(1, ["e1"]), "");
+  assert.equal(engine.frameOriginFor(1, [undefined]), "");
+  assert.equal(engine.frameOriginFor(1, ["f1_e1"]), "https://inner.example");
+  assert.equal(engine.frameOriginFor(1, ["f2_e1"]), "");
+  assert.equal(engine.frameOriginFor(1, ["f3_e1"]), "null");
+  assert.equal(engine.frameOriginFor(1, ["f1_e1", "f1_e2"]), "https://inner.example");
+  assert.equal(engine.frameOriginFor(1, ["e1", "f1_e1"]), "null");
+}
+
 // Both screenshot paths use the verified raster. Exercise iframe coordinates,
 // clean errors on unverifiable redaction, and the hard encoded size cap.
 {
@@ -1186,6 +1220,53 @@ class MockSocket {
   assert.deepEqual((await ui({ type: "ui:get_state" })).state.pendingApprovals, []);
   await ui({ type: "ui:approval_response", id: record.id, approved: true });
   assert.equal(commandCount("Input.insertText"), 0);
+
+  // Approval prompts show everything that would be sent, not a preview.
+  const secret = `${"a".repeat(300)}SECRET`;
+  for (const [tool, params] of [
+    ["type_text", { text: secret }],
+    ["form_input", { ref: "e1", value: secret }],
+    ["handle_dialog", { prompt_text: secret }],
+  ]) {
+    clearCalls();
+    await request(`full-${tool}`, tool, params);
+    const shown = await approval();
+    assert.ok(shown.summary.includes(secret), tool);
+    await ui({ type: "ui:approval_response", id: shown.id, approved: false });
+    assert.equal((await result(`full-${tool}`)).ok, false);
+  }
+
+  // Approving the outer site does not approve a site embedded in it, and a frame that
+  // changes origin while the prompt is open is not acted on.
+  await ui({ type: "ui:save_settings", settings: { safetyMode: "home_balanced" } });
+  const realFrameOriginFor = CdpEngine.prototype.frameOriginFor;
+  let frame = "";
+  CdpEngine.prototype.frameOriginFor = () => frame;
+  try {
+    clearCalls();
+    await request("outer", "type_text", { text: "one" });
+    const outer = await approval();
+    await ui({ type: "ui:approval_response", id: outer.id, approved: true, allowDomain: true });
+    // Typing really runs here and includes short timed waits, so poll on the clock.
+    for (let i = 0; i < 100 && !socket.sent.some((msg) => msg.id === "outer"); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal((await result("outer")).ok, true);
+
+    frame = "https://embedded.example";
+    clearCalls();
+    await request("inner", "type_text", { text: "two" });
+    const inner = await approval();
+    assert.equal(inner.domain, "embedded.example");
+    assert.notEqual(outer.domain, inner.domain);
+    frame = "https://swapped.example";
+    await ui({ type: "ui:approval_response", id: inner.id, approved: true, allowDomain: true });
+    assert.match((await result("inner")).error, /embedded frame changed/);
+    assert.equal(commandCount("Input.insertText"), 0);
+  } finally {
+    CdpEngine.prototype.frameOriginFor = realFrameOriginFor;
+  }
+  await ui({ type: "ui:save_settings", settings: { safetyMode: "work_strict" } });
 
   probe = undefined;
   await request("unknown", "press_key", { key: "Enter" });

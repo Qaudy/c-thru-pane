@@ -2,6 +2,13 @@
 
 All notable changes to **C-Thru Pane** are documented here.
 
+## Unreleased
+
+### Security Fixes
+- **Side-panel Claude has browser tools only:** Claude Code's built-in tools (`Bash`, `Read`, `Write`, `WebSearch`, ...) are now off in side-panel turns, so a hostile page cannot steer Claude into the Hub machine.
+- **Embedded sites need their own approval:** in Home Balanced, approving a site for the session no longer covers actions inside a cross-origin iframe on it.
+- **Approval prompts show the full text:** typed text, form values, and dialog replies are no longer cut short, and notifications too long to show in full no longer offer one-click Allow.
+
 ## v1.0.2 — 2026-12-21
 
 ### Added

@@ -20,6 +20,7 @@ All Hub config files live under `~/.cthru` (`0700` directory, `0600` files; lega
 - **Hard-Blocked URLs & Local `file://` Rules:** Browser internals (`chrome://`, `vivaldi://`, `edge://`, `brave://`, `chrome-extension://`) and password managers are always blocked. Users may manually attach local `file://` tabs/PDFs for reading, while agent-initiated `navigate`, `tabs_create`, and `javascript_eval` remain hard-blocked on `file://`.
 - **Hardened PDF Extraction:** PDF fetches use `redirect: "error"`, verify final URL parity, fail closed on unreadable streams, and enforce a 25 MiB streaming byte cap.
 - **Sensitive Inputs & Embedded Payment Frames:** Password, payment, and OTP inputs—and uninspectable cross-origin iframes (e.g. embedded Stripe card forms)—always require explicit user approval (or are blocked in Work Strict), regardless of session-approved domains.
+- **Embedded Sites:** In Home Balanced, approving a site for the session does not cover a different site embedded in it; actions inside that iframe prompt for its own domain. Outside Work Strict, `read_page` still returns the text of cross-origin iframes the browser keeps in the page's process (typically sibling subdomains; Chromium isolates unrelated sites).
 - **Fail-Closed Screenshot Redaction:** Screenshots black out password/payment inputs and cross-origin iframes; if redaction geometry cannot be computed, the screenshot fails closed.
 - **Untrusted-Content Framing:** All browser-dispatched tool results are wrapped in randomized nonce frames (`[BEGIN UNTRUSTED BROWSER DATA ...]`) to defend against prompt injection. Only Hub-local structured tools (`browsers_list`, `browser_wake`, `chat_post`) return raw JSON.
 - **Emergency Controls:** One-click Kill/Pause switch cancels active agent chats and browser actions, clears session approvals, and detaches CDP; 30 actions/min extension circuit breaker auto-pauses on runaway loops.
@@ -29,6 +30,7 @@ All Hub config files live under `~/.cthru` (`0700` directory, `0600` files; lega
 - Side-panel chat adapters launch allowlisted CLIs (`agy`, `claude`, `codex`, `hermes`) via `create_subprocess_exec` (never shell strings). Claude, Codex, and Hermes receive prompts over `stdin` rather than command-line arguments, keeping prompts out of process lists and avoiding OS argument-length limits.
 - Session IDs, model names, device IDs, and Hermes profile names pass strict regex validators to prevent flag injection.
 - Claude side-panel turns receive a transient `0600` `O_NOFOLLOW` scoped MCP config outside the agent workspace, revoked immediately when the turn finishes or cancels.
+- Claude side-panel turns run with Claude Code's built-in tools off (`--tools ""`), so page content cannot steer them into shell or file access on the Hub machine. Codex, Antigravity, and Hermes turns still use their own tools and permission settings.
 
 ## 4. Trust Boundaries & Out of Scope
 

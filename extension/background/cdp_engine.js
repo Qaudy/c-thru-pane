@@ -988,6 +988,19 @@ export class CdpEngine {
     return { rawRef: clean, frameKey: null, localRef: clean };
   }
 
+  /**
+   * Origin of the cross-origin iframe the refs point into: "" for the top page or same-origin
+   * frames, "null" when opaque or when the refs span different origins.
+   */
+  frameOriginFor(tabId, refs) {
+    const origins = new Set(refs.map((ref) => {
+      const { frameKey } = this._parseRef(ref);
+      const entry = frameKey ? this.frameWorlds.get(tabId)?.get(frameKey) : null;
+      return !entry || entry.origin === entry.topOrigin ? "" : entry.origin || "null";
+    }));
+    return origins.size > 1 ? "null" : [...origins][0] || "";
+  }
+
   _assertFramePolicyAllowed(entry, { strict = this._policy.strict, extraBlockedDomains = this._policy.extraBlockedDomains } = {}) {
     if (!entry) throw new Error("Frame reference is stale. Call read_page again.");
     const isScriptFrame = entry.url === "about:blank" || entry.url === "about:srcdoc";

@@ -62,6 +62,8 @@ def test_build_agent_argv_no_shell_or_flag_injection(tmp_path: Path):
     assert "--resume" in claude_resume and "sess_123" in claude_resume
     assert "--strict-mcp-config" in claude_resume
     assert "--allowedTools" in claude_resume and "mcp__c-thru-pane__*" in claude_resume
+    # Built-in tools (Bash, Read, Write...) stay off: page content reaches this prompt.
+    assert claude_resume[claude_resume.index("--tools") + 1] == ""
     # Without partial messages the panel shows nothing until a whole assistant message is done.
     assert "--include-partial-messages" in claude_resume
 

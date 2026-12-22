@@ -113,7 +113,6 @@ export function isHighRiskApprovalNotification(record) {
 }
 
 export function buildApprovalNotificationOptions(record) {
-  const highRisk = isHighRiskApprovalNotification(record);
   const summary =
     (typeof record?.summary === "string" ? record.summary.trim() : "") ||
     (typeof record?.domain === "string" ? record.domain.trim() : "") ||
@@ -121,11 +120,14 @@ export function buildApprovalNotificationOptions(record) {
     "Action";
   const agentName = record?.agentName || "Agent";
   const toolName = record?.tool || "action";
+  const message = `${agentName} requests ${toolName}\n${summary}`;
+  // Never offer one-click Allow on a request the notification cannot show in full.
+  const highRisk = isHighRiskApprovalNotification(record) || message.length > 240;
   return {
     type: "basic",
     iconUrl: "icons/icon128.png",
     title: "C-Thru approval required",
-    message: `${agentName} requests ${toolName}\n${summary}`.slice(0, 240),
+    message: message.slice(0, 240),
     buttons: highRisk
       ? [{ title: "Open C-Thru" }, { title: "Deny" }]
       : [{ title: "Allow" }, { title: "Deny" }],
@@ -476,6 +478,7 @@ export function evaluateActionPolicy({
   currentUrl,
   targetUrl,
   isSensitiveTarget = false,
+  frameOrigin = "", // set when the target is inside a cross-origin iframe ("null" if opaque)
   approvedDomains = new Set(),
   extraBlockedDomains = [],
 }) {
@@ -619,7 +622,8 @@ export function evaluateActionPolicy({
   let currentHost = "";
   if (currentUrl && !isBlankOrNewTabUrl(currentUrl)) {
     try {
-      currentHost = new URL(currentUrl).hostname.toLowerCase().replace(/\.$/, "");
+      // An embedded site needs its own approval; the outer page's approval never covers it.
+      currentHost = new URL(frameOrigin || currentUrl).hostname.toLowerCase().replace(/\.$/, "");
     } catch {
       currentHost = "";
     }
