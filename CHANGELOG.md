@@ -2,7 +2,7 @@
 
 All notable changes to **C-Thru Pane** are documented here.
 
-## Unreleased
+## v1.3.0 — 2026-12-23
 
 ### Added
 - **Past chats:** New chat now keeps the old chat on the Hub for 30 days (up to 200) instead of deleting it. The clock icon lists and searches them across agents. A reopened chat carries on with the agent's own memory, or with the saved messages if the agent no longer has it, and it remembers which sites you haven't trusted.
