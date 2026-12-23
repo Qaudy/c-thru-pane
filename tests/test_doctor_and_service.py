@@ -525,3 +525,12 @@ def test_version_mismatch_names_the_browser() -> None:
     [line] = cli._version_mismatches(browsers, "1.0.3")
     assert line.startswith("old runs extension v1.0.2")
     assert cli._version_mismatches(browsers, None) == []
+
+
+def test_status_when_hub_accepts_but_does_not_answer(tmp_path, capsys, monkeypatch) -> None:
+    monkeypatch.setenv("CTHRU_HOME", str(tmp_path / "cfg"))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        assert cli._cmd_status(ConfigStore(), silent.getsockname()[1]) == 1
+    assert "still starting" in capsys.readouterr().out

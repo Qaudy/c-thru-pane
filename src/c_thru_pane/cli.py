@@ -149,7 +149,7 @@ def _local_admin_request(
     try:
         with opener.open(req, timeout=3) as resp:
             return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.URLError:
+    except OSError:  # includes URLError, and the TimeoutError of a Hub that is still starting
         return None
 
 
@@ -211,7 +211,7 @@ def _cmd_status(store: ConfigStore, mcp_port: int | None = None) -> int:
     port = mcp_port or store.config.mcp_port
     data = _local_admin_request(store, "/internal/status", method="GET", mcp_port=port)
     if data is None:
-        print(f"Hub is not running on 127.0.0.1:{port}.")
+        print(f"Hub is not running on 127.0.0.1:{port}, or is still starting. Try again in a few seconds.")
         return 1
     browsers = data.get("browsers") or []
     if not browsers:
