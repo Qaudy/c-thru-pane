@@ -45,7 +45,7 @@ Global flag: `-v` / `--verbose` enables debug logging.
 - `chats/` — persisted side-panel transcripts (`devices/<device>/`, `shared/`, `sessions/`); each `past/` folder holds chats closed with **New chat**, deleted after 30 days (at most 200 per folder)
 - `trusted_sites.json` — sites where side-panel agents may use their own tools without asking (managed in **Settings → Sites You Use**)
 - `site_habits.json` — how many days you chatted about each site, per agent (domains only, never pages; clear it in **Settings → Sites You Use**)
-- `automations/<device>.json` — watches and schedules for one browser (managed in **Settings → Automations**)
+- `automations/<device>.json` — watches and schedules for one browser (managed in **Settings → Automations**), and recorded tasks (in **Activity**)
 - `activity.jsonl` — what agents did (secret-redacted; rotates to `activity.old.jsonl` at 5 MB)
 - `site_notes.json` — per-site `your_note` plus up to 8 dated `agent_tips` (secret-redacted, managed in **Settings → Site Notes**); sites unused for 90 days move to `site_notes.archive.json` unless you wrote a note there
 - `workspaces/<device>/<agent>/` — isolated CLI working directories

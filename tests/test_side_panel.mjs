@@ -46,6 +46,27 @@ function fakeChrome() {
         ? { agent_id: "claude", entries: [{ role: "user", text: "The current one" }], previous: null }
         : { agent_id: "claude", entries: [{ role: "user", text: "Which invoices are overdue?" }, { role: "assistant", text: "INV-2041." }], previous: "prev" } };
     },
+    push: () => window.fake.emit({ type: "ui:state", state: structuredClone(window.fake.state) }),
+    record: (op) => {
+      const { state, push } = window.fake;
+      if (op === "start") {
+        state.recording = { status: "recording", notice: "", steps: [{ do: "open", value: "https://portal.example/in" }] };
+      } else if (op === "done") {
+        state.recording = { ...state.recording, status: "review" };
+      } else state.recording = null;
+      push();
+      return { ok: true, recording: structuredClone(state.recording) };
+    },
+    automation: ({ op, item }) => {
+      const { state, push } = window.fake;
+      if (op === "create" && !item.name.trim()) return { ok: false, error: "Give it a name." };
+      const others = state.automations.filter((a) => a.id !== (item.id || "t1"));
+      const saved = { id: "t1", enabled: true, history: [], url: "https://portal.example/in", ...structuredClone(item) };
+      saved.steps?.forEach((step) => { if (step.do === "type" && step.ask) delete step.value; });
+      state.automations = op === "delete" ? others : [...others, saved];
+      push();
+      return { ok: true };
+    },
     state: {
       wsStatus: "connected", paused: false, allowChat: true, pendingApprovals: [], auditLog: [],
       attachedTabs: { claude: [{ tab_id: 1, title: "Acme Portal", url: "https://portal.example/" }] },
@@ -64,6 +85,8 @@ function fakeChrome() {
         if (msg.type === "ui:get_state") return { ok: true, state: structuredClone(window.fake.state) };
         if (msg.type === "ui:get_chat_history") return { ok: true, history: window.fake.history };
         if (msg.type === "ui:past_chats") return window.fake.past(msg);
+        if (msg.type === "ui:record") return window.fake.record(msg.op);
+        if (msg.type === "ui:automation") return window.fake.automation(msg);
         return { ok: true };
       },
     },
@@ -301,6 +324,78 @@ try {
   await page.locator("#pastChatsBtn").click();
   await say("Carry on");
   assert.equal(await page.locator("#openedBar").isVisible(), false);
+
+  // Show an agent once: record, check, save, run, edit, delete.
+  const automations = async () => (await sent("ui:automation")).map(({ op, item }) => ({ op, item }));
+  await event((await lastSend()).requestId, "done");
+  await page.locator("#attachTabBtn").click();
+  await shot("task_menu");
+  await page.getByRole("button", { name: "Show Claude how" }).click();
+  await page.getByText("Open portal.example").waitFor();
+  await page.evaluate(() => {
+    window.fake.state.recording.steps.push(
+      { do: "type", label: "Email", value: "someone-private", ask: true }, { do: "secret", value: "password" },
+      { do: "click", label: "Invoices" }, { do: "choose", label: "Month", value: "December", ask: false },
+      { do: "type", label: "Folder", value: "Finance", ask: true }, { do: "click", label: "Oops" }, { do: "click", label: "Export CSV" });
+    window.fake.push();
+  });
+  await page.getByText("Export CSV").waitFor();
+  assert.ok(!(await page.locator("#view-task").innerText()).includes("someone-private"), "typed text is hidden");
+  await shot("task_record");
+  await page.locator("#pastChatsBtn").click(); // leaving the screen doesn't stop it
+  await page.keyboard.press("Escape");
+  assert.match(await page.locator("#recordText").innerText(), /8 steps/);
+  await shot("task_bar");
+  await page.locator("#recordBarBtn").click();
+  await page.getByRole("button", { name: "Done" }).click();
+  await page.getByRole("button", { name: "Save task" }).waitFor();
+  assert.ok(!(await page.locator("#view-task").innerText()).includes("someone-private"));
+  await page.getByRole("button", { name: /Remove step 7/ }).click();
+  await page.locator(".task-step", { hasText: "Month" }).getByRole("button", { name: "Ask each time" }).click();
+  await page.locator(".task-step", { hasText: "Folder" }).getByRole("button", { name: "Keep what I typed" }).click();
+  await page.getByText("Always types “Finance”.").waitFor();
+  await page.evaluate(() => window.fake.push()); // a redraw keeps the edits
+  await page.getByRole("button", { name: "Save task" }).click();
+  await page.getByText("Give it a name.").waitFor();
+  await shot("task_review");
+  await page.locator("#taskName").fill("Export monthly invoices");
+  await page.getByRole("button", { name: "Save task" }).click();
+  await page.locator(".task-row", { hasText: "Export monthly invoices" }).waitFor();
+  assert.equal(await page.locator("#automationsList").locator("details").count(), 0, "tasks aren't listed as schedules");
+  const { item: savedTask } = (await automations()).at(-1);
+  assert.deepEqual(savedTask.steps.map((step) => step.ask), [undefined, true, undefined, undefined, true, false, undefined]);
+  assert.equal(await page.evaluate(() => window.fake.state.recording), null, "a saved recording is cleared");
+  await shot("task_activity");
+  await page.locator(".task-row").click();
+  assert.equal(await page.getByRole("textbox", { name: "Month" }).inputValue(), "December");
+  await page.getByRole("button", { name: "Run" }).click();
+  await page.getByText("Fill in Email.").waitFor();
+  assert.equal((await sent("ui:run_task")).length, 0);
+  await page.getByRole("textbox", { name: "Email" }).fill("me");
+  await page.getByRole("textbox", { name: "Month" }).fill("January");
+  await page.locator("#taskAgent").selectOption("codex");
+  await shot("task_run");
+  await page.getByRole("button", { name: "Edit steps" }).click();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("textbox", { name: "Email" }).fill("me");
+  await page.getByRole("textbox", { name: "Month" }).fill("January");
+  await page.locator("#taskAgent").selectOption("codex");
+  await page.getByRole("button", { name: "Run" }).click();
+  await page.locator("#chatForm").waitFor();
+  const [run] = await sent("ui:run_task");
+  assert.deepEqual([run.id, run.agentId, run.values], ["t1", "codex", { 1: "me", 4: "January" }]);
+  assert.match(await page.locator("#activeAgentName").innerText(), /Codex/);
+  await page.locator("#activityNavBtn").click();
+  await page.locator(".task-row").click();
+  await page.getByRole("button", { name: "Delete task" }).click();
+  await page.getByRole("button", { name: "Delete for good?" }).click();
+  await page.locator(".task-row").waitFor({ state: "detached" });
+  await page.locator("#drawerBackBtn").click();
+  await page.locator("#attachTabBtn").click();
+  await page.getByRole("button", { name: "Show Codex how" }).click();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  assert.equal(await page.locator("#recordBar").isVisible(), false);
+  await pickAgent("Claude");
 
   // Worst case at the narrowest width: long names, paused and offline. Nothing may stick out.
   await page.setViewportSize({ width: 320, height: 680 });

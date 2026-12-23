@@ -8,6 +8,7 @@ import {
   buildDynamicAgentMeta,
 } from "../shared/constants.js";
 import { createSvgIcon, handleCopyClick, renderMarkdownInto, setCopyButtonContent } from "./dom.js";
+import { initTasks } from "./tasks.js";
 import { describeChatError } from "../shared/errors.js";
 import { appendBoundedStreamText, validateHubUrl } from "../shared/policy.js";
 
@@ -424,6 +425,8 @@ function getAgentsList() {
   return DEFAULT_AGENTS;
 }
 
+const chatAgents = () => getAgentsList().filter((agent) => agent.adapter !== "mcp" && agent.installed !== false);
+
 function getAgentMeta(agentId) {
   const list = getAgentsList();
   const found = list.find((a) => a.id === agentId);
@@ -523,12 +526,14 @@ function switchView(nextView, section = "settings") {
   closeModePickerPopover();
   const inDrawer = nextView === "drawer";
   const inPast = nextView === "past";
+  const inTask = nextView === "task";
   $("resetChatBtn").classList.toggle("hidden", inDrawer);
   $("pastChatsBtn").classList.toggle("hidden", inDrawer);
   if (inPast) $("pastChatsBtn").setAttribute("aria-current", "page");
   else $("pastChatsBtn").removeAttribute("aria-current");
   $("view-chat").classList.toggle("active", nextView === "chat");
   $("view-past").classList.toggle("active", inPast);
+  $("view-task").classList.toggle("active", inTask);
   $("view-drawer").classList.toggle("active", inDrawer);
   for (const [name, id] of [["settings", "drawerNavBtn"], ["activity", "activityNavBtn"]]) {
     const selected = inDrawer && name === section;
@@ -539,6 +544,7 @@ function switchView(nextView, section = "settings") {
   if (!inDrawer) renderApprovals(); // it can only be measured while visible
   if (inDrawer) $("drawerBackBtn").focus();
   else if (inPast) $("pastSearch").focus();
+  else if (inTask) $("taskPrimaryBtn").focus();
   else $("chatInput").focus();
 }
 
@@ -2117,6 +2123,7 @@ function renderAll({ forceSettings = false } = {}) {
   renderSiteNotes();
   renderTrustedSites();
   renderAutomations();
+  tasks.render();
   renderContextBar();
   renderAudit();
   renderSettings({ force: forceSettings });
@@ -2264,6 +2271,7 @@ async function openTabPickerPopover() {
   const pop = $("tabPickerPopover");
   const btn = $("attachTabBtn");
   if (!pop || !btn) return;
+  $("showHowLabel").textContent = `Show ${getAgentMeta(selectedAgent).name} how`;
   const res = await sendBg({ type: "ui:list_window_tabs" });
   renderTabPickerList(res?.ok ? res.tabs : []);
   tabPickerOpen = true;
@@ -2578,6 +2586,11 @@ $("newAttachedTabBtn")?.addEventListener("click", async () => {
   }
 });
 
+$("showHowBtn").addEventListener("click", () => {
+  closeTabPickerPopover();
+  tasks.start();
+});
+
 $("modelPickerBtn")?.addEventListener("click", (e) => {
   e.stopPropagation();
   if (modelPickerOpen) closeModelPickerPopover();
@@ -2744,7 +2757,7 @@ async function automationAction(op, item) {
 }
 
 function renderAutomations() {
-  const items = currentState?.automations || [];
+  const items = (currentState?.automations || []).filter((item) => item.kind !== "task"); // those are in Activity
   $("automationsCount").textContent = items.length ? `(${items.length})` : "";
   const open = new Set([...$("automationsList").querySelectorAll("details[open]")].map((el) => el.dataset.id));
   $("automationsList").replaceChildren(...items.map((item) => {
@@ -2818,9 +2831,7 @@ function openAutomationForm(picked) {
   };
   $("autoEvery").replaceChildren(...CADENCES[kind].map(option));
   if (picked) $("autoEvery").value = "60";
-  $("autoAgent").replaceChildren(...getAgentsList()
-    .filter((agent) => agent.adapter !== "mcp" && agent.installed !== false)
-    .map((agent) => option([agent.id, agent.name])));
+  $("autoAgent").replaceChildren(...chatAgents().map((agent) => option([agent.id, agent.name])));
   $("autoAgent").value = selectedAgent;
   updateAutomationForm();
   switchView("drawer", "settings");
@@ -3111,6 +3122,19 @@ function confirmOnSecondClick(button, label, action) {
     }
   });
 }
+
+const tasks = initTasks({
+  getState: () => currentState,
+  getView: () => activeView,
+  getAgent: () => getAgentMeta(selectedAgent),
+  agents: chatAgents,
+  model: getSelectedModel,
+  send: sendBg,
+  showError: showLocalError,
+  switchView,
+  selectAgent,
+  confirmOnSecondClick,
+});
 
 $("pastChatsBtn").addEventListener("click", async () => {
   if (activeView === "past") {

@@ -33,6 +33,7 @@ import aiohttp
 from aiohttp import web
 
 from .agents import ADAPTER_BINARIES, CHAT_ADAPTERS, VALID_TRANSPORTS, AgentSpec, discover_agents, resolve_agent_spec
+from .automations import task_instructions
 from .config import ConfigStore, _write_private_json
 from .hub import BridgeHub
 from .security import (
@@ -1292,7 +1293,9 @@ class AgentChatRunner:
             handoff=handoff,
             earlier=earlier,
         )
-        if automation:
+        if automation and automation["kind"] == "task":
+            prompt = f"[C-Thru: {task_instructions(automation, payload.get('task_values'))}]\n\n{prompt}"
+        elif automation:
             note = f"This turn was started by the user's automation \"{automation['name']}\"; they may not be watching."
             if unattended:
                 note += " It is read-only: don't click, type, navigate or change anything. Report what you find."

@@ -34,6 +34,13 @@ import {
   validateHubUrl,
 } from "../shared/policy.js";
 import { CdpEngine, withAbort } from "./cdp_engine.js";
+import {
+  MAX_RECORDED_STEPS,
+  MAX_RECORDING_MS,
+  addRecordedStep,
+  cleanRecordedStep,
+  recordedUrl,
+} from "./recording.js";
 import { TabGroupManager } from "./tab_groups.js";
 
 const FILE_ACCESS_HINT =
@@ -684,6 +691,9 @@ function updateActionBadge() {
   } else if (pendingCount > 0) {
     chrome.action.setBadgeText({ text: String(pendingCount) }).catch(() => {});
     chrome.action.setBadgeBackgroundColor({ color: "#D97706" }).catch(() => {});
+  } else if (recording?.status === "recording") {
+    chrome.action.setBadgeText({ text: "REC" }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: "#B91C1C" }).catch(() => {});
   } else if (state.wsStatus === "connected") {
     chrome.action.setBadgeText({ text: "ON" }).catch(() => {});
     chrome.action.setBadgeBackgroundColor({ color: "#047857" }).catch(() => {});
@@ -799,6 +809,7 @@ async function checkForExtensionUpdate(force = false) {
 
 async function buildUiStateSnapshot() {
   await settingsReady;
+  await recordingReady;
   const agents = syncAgentsWithColorOverrides();
   const attachedTabs = await tabGroups.getAllAttachedSummary(
     getLiveAgentIds(),
@@ -821,6 +832,7 @@ async function buildUiStateSnapshot() {
     trustedSites: state.trustedSites || {},
     siteHabits: state.siteHabits || {},
     automations: state.automations,
+    recording: publicRecording(),
     attachedTabs,
     pendingApprovals: Array.from(state.pendingApprovals.values()).map((p) => p.record),
     auditLog: state.auditLog.slice(-60),
@@ -1567,6 +1579,7 @@ async function startChatTurn(msg) {
       picked_element: safePicked,
       ...(msg.handoff ? { handoff: msg.handoff } : {}),
       ...(msg.automationId ? { automation_id: msg.automationId } : {}),
+      ...(msg.taskValues ? { task_values: msg.taskValues } : {}),
     })
   );
   return { ok: true };
@@ -1621,25 +1634,30 @@ async function runWatchCheck({ url, selector, number }, signal) {
 
 const automationTabs = new Map(); // automation id -> tab it opened last time, reused so tabs don't pile up
 
+// Opens the page the user chose for this automation in a background tab of the agent's group.
+async function openAutomationPage(agentId, id, url, signal) {
+  requireAllowedPage(url);
+  let tab = automationTabs.has(id) ? await chrome.tabs.get(automationTabs.get(id)).catch(() => null) : null;
+  if (tab && await tabGroups.getTabOwner(tab) === agentId) {
+    await chrome.tabs.update(tab.id, { url });
+  } else {
+    tab = await chrome.tabs.create({ url, active: false });
+    automationTabs.set(id, tab.id);
+    await cdp.enqueueTab(tab.id, async () => {
+      await tabGroups.attachTab(agentId, tab.id, resolveAgentMeta(agentId));
+      await cdp.setTabOwner(tab.id, agentId, url);
+    });
+  }
+  await waitForTabLoad(tab.id, signal);
+  await pushStateToHub();
+  await broadcastUiState();
+}
+
 async function runAutomation(agentId, { id, name, prompt, url }, signal) {
   if (!state.allowChat) throw new Error("Side-panel chat is disabled for this device on the Pi.");
   if (activeChatAgents.has(agentId)) return { status: "busy" };
   if (url) {
-    requireAllowedPage(url);
-    let tab = automationTabs.has(id) ? await chrome.tabs.get(automationTabs.get(id)).catch(() => null) : null;
-    if (tab && await tabGroups.getTabOwner(tab) === agentId) {
-      await chrome.tabs.update(tab.id, { url });
-    } else {
-      tab = await chrome.tabs.create({ url, active: false });
-      automationTabs.set(id, tab.id);
-      await cdp.enqueueTab(tab.id, async () => {
-        await tabGroups.attachTab(agentId, tab.id, resolveAgentMeta(agentId));
-        await cdp.setTabOwner(tab.id, agentId, url);
-      });
-    }
-    await waitForTabLoad(tab.id, signal);
-    await pushStateToHub();
-    await broadcastUiState();
+    await openAutomationPage(agentId, id, url, signal);
     if (activeChatAgents.has(agentId)) return { status: "busy" };
   }
   const requestId = `req_auto_${crypto.randomUUID()}`;
@@ -1649,6 +1667,114 @@ async function runAutomation(agentId, { id, name, prompt, url }, signal) {
   broadcastUi({ type: "ui:turn_started", agentId, requestId, text: message });
   return { status: "started" };
 }
+
+// The user pressed Run on a task they recorded. `values` maps a step's index to what they filled in.
+async function runTask({ id, agentId, model, values }) {
+  const task = state.automations.find((item) => item.kind === "task" && item.id === id);
+  if (!task) throw new Error("That task no longer exists.");
+  const agent = state.agents.find((a) => a.id === agentId);
+  if (!agent || agent.adapter === "mcp") throw new Error("That agent can't chat in the side panel.");
+  const requireFree = () => {
+    if (state.paused) throw new Error("Agents are paused. Resume them first.");
+    if (activeChatAgents.has(agentId)) throw new Error(`${agent.name} is busy. Try again when it has finished.`);
+  };
+  requireFree();
+  if (task.url) {
+    await openAutomationPage(agentId, id, task.url, AbortSignal.timeout(45_000));
+    requireFree();
+  }
+  const given = task.steps.flatMap((step, i) => (step.ask ? [`${step.label || `Step ${i + 1}`}: ${values?.[i] || "-"}`] : []));
+  const message = [`Run "${task.name}"`, ...given].join("\n");
+  const requestId = `req_task_${crypto.randomUUID()}`;
+  const started = await startChatTurn({ agentId, requestId, message, model, automationId: id, taskValues: values || {} });
+  if (!started.ok) throw new Error(started.error);
+  broadcastUi({ type: "ui:turn_started", agentId, requestId, text: message });
+}
+
+// --- Show an agent once: records what the user does in one tab ---
+
+// { tabId, status: "recording" | "review", steps, notice, startedAt, lastAt }. In session storage (memory only),
+// so it survives a worker restart but not the browser closing.
+let recording = null;
+const RECORDING_KEY = "cthru_recording";
+const recordingReady = chrome.storage.session.get(RECORDING_KEY)
+  .then((saved) => { recording ??= saved?.[RECORDING_KEY] || null; })
+  .catch(() => {});
+
+function publicRecording() {
+  return recording && { status: recording.status, steps: recording.steps, notice: recording.notice };
+}
+
+async function setRecording(next) {
+  recording = next;
+  await (next ? chrome.storage.session.set({ [RECORDING_KEY]: next }) : chrome.storage.session.remove(RECORDING_KEY)).catch(() => {});
+  await broadcastUiState();
+}
+
+function injectRecorder(tabId) {
+  return chrome.scripting.executeScript({
+    target: { tabId, allFrames: true }, files: ["content/recorder.js"], injectImmediately: true,
+  });
+}
+
+async function startRecording() {
+  if (recording) throw new Error("You're already showing an agent something. Finish or cancel that first.");
+  const tab = await getActiveWebpageTab();
+  if (!tab?.id || !/^https?:/i.test(tab.url || "")) throw new Error("Open the page where the task starts, then try again.");
+  requireAllowedPage(tab.url);
+  const owner = await tabGroups.getTabOwner(tab);
+  if (owner && activeChatAgents.has(owner)) throw new Error(`${resolveAgentMeta(owner).name} is working in this tab. Wait until it has finished.`);
+  const now = Date.now();
+  const steps = [{ do: "open", value: recordedUrl(tab.url, { keepQuery: true }) }];
+  await setRecording({ tabId: tab.id, status: "recording", steps, notice: "", startedAt: now, lastAt: now });
+  try {
+    await injectRecorder(tab.id);
+  } catch {
+    await setRecording(null);
+    throw new Error("C-Thru can't record on this page. Reload it and try again.");
+  }
+}
+
+async function finishRecording(notice = "") {
+  if (recording?.status !== "recording") return;
+  const { tabId } = recording;
+  // Text still being typed becomes a step first.
+  await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: () => globalThis.__cthruStopRecording?.() }).catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  if (recording) await setRecording({ ...recording, status: "review", notice });
+}
+
+async function recordStep(step) {
+  if (Date.now() - recording.startedAt > MAX_RECORDING_MS) return finishRecording("Recording stopped after 30 minutes.");
+  await setRecording({ ...recording, steps: addRecordedStep(recording.steps, step), lastAt: Date.now() });
+  if (recording?.steps.length >= MAX_RECORDED_STEPS) await finishRecording(`Recording stopped at ${MAX_RECORDED_STEPS} steps, the most a task can have.`);
+}
+
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  await recordingReady;
+  if (recording?.status !== "recording" || tabId !== recording.tabId) return;
+  const url = changeInfo.url || tab?.url || "";
+  if (!checkUrlAllowed(url, state.settings.blockedDomains).allowed) return;
+  if (changeInfo.status) injectRecorder(tabId).catch(() => {});
+  if (!changeInfo.url) return;
+  // A click explains most page changes. A new site long after the last step was typed in the address bar.
+  const { lastAt, host = new URL(recording.steps[0].value).host } = recording;
+  const next = new URL(url).host;
+  recording.host = next;
+  if (next !== host && Date.now() - lastAt > 5000) await recordStep({ do: "open", value: recordedUrl(url) });
+});
+
+chrome.tabs.onCreated?.addListener(async (tab) => {
+  await recordingReady;
+  if (recording?.status === "recording" && tab?.openerTabId === recording.tabId) {
+    await setRecording({ ...recording, notice: "That opened a new tab. Only the first tab is recorded." });
+  }
+});
+
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  await recordingReady;
+  if (recording?.tabId === tabId) await finishRecording("The tab was closed, so recording stopped.");
+});
 
 // Moves tabs between agents. All or nothing: if one can't move, the others go back.
 async function moveTabs(from, to, tabIds) {
@@ -3105,6 +3231,36 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         sendResponse({ ok: true });
         return;
+
+      case "overlay:recorded_step": {
+        await recordingReady;
+        const step = cleanRecordedStep(msg.step);
+        const ok = Boolean(step) && recording?.status === "recording" && sender.tab?.id === recording.tabId
+          && checkUrlAllowed(sender.url || "", state.settings.blockedDomains).allowed
+          && checkUrlAllowed(sender.tab.url || "", state.settings.blockedDomains).allowed;
+        if (ok) await recordStep(step);
+        sendResponse({ ok });
+        return;
+      }
+
+      case "ui:record": {
+        await recordingReady;
+        if (msg.op === "start") await startRecording();
+        else if (msg.op === "done") await finishRecording();
+        else if (msg.op === "discard") {
+          await finishRecording();
+          await setRecording(null);
+        }
+        sendResponse({ ok: true, recording: publicRecording() });
+        return;
+      }
+
+      case "ui:run_task": {
+        agentHandoffs = 0;
+        await runTask(msg);
+        sendResponse({ ok: true });
+        return;
+      }
 
       case "ui:get_chat_history": {
         const historyObj = {};

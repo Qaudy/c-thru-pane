@@ -22,6 +22,8 @@ import {
   validateBatchSteps,
   validateHubUrl,
 } from "../extension/shared/policy.js";
+import { addRecordedStep, cleanRecordedStep, recordedUrl } from "../extension/background/recording.js";
+import { describeStep } from "../extension/sidepanel/tasks.js";
 import { parseMarkdownBlocks } from "../extension/shared/markdown.js";
 
 // 1. Hub URL TLS policy (including IPv6 [::1])
@@ -3034,6 +3036,24 @@ for (const path of await readdir(extensionRoot, { recursive: true })) {
   if (!path.endsWith(".js")) continue;
   const source = await readFile(new URL(path, extensionRoot), "utf8");
   assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML/i, path);
+}
+
+// Show an agent once: nothing secret in a step or an address, and repeats fold together.
+{
+  assert.equal(cleanRecordedStep({ do: "open", value: "https://evil.example" }), null, "pages can't add addresses");
+  assert.equal(cleanRecordedStep({ do: "eval" }), null);
+  assert.deepEqual(cleanRecordedStep({ do: "secret", value: "hunter2", label: "hunter2" }), { do: "secret", value: "secret" });
+  assert.equal(cleanRecordedStep({ do: "type", label: "a", value: "b", ask: false }).ask, true, "typed text is hidden at first");
+  assert.equal(recordedUrl("https://a.example/x?id=1", { keepQuery: true }), "https://a.example/x?id=1");
+  assert.equal(recordedUrl("https://a.example/x?token=abc", { keepQuery: true }), "https://a.example/x");
+  assert.equal(recordedUrl("https://a.example/x?q=typed#y"), "https://a.example/x");
+  const add = (...steps) => steps.reduce(addRecordedStep, []);
+  const type = (value, label = "Name") => ({ do: "type", label, value, ask: true });
+  assert.deepEqual(add(type("a"), type("ab"), type("c", "City")).map((step) => step.value), ["ab", "c"]);
+  assert.equal(add({ do: "check", label: "x" }, { do: "uncheck", label: "x" }).length, 1);
+  assert.equal(add({ do: "click", label: "Next" }, { do: "click", label: "Next" }).length, 2, "two clicks can both matter");
+  assert.ok(!describeStep(type("private"), { live: true }).join().includes("private"));
+  assert.ok(!describeStep(type("private")).join().includes("private"));
 }
 
 console.log("All extension policy tests passed!");

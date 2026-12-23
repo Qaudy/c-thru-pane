@@ -120,6 +120,21 @@ function startFixtureServer() {
   </body>
 </html>`;
 
+  const taskHtml = `<!doctype html><title>Sign in</title>
+    <form action="/task2">
+      <label>Email <input name="email"></label>
+      <label>Password <input id="pw" type="password"></label>
+      <button type="button" onclick="pw.type='text'">Show it</button>
+      <input id="ref" aria-label="Reference">
+      <div id="tile" style="cursor:pointer">Open tile</div><div id="host"></div>
+      <button type="button" id="ghost">Ghost</button>
+      <button>Sign in</button>
+    </form>
+    <script>
+      host.attachShadow({ mode: "open" }).append(Object.assign(document.createElement("button"), { type: "button", textContent: "Shadow button" }));
+      tile.onclick = () => ghost.click(); // a script's click is not the user's
+    </script>`;
+
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       const urlPath = (req.url || "/").split("?")[0];
@@ -131,6 +146,13 @@ function startFixtureServer() {
       if (urlPath === "/actions") {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(actionsHtml);
+        return;
+      }
+      if (urlPath === "/task" || urlPath === "/task2") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(urlPath === "/task" ? taskHtml : `<!doctype html><title>Invoices</title>
+          <label>Month <select><option>December</option><option>January</option></select></label>
+          <label><input type="checkbox"> Include paid</label><button aria-label="Export CSV">x</button>`);
         return;
       }
       if (urlPath === "/unattached") {
@@ -227,9 +249,15 @@ async function main() {
     assert(claudeMcpToken.length > 10, "Expected non-empty claude bound MCP token");
 
     // 3. Start the real Hub process
+    // A stand-in agent in a throwaway home, so no real one can start.
+    const home = path.join(tmpRoot, "home");
+    const agentSaw = path.join(tmpRoot, "agent-saw");
+    mkdirSync(path.join(home, ".local", "bin"), { recursive: true });
+    writeFileSync(path.join(home, ".local", "bin", "claude"),
+      `#!/bin/sh\ncat > '${agentSaw}'\necho '{"type":"result","result":"Stand-in done","session_id":"smoke"}'\n`, { mode: 0o755 });
     hubProc = spawn(
       "uv",
-      ["run", "cthru", "serve", "--ws-port", String(wsPort), "--mcp-port", String(mcpPort)],
+      ["run", "env", `HOME=${home}`, "cthru", "serve", "--ws-port", String(wsPort), "--mcp-port", String(mcpPort)],
       {
         cwd: REPO_ROOT,
         env: cthruEnv,
@@ -621,6 +649,65 @@ async function main() {
     await extPage.locator("#chatMessages").getByText("Smoke answer").waitFor();
     assert(existsSync(chatFile), "the reopened chat must be the current one on the Hub");
     console.log("[smoke] PASS Check 5: past chat filed, found and reopened.");
+
+    // --- Check 6: show an agent once, then let it repeat the task ---
+    const tabC = await context.newPage();
+    await tabC.goto(`${httpBase}/task?id=7`);
+    await tabC.bringToFront();
+    const started = await sendUi({ type: "ui:record", op: "start" });
+    assert.equal(started?.ok, true, `recording did not start: ${JSON.stringify(started)}`);
+    const recorded = async (count) => (await waitFor(async () => {
+      const { recording } = (await sendUi({ type: "ui:get_state" })).state;
+      return recording?.steps.length >= count ? recording : null;
+    }, { timeoutMs: 8000, label: `${count} recorded steps` })).steps;
+    await tabC.getByLabel("Email").click();
+    await tabC.keyboard.type("private-email");
+    await tabC.keyboard.press("Tab");
+    await tabC.keyboard.type("hunter2-secret");
+    await tabC.getByRole("button", { name: "Show it" }).click();
+    await tabC.locator("#pw").click();
+    await tabC.keyboard.type("more");
+    await tabC.getByLabel("Reference").click();
+    await tabC.keyboard.type("4111 1111 1111 1111");
+    await tabC.locator("#tile").click();
+    await tabC.getByRole("button", { name: "Shadow button" }).click();
+    await recorded(8);
+    await tabC.getByLabel("Email").click();
+    await tabC.keyboard.type("2");
+    await tabC.keyboard.press("Enter"); // submits the form
+    await tabC.waitForURL(/task2/);
+    await recorded(10);
+    await tabC.waitForTimeout(300);
+    await tabC.getByLabel("Month").press("J"); // selectOption() uses script events, which are ignored
+    await tabC.getByLabel("Include paid").click();
+    await tabC.getByRole("button", { name: "Export CSV" }).click();
+    await recorded(13);
+    await sendUi({ type: "ui:record", op: "done" });
+    const { recording } = (await sendUi({ type: "ui:get_state" })).state;
+    assert.equal(recording.status, "review");
+    assert.deepEqual(recording.steps.map((step) => `${step.do} ${step.label ?? step.value}`), [
+      `open ${httpBase}/task?id=7`, "type Email", "secret password", "click Show it", "secret password", "secret card details",
+      "click Open tile", "click Shadow button", "type Email", "press Email", "choose Month", "check Include paid", "click Export CSV",
+    ]);
+    assert(!/hunter2|more|4111/.test(JSON.stringify(recording)), "a secret was recorded");
+    await tabC.getByLabel("Include paid").click();
+    assert.equal((await sendUi({ type: "ui:get_state" })).state.recording.steps.length, 13, "recording went on after Done");
+
+    await extPage.locator("#recordBarBtn").click();
+    await extPage.locator(".task-step", { hasText: "Month" }).getByRole("button", { name: "Ask each time" }).click();
+    await extPage.locator("#taskName").fill("Smoke export");
+    await extPage.getByRole("button", { name: "Save task" }).click();
+    await extPage.locator(".task-row", { hasText: "Smoke export" }).click();
+    assert(!readFileSync(path.join(configDir, "automations", "smoke-chrome.json"), "utf-8").includes("private-email"), "hidden text reached the Hub");
+    for (const box of await extPage.locator("#taskValues input").all()) await box.fill("February");
+    await extPage.getByRole("button", { name: "Run", exact: true }).click();
+    await extPage.locator("#chatMessages").getByText("Stand-in done").waitFor();
+    const told = readFileSync(agentSaw, "utf-8");
+    assert.match(told, /- Step 11: "February"/);
+    assert.match(told, /Click "Export CSV"/);
+    const taskTabs = await sendUi({ type: "ui:get_state" }).then((res) => res.state.attachedTabs.claude.map((t) => t.url));
+    assert(taskTabs.some((url) => url.includes("/task?id=7")), `the first page is open for the agent: ${taskTabs}`);
+    console.log("[smoke] PASS Check 6: task recorded without secrets, saved, and run by a stand-in agent.");
     console.log("[smoke] All real-browser Chromium smoke checks passed!");
   } catch (err) {
     if (hubLogs.trim()) {

@@ -150,6 +150,11 @@
             <div id="pickedChipWrap" class="context-chips hidden"></div>
           </div>
 
+          <div id="recordBar" class="notice-bar hidden" role="status">
+            <span class="record-dot" aria-hidden="true"></span>
+            <span id="recordText" class="notice-text"></span>
+            <button id="recordBarBtn" class="text-action-btn" type="button">Show</button>
+          </div>
           <div id="undoBar" class="notice-bar hidden" role="status">
             <span id="undoText" class="notice-text"></span>
             <button id="undoBtn" class="text-action-btn" type="button">Undo</button>
@@ -294,6 +299,28 @@
           <span id="pastCount" role="status"></span>
           <button id="pastDeleteAllBtn" class="text-action-btn hidden" type="button">Delete all</button>
         </div>
+      </section>
+
+      <!-- View: show an agent a task, check its steps, run it -->
+      <section id="view-task" class="view" aria-label="Task">
+        <form id="taskForm" class="task-form field">
+          <h1 id="taskTitle" class="task-title"></h1>
+          <p id="taskHint" class="task-hint" role="status"></p>
+          <input id="taskName" class="past-search" type="text" maxlength="80" placeholder="Name this task" aria-label="Task name" autocomplete="off" />
+          <ol id="taskSteps" class="task-steps" aria-label="Steps"></ol>
+          <div id="taskRun" class="task-run">
+            <div id="taskValues" class="task-values"></div>
+            <label>Agent<select id="taskAgent"></select></label>
+            <p class="task-hint">The agent follows your steps and adapts if the page has moved things. It still asks before anything it would normally ask about.</p>
+            <button id="taskDeleteBtn" class="text-action-btn" type="button">Delete task</button>
+          </div>
+          <p id="taskError" class="handoff-error" role="alert"></p>
+          <div class="task-foot">
+            <span class="task-live"><span class="record-dot" aria-hidden="true"></span>Recording this tab only</span>
+            <button id="taskSecondaryBtn" class="btn btn-ghost" type="button">Cancel</button>
+            <button id="taskPrimaryBtn" class="btn btn-primary" type="submit">Done</button>
+          </div>
+        </form>
       </section>
 
       <!-- View 2: Settings & Activity Drawer -->
@@ -581,6 +608,10 @@
         <!-- Activity Pane (flat hairline-separated rows) -->
         <div id="pane-activity" class="drawer-pane" role="region" aria-label="Activity">
           <h1 class="pane-title">Activity</h1>
+          <div id="tasksSection" class="hidden">
+            <div class="activity-bar"><span class="section-title">Saved Tasks</span></div>
+            <div id="tasksList" class="past-list task-list"></div>
+          </div>
           <div class="activity-bar">
             <span class="section-title">Recent Actions</span>
             <span id="auditCount" class="section-meta">0 events</span>
@@ -618,6 +649,13 @@
             <line x1="5" y1="12" x2="19" y2="12"></line>
           </svg>
           <span>New tab</span>
+        </button>
+        <button id="showHowBtn" class="tab-picker-new-btn" type="button" title="Do a task once in the open tab, and an agent can repeat it">
+          <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"></circle>
+            <circle cx="12" cy="12" r="3.5" fill="currentColor"></circle>
+          </svg>
+          <span id="showHowLabel">Show an agent how</span>
         </button>
       </div>
     </div>
