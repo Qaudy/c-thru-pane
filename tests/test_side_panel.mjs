@@ -151,6 +151,7 @@ try {
   await event(fifth.requestId, "done");
   assert.match(await page.locator("#unreadDot").getAttribute("title"), /New reply from Claude/);
   await page.locator("#agentSwitcherBtn").click();
+  assert.equal(await page.locator(".agent-option", { hasText: "Claude" }).getByRole("img", { name: "New reply" }).count(), 1);
   await shot("unread");
   await page.locator(".agent-option", { hasText: "Claude" }).click();
   assert.equal(await page.locator("#unreadDot").isVisible(), false);

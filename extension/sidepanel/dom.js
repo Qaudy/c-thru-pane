@@ -69,6 +69,10 @@ export function createSvgIcon(name, size = 14) {
       add("rect", { x: 9, y: 9, width: 13, height: 13, rx: 2, ry: 2 });
       add("path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" });
       break;
+    case "retry":
+      add("path", { d: "M3 12a9 9 0 1 0 3-6.7L3 8" });
+      add("path", { d: "M3 3v5h5" });
+      break;
     case "message-square":
       add("path", { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" });
       break;

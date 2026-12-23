@@ -203,9 +203,18 @@ textarea:focus-visible {
   flex-shrink: 0;
 }
 
-.agent-option-new {
-  color: var(--text);
-  font-weight: 600;
+/* A badge on the corner, so it can't be read as part of the open agent's name. */
+.agent-switcher {
+  position: relative;
+}
+
+.agent-switcher .unread-dot {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 9px;
+  height: 9px;
+  box-shadow: 0 0 0 2px var(--bg);
 }
 
 .notice-bar {
@@ -231,8 +240,21 @@ textarea:focus-visible {
 }
 
 .msg-retry-btn {
+  display: inline-flex;
+  align-items: center;
   align-self: flex-start;
-  margin-top: 6px;
+  gap: 5px;
+  margin: 2px 0 0 -6px; /* the icon lines up with the text above */
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.msg-retry-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
 }
 
 .icon-chevron {

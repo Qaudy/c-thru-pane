@@ -964,8 +964,11 @@ function renderAgentPopoverList() {
       right.appendChild(live);
     } else if (unreadAgents.has(agent.id)) {
       const fresh = document.createElement("span");
-      fresh.className = "agent-option-tabs agent-option-new";
-      fresh.textContent = "New reply";
+      fresh.className = "unread-dot";
+      fresh.style.background = agent.color;
+      fresh.title = "New reply";
+      fresh.setAttribute("role", "img");
+      fresh.setAttribute("aria-label", "New reply");
       right.appendChild(fresh);
     } else if (savedMsgCount > 0) {
       const chatBadge = document.createElement("span");
@@ -1642,8 +1645,8 @@ function appendChatDom(entry, isStreaming = false) {
   if (entry.failed && !isStreaming && entry === history.at(-1) && asked?.role === "user") {
     const retryBtn = document.createElement("button");
     retryBtn.type = "button";
-    retryBtn.className = "btn btn-secondary btn-sm msg-retry-btn";
-    retryBtn.textContent = "Retry";
+    retryBtn.className = "msg-retry-btn";
+    retryBtn.append(createSvgIcon("retry", 12), "Retry");
     retryBtn.title = "Send the same message again";
     retryBtn.addEventListener("click", () => {
       if (activeStreamsByAgent.has(selectedAgent)) return;
