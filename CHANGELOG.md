@@ -2,7 +2,7 @@
 
 All notable changes to **C-Thru Pane** are documented here.
 
-## Unreleased
+## v1.2.0 — 2026-12-23
 
 ### Added
 - **Undo for New chat:** a cleared chat can be brought back for 8 seconds.
@@ -11,7 +11,6 @@ All notable changes to **C-Thru Pane** are documented here.
 - **Unsent text is kept** for each agent, also when the panel closes. It's held in memory only and is gone when the browser quits.
 - **A pulsing dot** in the agent selector when another agent has replied, in that agent's colour. An agent that is still working now shows a spinner in the list.
 - The panel shows how long an agent has been working.
-
 - **Alt+C opens the panel** (Control+Shift+C on a Mac). Change it at `chrome://extensions/shortcuts`.
 - Chat errors say what happened and what to do next, with buttons such as Retry, Reconnect and Switch agent.
 
