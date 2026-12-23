@@ -283,6 +283,10 @@ async function main() {
       waitUntil: "domcontentloaded",
     });
 
+    // Chrome drops a shortcut it already uses itself (Alt+Shift+C, for one) without saying so.
+    const [shortcut] = await sw.evaluate(() => chrome.commands.getAll());
+    assert.notEqual(shortcut.shortcut, "", "the open-panel shortcut was not assigned");
+
     // Exercise the real panel before pairing, including restoring its saved theme.
     await extPage.setViewportSize({ width: 320, height: 680 });
     await extPage.getByRole("button", { name: "Activity", exact: true }).click();
@@ -304,7 +308,7 @@ async function main() {
     await extPage.getByRole("menu", { name: "Attach browser tab" }).waitFor();
     const picker = await extPage.locator("#tabPickerPopover").boundingBox();
     const anchor = await extPage.locator("#attachTabBtn").boundingBox();
-    assert(picker && anchor && picker.y >= anchor.y + anchor.height - 1);
+    assert(picker && anchor && picker.y >= 0 && picker.y + picker.height <= anchor.y + 1);
     await extPage.keyboard.press("Escape");
 
     const sendUi = (msg) => extPage.evaluate((payload) => chrome.runtime.sendMessage(payload), msg);

@@ -47,7 +47,7 @@ function fakeChrome() {
       sendMessage: async (msg) => {
         sent.push(msg);
         sessionStorage.setItem("sent", JSON.stringify(sent));
-        if (msg.type === "ui:get_state") return { ok: true, state: window.fake.state };
+        if (msg.type === "ui:get_state") return { ok: true, state: structuredClone(window.fake.state) };
         if (msg.type === "ui:get_chat_history") return { ok: true, history: window.fake.history };
         return { ok: true };
       },
@@ -170,7 +170,7 @@ try {
   // Approvals: small, but a long command can never pass for a short one.
   const approve = (item) => page.evaluate((approval) => {
     window.fake.state.pendingApprovals = approval ? [approval] : [];
-    window.fake.emit({ type: "ui:state", state: window.fake.state });
+    window.fake.emit({ type: "ui:state", state: structuredClone(window.fake.state) });
   }, item);
   const base = {
     id: "a1", agentId: "claude", agentName: "Claude", tool: "agent_permission", action: "Bash",
@@ -190,12 +190,81 @@ try {
   const title = await page.locator(".approval-title").boundingBox();
   assert.ok(await page.evaluate(({ x, y, width, height }) =>
     document.elementFromPoint(x + width - 2, y + height / 2)?.className === "approval-title", title), "nothing may cover the approval");
-  await page.evaluate(() => window.fake.emit({ type: "ui:state", state: window.fake.state }));
+  await page.evaluate(() => window.fake.emit({ type: "ui:state", state: structuredClone(window.fake.state) }));
   await page.getByRole("button", { name: "Show less" }).waitFor(); // stays open when the panel redraws
   await page.getByRole("button", { name: "Deny" }).click();
   assert.deepEqual((await sent("ui:approval_response")).at(-1), { type: "ui:approval_response", id: "a2", approved: false });
   await approve({ ...base, id: "a3", tool: "click", tabTitle: "bank.example", tabUrl: "https://evil.example/x", summary: "click Pay" });
   assert.match(await page.locator(".approval-target").innerText(), /^evil\.example · bank\.example/);
+
+  await approve(null);
+
+  // The attach menu opens upwards from the message box and stays on screen.
+  await page.locator("#attachTabBtn").click();
+  const picker = await page.locator("#tabPickerPopover").boundingBox();
+  const composer = await page.locator("#chatForm").boundingBox();
+  assert.ok(picker.y >= 0 && picker.y + picker.height <= composer.y, "attach menu must sit above the message box");
+  await page.keyboard.press("Escape");
+
+  // Errors say what to do. The buttons work, and only the newest error has them.
+  const fail = async (error) => {
+    await say("Try this");
+    await event((await lastSend()).requestId, "error", { error });
+  };
+  await fail("claude is already handling a request. Click Stop first.");
+  assert.match(await page.locator(".msg-error").innerText(), /still busy/);
+  await page.getByRole("button", { name: "Stop it" }).click();
+  assert.deepEqual((await sent("ui:chat_cancel")).at(-1), { type: "ui:chat_cancel", agentId: "claude" });
+  await fail("CLI for 'claude' (claude) was not found on the Pi.");
+  assert.equal(await page.getByRole("button", { name: "Stop it" }).count(), 0);
+  await page.getByRole("button", { name: "Switch agent" }).click();
+  assert.equal(await page.locator("#agentPopover").isVisible(), true);
+  await page.keyboard.press("Escape");
+  await fail("You've hit your usage limit, resets 3pm");
+  assert.match(await page.locator(".msg-error").last().innerText(), /resets 3pm/, "the agent's own words must stay visible");
+  await shot("errors");
+  await say("Going offline");
+  await page.evaluate(() => { window.fake.state.wsStatus = "disconnected"; window.fake.emit({ type: "ui:state", state: structuredClone(window.fake.state) }); });
+  await shot("offline");
+  assert.equal(await page.locator("#connectionStatus").isVisible(), true);
+  await page.getByRole("button", { name: "Reconnect" }).click();
+  assert.equal((await sent("ui:connect")).length, 1);
+  await page.evaluate(() => { window.fake.state.wsStatus = "connected"; window.fake.emit({ type: "ui:state", state: structuredClone(window.fake.state) }); });
+  assert.equal(await page.locator("#connectionStatus").isVisible(), false);
+
+  // A reopened panel still explains a saved error, without repeating the raw text.
+  await page.evaluate(() => window.fake.emit({ type: "ui:chat_history_sync", history: { claude: [
+    { role: "user", text: "Q" },
+    { role: "assistant", text: "Half.\n\nError: Chat turn exceeded its time limit.", error: "Chat turn exceeded its time limit." },
+  ] } }));
+  assert.equal(await page.locator(".msg.assistant .msg-body").innerText(), "Half.");
+  assert.match(await page.locator(".msg-error").innerText(), /Claude.* ran out of time/);
+  await shot("layout");
+
+  // Worst case at the narrowest width: long names, paused and offline. Nothing may stick out.
+  await page.setViewportSize({ width: 320, height: 680 });
+  await page.evaluate(() => {
+    Object.assign(window.fake.state, { paused: true, wsStatus: "connecting" });
+    window.fake.state.settings.safetyMode = "autonomous";
+    window.fake.state.attachedTabs.antigravity = window.fake.state.attachedTabs.claude;
+    window.fake.emit({ type: "ui:state", state: structuredClone(window.fake.state) });
+  });
+  await pickAgent("Antigravity");
+  await page.locator("#modelPickerBtn").click();
+  await page.locator("#modelPickerPopover .agent-option", { hasText: "Neon (High)" }).click();
+  await shot("narrow");
+  for (const selector of [".topbar", "#chatForm"]) {
+    const over = await page.locator(selector).evaluate((bar) => {
+      const right = bar.getBoundingClientRect().right;
+      return [...bar.querySelectorAll("button")].filter((b) => b.getBoundingClientRect().right > right).map((b) => b.id);
+    });
+    assert.deepEqual(over, [], `sticks out of ${selector}`);
+  }
+  const cut = await page.locator("#activeAgentName").evaluate((el) => el.scrollWidth - el.clientWidth);
+  assert.ok(cut <= 0, "the agent's name must fit");
+  const names = await page.evaluate(() => [...document.querySelectorAll(".topbar button, #chatForm button")]
+    .filter((b) => b.offsetWidth && !b.getAttribute("aria-label") && !b.textContent.trim()).map((b) => b.id));
+  assert.deepEqual(names, [], "icon buttons need a name");
 
   assert.deepEqual(errors, []);
   console.log("All side panel tests passed!");

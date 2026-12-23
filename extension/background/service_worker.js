@@ -322,6 +322,7 @@ function applyChatEventToHistory(ev, targetAgent) {
     scheduleChatHistoryPersist(true);
   } else if (ev.event === "error") {
     targetEntry.text = (targetEntry.text ? `${targetEntry.text}\n\n` : "") + `Error: ${ev.error || "Unknown error"}`;
+    targetEntry.error = ev.error || "Unknown error"; // lets a reopened panel explain it
     scheduleChatHistoryPersist(true);
   }
 }

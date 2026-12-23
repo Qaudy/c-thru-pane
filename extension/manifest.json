@@ -9,6 +9,11 @@
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": { "default": "Alt+C", "mac": "MacCtrl+Shift+C" }
+    }
+  },
   "action": {
     "default_title": "Open C-Thru",
     "default_icon": {

@@ -109,13 +109,14 @@ cthru wire             # wire MCP configs + install SKILL.md (use --no-skills to
 ### Try your first message
 
 1. Pick an agent at the top of the C-Thru side panel and set **Safety Mode** to **Read-Only** in Settings.
-2. Open [example.com](https://example.com/) and click **`+ Attach tab`** at the top of the side panel (next to the agent switcher).
+2. Open [example.com](https://example.com/) and click **`+`** in the message box at the bottom of the side panel to attach it.
 3. Ask: **What's the heading on the tab I attached?** You should get back *"Example Domain."*
 
 ---
 
 ## Side Panel Features
 
+- **Open it from the keyboard:** **Alt+C** opens the panel (Control+Shift+C on a Mac). Change it at `chrome://extensions/shortcuts`.
 - **See-through, non-blocking automation:** Clicks, typing, scrolls, DOM reads, multi-frame iframe reads (including rich-text editors like TinyMCE/CKEditor), and overlay-free screenshots run over background CDP (`chrome.debugger`) without stealing focus or switching tabs.
 - **Batched actions, smart waits, JS dialogs & file uploads:** Agents can chain up to 15 actions in a single `batch` call with per-step safety checks, settle early on DOM/network quiet via `wait`, resolve `alert` / `confirm` / `prompt` / `beforeunload` dialogs via `handle_dialog`, open `target="_blank"` clicks in background tabs without stealing focus, and upload files/dropzones (bytes-only, explicit approval) via `file_upload`.
 - **Site notes that agents learn from:** Agents save short, dated tips about how a site works, and side-panel chat hands them only the tips for the site in the active tab (`site_notes_get` / `site_notes_set`, stored in `~/.cthru/site_notes.json`, secrets redacted). Add your own note or remove tips anytime under **Settings → Site Notes**.

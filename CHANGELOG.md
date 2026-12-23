@@ -12,7 +12,11 @@ All notable changes to **C-Thru Pane** are documented here.
 - **A pulsing dot** in the agent selector when another agent has replied, in that agent's colour. An agent that is still working now shows a spinner in the list.
 - The panel shows how long an agent has been working.
 
+- **Alt+C opens the panel** (Control+Shift+C on a Mac). Change it at `chrome://extensions/shortcuts`.
+- Chat errors say what happened and what to do next, with buttons such as Retry, Reconnect and Switch agent.
+
 ### Changed
+- More room for the chat: the agent selector, New chat, Pause, Activity and Settings share one bar, Attach tab is the **+** in the message box, and the message box is slimmer. The connection only shows when something is wrong.
 - Approval prompts take up much less of the panel. Long commands show three lines and **Show all of it**, and the site's address now comes before the page's own title.
 
 ## v1.1.1 — 2026-12-23

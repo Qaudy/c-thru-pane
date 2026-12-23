@@ -57,7 +57,7 @@ C-Thru lives in a narrow 340–420px browser side panel next to complex webpages
 ---
 
 ## Layout Structure (Chat-First)
-1. **Minimal Header (`46px`):** Left = borderless Agent Switcher (`● Claude ▾`). Right = New Chat (`+`), Pause toggle (only emphasized when paused), Settings/Activity gear with integrated tiny connection dot.
+1. **One bar (`46px`):** Left = agent selector, then the connection dot and label only when *not* connected. Right = New chat (pencil), Pause (a red Resume when paused), Activity, Settings. Under 360px wide, the agent's name keeps its room and those labels go.
 2. **Chat Canvas (~85% of viewport):** Uncluttered editorial stream. Empty state shows agent name + 1-line prompt + subtle `"Attach current tab"` action.
 3. **Floating Approval Sheet (only when pending):** Clean elevated surface right above the composer—agent dot + plain-English title + one `site · page title` line + optional code preview (three lines, then **Show all of it**) + one row of 28px `Allow` / `Deny` buttons. Keep a one-line request under 170px tall at 360px wide.
 4. **Minimal Composer:** Quiet floating tab chips *above* the box (hidden when none attached). Inside: auto-growing textarea + single quiet footer row (`+` Attach Tab, `⌖` Pick Element, quiet safety-mode label on left; circular `↑` Send / `■` Stop on right).

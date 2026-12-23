@@ -9,13 +9,55 @@
 <body>
   <div id="app" class="app">
     <header class="topbar">
-      <div class="wordmark"><img src="../icons/icon32.png" alt="" width="24" height="24">cthru</div>
+      <button
+            id="agentSwitcherBtn"
+            class="ghost-btn agent-switcher"
+            type="button"
+            aria-haspopup="listbox"
+            aria-expanded="false"
+            aria-controls="agentPopover"
+            title="Switch active agent"
+          >
+            <span id="activeAgentDot" class="agent-dot"></span>
+            <span id="activeAgentName" class="agent-switcher-name">Antigravity</span>
+            <span id="activeAgentTabCount" class="agent-tab-count hidden" aria-label="Attached tabs">0</span>
+            <span id="unreadDot" class="unread-dot hidden" role="img"></span>
+            <svg class="icon icon-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          </button>
+      <span id="connectionStatus" class="connection-status"><span id="statusDot" class="conn-dot disconnected" aria-hidden="true"></span><span id="connectionLabel">Offline</span></span>
       <div class="topbar-right">
-        <span class="connection-status"><span id="statusDot" class="conn-dot disconnected" aria-hidden="true"></span><span id="connectionLabel">Offline</span></span>
-        <button id="activityNavBtn" class="icon-btn" type="button" aria-label="Activity" title="Activity" aria-controls="pane-activity">
+      <button
+        id="resetChatBtn"
+        class="icon-btn"
+        type="button"
+        aria-label="New chat"
+        title="New chat"
+      >
+        <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path></svg>
+      </button>
+      <button
+        id="killBtn"
+        class="icon-btn kill-btn"
+        type="button"
+        aria-pressed="false"
+        aria-label="Pause all agents"
+        title="Pause all agents and detach debugger"
+      >
+        <svg id="killIconPause" class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="6" y="5" width="4" height="14" rx="1"></rect>
+          <rect x="14" y="5" width="4" height="14" rx="1"></rect>
+        </svg>
+        <svg id="killIconPlay" class="icon hidden" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polygon points="6 4 20 12 6 20 6 4"></polygon>
+        </svg>
+        <span id="killLabel" class="kill-label hidden">Resume</span>
+      </button>
+      <button id="activityNavBtn" class="icon-btn" type="button" aria-label="Activity" title="Activity" aria-controls="pane-activity">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
         </button>
-        <button
+      <button
           id="drawerNavBtn"
           class="icon-btn settings-nav-btn"
           type="button"
@@ -72,40 +114,6 @@
     <main class="view-container">
       <!-- View 1: Chat Workspace (Default) -->
       <section id="view-chat" class="view active" aria-label="Chat Workspace">
-        <div class="agent-context">
-          <button
-            id="agentSwitcherBtn"
-            class="ghost-btn agent-switcher"
-            type="button"
-            aria-haspopup="listbox"
-            aria-expanded="false"
-            aria-controls="agentPopover"
-            title="Switch active agent"
-          >
-            <span id="activeAgentDot" class="agent-dot"></span>
-            <span id="activeAgentName" class="agent-switcher-name">Antigravity</span>
-            <span id="activeAgentTabCount" class="agent-tab-count hidden" aria-label="Attached tabs">0</span>
-            <span id="unreadDot" class="unread-dot hidden" role="img"></span>
-            <svg class="icon icon-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polyline points="6 9 12 15 18 9"></polyline>
-            </svg>
-          </button>
-          <button
-            id="attachTabBtn"
-            class="icon-btn icon-btn-sm"
-            type="button"
-            aria-label="Attach or open tab"
-            aria-haspopup="menu"
-            aria-expanded="false"
-            title="Attach or open a tab for this agent"
-          >
-            <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <line x1="12" y1="5" x2="12" y2="19"></line>
-              <line x1="5" y1="12" x2="19" y2="12"></line>
-            </svg>
-            <span>Attach tab</span>
-          </button>
-        </div>
         <div class="chat-canvas-wrap">
           <div id="chatMessages" class="chat-messages"></div>
           <button
@@ -173,6 +181,20 @@
 
             <div class="composer-footer">
               <div class="composer-left">
+                <button
+            id="attachTabBtn"
+            class="icon-btn icon-btn-sm"
+            type="button"
+            aria-label="Attach or open tab"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            title="Attach or open a tab for this agent"
+          >
+            <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+            </svg>
+          </button>
 
 
                 <button
@@ -191,8 +213,6 @@
                   </svg>
                 </button>
 
-                <span class="composer-divider" aria-hidden="true"></span>
-
                 <button
                   id="modeBadgeBtn"
                   class="mode-text-btn"
@@ -209,8 +229,6 @@
                     <polyline points="6 9 12 15 18 9"></polyline>
                   </svg>
                 </button>
-
-                <span class="composer-divider" aria-hidden="true"></span>
 
                 <button
                   id="modelPickerBtn"
@@ -551,38 +569,6 @@
         </div>
       </section>
     </main>
-    <div class="session-actions">
-      <button
-        id="resetChatBtn"
-        class="icon-btn"
-        type="button"
-        aria-label="New chat"
-        title="New chat"
-      >
-        <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <line x1="12" y1="5" x2="12" y2="19"></line>
-          <line x1="5" y1="12" x2="19" y2="12"></line>
-        </svg>
-        <span>New chat</span>
-      </button>
-      <button
-        id="killBtn"
-        class="icon-btn kill-btn"
-        type="button"
-        aria-pressed="false"
-        aria-label="Pause all agents"
-        title="Pause all agents and detach debugger"
-      >
-        <svg id="killIconPause" class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="6" y="5" width="4" height="14" rx="1"></rect>
-          <rect x="14" y="5" width="4" height="14" rx="1"></rect>
-        </svg>
-        <svg id="killIconPlay" class="icon hidden" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polygon points="6 4 20 12 6 20 6 4"></polygon>
-        </svg>
-        <span id="killLabel" class="kill-label">Pause agents</span>
-      </button>
-    </div>
 
     <!-- Floating Agent Switcher Popover (position: fixed to escape overflow) -->
     <div id="agentPopover" class="agent-popover hidden" role="listbox" aria-label="Select Agent">

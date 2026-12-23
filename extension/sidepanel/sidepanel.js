@@ -8,6 +8,7 @@ import {
   buildDynamicAgentMeta,
 } from "../shared/constants.js";
 import { createSvgIcon, handleCopyClick, renderMarkdownInto, setCopyButtonContent } from "./dom.js";
+import { describeChatError } from "../shared/errors.js";
 import { appendBoundedStreamText, validateHubUrl } from "../shared/policy.js";
 
 const APPROVAL_VERBS = {
@@ -507,7 +508,7 @@ function resizeChatInput() {
   const el = $("chatInput");
   if (!el) return;
   el.style.height = "auto";
-  const next = Math.min(148, Math.max(36, el.scrollHeight));
+  const next = Math.min(148, Math.max(24, el.scrollHeight));
   el.style.height = `${next}px`;
 }
 
@@ -769,17 +770,18 @@ function renderTopBar() {
     connected: "Connected",
     connecting: "Connecting",
     disconnected: "Offline",
-    error: "Connection error",
+    error: "Offline",
   };
   const deviceName = settings.deviceId || "C-Thru";
   $("connectionLabel").textContent = statusText[wsStatus] || wsStatus;
-  $("connectionLabel").title = deviceName;
+  $("connectionStatus").title = `${$("connectionLabel").textContent} (${deviceName})`;
+  $("connectionStatus").classList.toggle("hidden", wsStatus === "connected"); // only worth a place when it's wrong
 
   const killBtn = $("killBtn");
   killBtn.classList.toggle("paused", paused);
   killBtn.setAttribute("aria-pressed", String(paused));
   killBtn.setAttribute("aria-label", paused ? "Resume agents" : "Pause all agents");
-  $("killLabel").textContent = paused ? "Resume agents" : "Pause agents";
+  $("killLabel").classList.toggle("hidden", !paused);
   $("killIconPause").classList.toggle("hidden", paused);
   $("killIconPlay").classList.toggle("hidden", !paused);
   killBtn.title = paused
@@ -1535,6 +1537,68 @@ function flushStreamBodyRender(stream) {
   }
 }
 
+/** A saved entry for the panel. The error also ends the saved text; here it is shown on its own. */
+function entryFromHistory(e) {
+  const error = typeof e.error === "string" ? e.error : "";
+  const tail = `Error: ${error}`;
+  const text = e.text || "";
+  return {
+    role: e.role,
+    text: error && text.endsWith(tail) ? text.slice(0, -tail.length).trimEnd() : text,
+    ...(error ? { error } : {}),
+    ...(e.picked ? { picked: e.picked } : {}),
+    ...(e.source === "mcp" ? { source: "mcp" } : {}),
+    tools: Array.isArray(e.tools) ? [...e.tools] : [],
+    requestId: e.requestId || "",
+  };
+}
+
+function renderChatError(entry, isLast, asked) {
+  const agentId = selectedAgent;
+  const { title, help, actions } = describeChatError(entry.error, getAgentMeta(agentId).name);
+  const box = document.createElement("div");
+  box.className = "msg-error";
+  const titleEl = document.createElement("p");
+  titleEl.textContent = title;
+  titleEl.title = entry.error;
+  const helpEl = document.createElement("p");
+  helpEl.className = "msg-error-help";
+  helpEl.textContent = help;
+  box.append(titleEl, helpEl);
+
+  const run = {
+    retry: ["Retry", "Send the same message again", () => {
+      if (activeStreamsByAgent.has(agentId)) return;
+      sendTurn(asked.text, { picked: asked._picked || null, handoff: asked._handoff || null });
+    }],
+    stop: ["Stop it", "Stop what it is doing now", () => sendBg({ type: "ui:chat_cancel", agentId })],
+    reconnect: ["Reconnect", "Connect to your Hub again", () => sendBg({ type: "ui:connect", reconnect: true })],
+    settings: ["Settings", "Check the Hub address and token", () => switchView("drawer", "settings")],
+    switch: ["Switch agent", "Pick another agent", (e) => {
+      e.stopPropagation(); // the page-wide click handler would close it again
+      toggleAgentPopover();
+    }],
+  };
+  const usable = isLast ? actions.filter((key) => key !== "retry" || asked?.role === "user") : [];
+  if (usable.length > 0) {
+    const row = document.createElement("div");
+    row.className = "msg-error-actions";
+    for (const key of usable) {
+      const [label, hint, onClick] = run[key];
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "msg-error-btn";
+      if (key === "retry") btn.appendChild(createSvgIcon("retry", 12));
+      btn.append(label);
+      btn.title = hint;
+      btn.addEventListener("click", onClick);
+      row.appendChild(btn);
+    }
+    box.appendChild(row);
+  }
+  return box;
+}
+
 function appendChatDom(entry, isStreaming = false) {
   const box = $("chatMessages");
   const meta = getAgentMeta(selectedAgent);
@@ -1640,19 +1704,9 @@ function appendChatDom(entry, isStreaming = false) {
 
   msgEl.append(bodyEl, disclosureEl);
 
-  const history = getAgentHistory(selectedAgent);
-  const asked = history.at(-2);
-  if (entry.failed && !isStreaming && entry === history.at(-1) && asked?.role === "user") {
-    const retryBtn = document.createElement("button");
-    retryBtn.type = "button";
-    retryBtn.className = "msg-retry-btn";
-    retryBtn.append(createSvgIcon("retry", 12), "Retry");
-    retryBtn.title = "Send the same message again";
-    retryBtn.addEventListener("click", () => {
-      if (activeStreamsByAgent.has(selectedAgent)) return;
-      sendTurn(asked.text, { picked: asked._picked || null, handoff: asked._handoff || null });
-    });
-    msgEl.appendChild(retryBtn);
+  if (entry.error && !isStreaming) {
+    const history = getAgentHistory(selectedAgent);
+    msgEl.appendChild(renderChatError(entry, entry === history.at(-1), history.at(-2)));
   }
 
   if (entry.role === "assistant" && isStreaming) {
@@ -2078,13 +2132,14 @@ function positionTabPickerPopover() {
   const pop = $("tabPickerPopover");
   if (!btn || !pop) return;
   const rect = btn.getBoundingClientRect();
+  const composerTop = $("chatForm").getBoundingClientRect().top;
   const margin = 12;
   const popWidth = Math.min(288, window.innerWidth - margin * 2);
   pop.style.width = `${popWidth}px`;
   const left = Math.max(margin, Math.min(rect.left, window.innerWidth - popWidth - margin));
   pop.style.left = `${Math.round(left)}px`;
-  pop.style.top = `${Math.round(rect.bottom + 6)}px`;
-  pop.style.bottom = "auto";
+  pop.style.top = "auto";
+  pop.style.bottom = `${Math.round(window.innerHeight - composerTop + 8)}px`;
 }
 
 function closeTabPickerPopover() {
@@ -2586,7 +2641,8 @@ async function sendTurn(text, { agentId: agentForTurn = selectedAgent, picked = 
   if (currentState?.wsStatus !== "connected") {
     getAgentHistory(agentForTurn).push({
       role: "error",
-      text: "Connect to your Hub in Settings first.",
+      text: "",
+      error: "Not connected to Pi Hub.",
       _animate: true,
     });
     renderChat();
@@ -2627,8 +2683,7 @@ async function sendTurn(text, { agentId: agentForTurn = selectedAgent, picked = 
 
   sendBg(payload).then((res) => {
     if (res?.ok) return;
-    assistantEntry.text = res?.error || "Failed to send message.";
-    assistantEntry.failed = true;
+    assistantEntry.error = res?.error || "Failed to send message.";
     activeStreamsByAgent.delete(agentForTurn);
     returnQueued(agentForTurn);
     updateChatComposerControls();
@@ -2954,8 +3009,7 @@ $("resetChatBtn").addEventListener("click", () => {
 function abortAllStreamsOnDisconnect() {
   if (activeStreamsByAgent.size === 0) return;
   for (const [, stream] of activeStreamsByAgent.entries()) {
-    stream.entry.text += (stream.entry.text ? "\n\n" : "") + "Disconnected from Pi Hub.";
-    stream.entry.failed = true;
+    stream.entry.error = "Disconnected from Pi Hub.";
     flushStreamBodyRender(stream);
     if (stream.workingEl) stream.workingEl.remove();
     if (stream.toolsEl) {
@@ -3003,14 +3057,7 @@ chrome.runtime.onMessage.addListener((msg) => {
         if (Array.isArray(entries)) {
           chatHistory.set(
             aid,
-            entries.map((e) => ({
-              role: e.role,
-              text: e.text || "",
-              ...(e.picked ? { picked: e.picked } : {}),
-              ...(e.source === "mcp" ? { source: "mcp" } : {}),
-              tools: Array.isArray(e.tools) ? [...e.tools] : [],
-              requestId: e.requestId || "",
-            }))
+            entries.map(entryFromHistory)
           );
         }
       }
@@ -3097,8 +3144,7 @@ chrome.runtime.onMessage.addListener((msg) => {
       updateChatComposerControls();
       if (popoverOpen) renderAgentPopoverList();
     } else if (ev.event === "error") {
-      stream.entry.text += (stream.entry.text ? "\n\n" : "") + `Error: ${ev.error}`;
-      stream.entry.failed = true;
+      stream.entry.error = ev.error || "Unknown error";
       flushStreamBodyRender(stream);
       if (stream.workingEl) stream.workingEl.remove();
       if (stream.toolsEl) {
@@ -3157,14 +3203,7 @@ Promise.all([
       if (Array.isArray(entries)) {
         chatHistory.set(
           aid,
-          entries.map((e) => ({
-            role: e.role,
-            text: e.text || "",
-            ...(e.picked ? { picked: e.picked } : {}),
-            ...(e.source === "mcp" ? { source: "mcp" } : {}),
-            tools: Array.isArray(e.tools) ? [...e.tools] : [],
-            requestId: e.requestId || "",
-          }))
+          entries.map(entryFromHistory)
         );
       }
     }
