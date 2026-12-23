@@ -730,7 +730,7 @@ function renderUnreadDot() {
   const dot = $("unreadDot");
   dot.classList.toggle("hidden", !first);
   if (!first) return;
-  dot.style.background = getAgentMeta(first).color;
+  dot.style.color = getAgentMeta(first).color;
   const label = `New reply from ${[...unreadAgents].map((id) => getAgentMeta(id).name).join(", ")}`;
   dot.title = label;
   dot.setAttribute("aria-label", label);
@@ -938,6 +938,13 @@ function renderAgentPopoverList() {
     const dot = document.createElement("span");
     dot.className = "agent-dot";
     dot.style.background = agent.color;
+    if (unreadAgents.has(agent.id)) {
+      dot.classList.add("unread-dot");
+      dot.style.color = agent.color;
+      dot.title = "New reply";
+      dot.setAttribute("role", "img");
+      dot.setAttribute("aria-label", "New reply");
+    }
 
     const nameEl = document.createElement("span");
     nameEl.className = "agent-option-name";
@@ -958,18 +965,11 @@ function renderAgentPopoverList() {
     if (isStreaming) {
       const live = document.createElement("span");
       live.className = "agent-option-live";
-      live.style.background = agent.color;
+      live.style.color = agent.color;
+      live.appendChild(createSvgIcon("spinner", 12));
       live.title = `${agent.name} is replying`;
       live.setAttribute("aria-label", `${agent.name} is replying`);
       right.appendChild(live);
-    } else if (unreadAgents.has(agent.id)) {
-      const fresh = document.createElement("span");
-      fresh.className = "unread-dot";
-      fresh.style.background = agent.color;
-      fresh.title = "New reply";
-      fresh.setAttribute("role", "img");
-      fresh.setAttribute("aria-label", "New reply");
-      right.appendChild(fresh);
     } else if (savedMsgCount > 0) {
       const chatBadge = document.createElement("span");
       chatBadge.className = "agent-option-chat";

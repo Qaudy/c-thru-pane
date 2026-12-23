@@ -9,7 +9,7 @@ All notable changes to **C-Thru Pane** are documented here.
 - **Queue a message while an agent works:** it's sent when the agent finishes. If the agent fails or you press Stop, it goes back in the message box instead.
 - **Retry** on a message that failed.
 - **Unsent text is kept** for each agent, also when the panel closes. It's held in memory only and is gone when the browser quits.
-- **New-reply dot** on the agent switcher when another agent finishes.
+- **A pulsing dot** in the agent selector when another agent has replied, in that agent's colour. An agent that is still working now shows a spinner in the list.
 - The panel shows how long an agent has been working.
 
 ### Changed
