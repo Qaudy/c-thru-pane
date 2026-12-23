@@ -2,6 +2,19 @@
 
 All notable changes to **C-Thru Pane** are documented here.
 
+## Unreleased
+
+### Added
+- **Undo for New chat:** a cleared chat can be brought back for 8 seconds.
+- **Queue a message while an agent works:** it's sent when the agent finishes. If the agent fails or you press Stop, it goes back in the message box instead.
+- **Retry** on a message that failed.
+- **Unsent text is kept** for each agent, also when the panel closes. It's held in memory only and is gone when the browser quits.
+- **New-reply dot** on the agent switcher when another agent finishes.
+- The panel shows how long an agent has been working.
+
+### Changed
+- Approval prompts take up much less of the panel. Long commands show three lines and **Show all of it**, and the site's address now comes before the page's own title.
+
 ## v1.1.1 — 2026-12-23
 
 ### Added

@@ -97,6 +97,12 @@ let modePickerOpen = false;
 let userScrolledUp = false;
 let isRestoringScroll = false;
 const scrollStateByAgent = new Map(); // agentId -> { scrollTop: number, nearBottom: boolean }
+const unreadAgents = new Set(); // agents that finished while another one was open
+const drafts = new Map(); // agentId -> unsent text
+const queuedByAgent = new Map(); // agentId -> { text, picked }, sent when the agent finishes
+const UNDO_RESET_MS = 8000;
+let pendingReset = null; // { agentId, entries, timer }: a cleared chat that can still come back
+let expandedApprovalId = null;
 const selectedModelsByAgent = new Map(); // agentId -> model string (empty = default)
 
 const MODEL_PRESETS_BY_ADAPTER = {
@@ -523,6 +529,7 @@ function switchView(nextView, section = "settings") {
     if (selected) $(id).setAttribute("aria-current", "page");
     else $(id).removeAttribute("aria-current");
   }
+  if (!inDrawer) renderApprovals(); // it can only be measured while visible
   if (inDrawer) $("drawerBackBtn").focus();
   else $("chatInput").focus();
 }
@@ -612,6 +619,7 @@ function selectAgent(agentId) {
   }
   if (!sameAgent) closeHandoff();
   selectedAgent = agentId;
+  unreadAgents.delete(agentId);
   chrome.storage.local.set({ cthru_selected_agent: selectedAgent }).catch(() => {});
   setAgentTheme(selectedAgent);
   closeAgentPopover();
@@ -621,6 +629,7 @@ function selectAgent(agentId) {
     switchView("chat");
   }
   if (!sameAgent) {
+    setComposerText(agentId, drafts.get(agentId) || "");
     const savedScroll = scrollStateByAgent.get(selectedAgent);
     userScrolledUp = Boolean(savedScroll && !savedScroll.nearBottom);
     isRestoringScroll = true;
@@ -641,6 +650,62 @@ function selectAgent(agentId) {
 
 // --- Renderers (strictly textContent / safe DOM nodes) ---
 
+function setComposerText(agentId, text) {
+  drafts.set(agentId, text);
+  if (agentId === selectedAgent) {
+    $("chatInput").value = text;
+    resizeChatInput();
+    updateChatComposerControls();
+  }
+  persistDrafts();
+}
+
+/** Kept in memory by the browser, never on disk. A queued message is saved too, as unsent text. */
+function persistDrafts() {
+  const saved = {};
+  for (const agentId of new Set([...drafts.keys(), ...queuedByAgent.keys()])) {
+    const text = joinTexts(queuedByAgent.get(agentId)?.text, drafts.get(agentId));
+    if (text) saved[agentId] = text;
+  }
+  chrome.storage.session.set({ cthru_drafts: saved }).catch(() => {});
+}
+
+function joinTexts(...texts) {
+  return texts.filter((t) => t?.trim()).join("\n\n");
+}
+
+/** Put a queued message back in the message box, when its turn to be sent won't come. */
+function returnQueued(agentId) {
+  const queued = queuedByAgent.get(agentId);
+  if (!queued) return;
+  queuedByAgent.delete(agentId);
+  setComposerText(agentId, joinTexts(queued.text, drafts.get(agentId)));
+  if (queued.picked && !pickedElement && agentId === selectedAgent) {
+    pickedElement = queued.picked;
+    renderContextBar();
+  }
+}
+
+async function sendQueued(agentId) {
+  const queued = queuedByAgent.get(agentId);
+  if (!queued) return;
+  queuedByAgent.delete(agentId);
+  if (!(await sendTurn(queued.text, { agentId, picked: queued.picked }))) {
+    queuedByAgent.set(agentId, queued);
+    returnQueued(agentId);
+  }
+  persistDrafts();
+  updateChatComposerControls();
+}
+
+function renderNotices() {
+  const queued = queuedByAgent.get(selectedAgent);
+  $("queuedBar").classList.toggle("hidden", !queued);
+  $("queuedText").textContent = queued ? `Sends next: ${queued.text}` : "";
+  $("undoBar").classList.toggle("hidden", !pendingReset);
+  $("undoText").textContent = pendingReset ? `${getAgentMeta(pendingReset.agentId).name} chat cleared` : "";
+}
+
 function updateChatComposerControls() {
   const meta = getAgentMeta(selectedAgent);
   const stream = activeStreamsByAgent.get(selectedAgent);
@@ -649,16 +714,36 @@ function updateChatComposerControls() {
 
   const isStreaming = Boolean(stream);
   $("cancelChatBtn").classList.toggle("hidden", !isStreaming);
-  $("sendChatBtn").classList.toggle("hidden", isStreaming);
-  $("sendChatBtn").disabled = Boolean(isStreaming || chatDisabled || !hasInput);
+  $("sendChatBtn").classList.toggle("hidden", isStreaming && !hasInput);
+  $("sendChatBtn").disabled = Boolean(chatDisabled || !hasInput);
+  $("sendChatBtn").title = isStreaming ? `Send when ${meta.name} finishes` : "Send message";
   $("chatInput").disabled = Boolean(chatDisabled);
   $("chatInput").placeholder = chatDisabled
     ? "Side-panel chat is disabled for this device on the Pi."
     : `Message ${meta.name}...`;
   updateModelPickerButton();
+  renderNotices();
+}
+
+function renderUnreadDot() {
+  const [first] = unreadAgents;
+  const dot = $("unreadDot");
+  dot.classList.toggle("hidden", !first);
+  if (!first) return;
+  dot.style.background = getAgentMeta(first).color;
+  const label = `New reply from ${[...unreadAgents].map((id) => getAgentMeta(id).name).join(", ")}`;
+  dot.title = label;
+  dot.setAttribute("aria-label", label);
+}
+
+function markUnread(agentId) {
+  if (agentId === selectedAgent) return;
+  unreadAgents.add(agentId);
+  renderUnreadDot();
 }
 
 function renderTopBar() {
+  renderUnreadDot();
   const meta = getAgentMeta(selectedAgent);
   const attachedCount = (currentState?.attachedTabs?.[selectedAgent] || []).length;
 
@@ -877,6 +962,11 @@ function renderAgentPopoverList() {
       live.title = `${agent.name} is replying`;
       live.setAttribute("aria-label", `${agent.name} is replying`);
       right.appendChild(live);
+    } else if (unreadAgents.has(agent.id)) {
+      const fresh = document.createElement("span");
+      fresh.className = "agent-option-tabs agent-option-new";
+      fresh.textContent = "New reply";
+      right.appendChild(fresh);
     } else if (savedMsgCount > 0) {
       const chatBadge = document.createElement("span");
       chatBadge.className = "agent-option-chat";
@@ -1167,44 +1257,33 @@ function renderApprovals() {
   sheet.appendChild(head);
 
   if (item.tabTitle || item.tabUrl) {
-    const targetBox = document.createElement("div");
-    targetBox.className = "approval-target";
-
-    const iconWrap = document.createElement("span");
-    iconWrap.className = "approval-target-icon";
-    iconWrap.appendChild(createSvgIcon("globe", 13));
-
-    const metaCol = document.createElement("div");
-    metaCol.className = "approval-target-meta";
-
     const rawTitle = (item.tabTitle || "").trim();
     const rawUrl = (item.tabUrl || "").trim();
-    const isBlankTarget = rawUrl === "about:blank" || rawUrl === "chrome://newtab/" || rawUrl === "chrome://newtab";
-    const displayTitle = isBlankTarget ? "New Tab" : (rawTitle || "(untitled)");
-
-    const tabTitleEl = document.createElement("div");
-    tabTitleEl.className = "approval-target-title";
-    tabTitleEl.textContent = displayTitle;
-    tabTitleEl.title = displayTitle;
-    metaCol.appendChild(tabTitleEl);
-
-    if (rawUrl && !isBlankTarget && rawUrl !== displayTitle) {
-      const tabUrlEl = document.createElement("div");
-      tabUrlEl.className = "approval-target-url";
-      tabUrlEl.textContent = rawUrl;
-      tabUrlEl.title = rawUrl;
-      metaCol.appendChild(tabUrlEl);
-    }
-
-    targetBox.append(iconWrap, metaCol);
-    sheet.appendChild(targetBox);
+    const isBlank = ["about:blank", "chrome://newtab/", "chrome://newtab"].includes(rawUrl);
+    // The site comes first: a page picks its own title, and the end of the line may be cut.
+    const site = URL.canParse(rawUrl) ? new URL(rawUrl).host || rawUrl : rawUrl;
+    const target = document.createElement("div");
+    target.className = "approval-target";
+    target.textContent = isBlank ? "New Tab" : [site, rawTitle].filter(Boolean).join(" · ");
+    target.title = isBlank ? "" : [rawTitle, rawUrl].filter(Boolean).join("\n");
+    sheet.appendChild(target);
   }
 
+  let summary = null;
+  let expandBtn = null;
   if (item.summary) {
-    const summary = document.createElement("div");
+    summary = document.createElement("div");
     summary.className = "approval-summary";
     summary.textContent = item.summary;
-    sheet.appendChild(summary);
+    summary.classList.toggle("expanded", expandedApprovalId === item.id);
+    expandBtn = document.createElement("button");
+    expandBtn.type = "button";
+    expandBtn.className = "approval-expand hidden";
+    expandBtn.addEventListener("click", () => {
+      expandedApprovalId = expandedApprovalId === item.id ? null : item.id;
+      renderApprovals();
+    });
+    sheet.append(summary, expandBtn);
   }
 
   if (item.reason) {
@@ -1217,12 +1296,9 @@ function renderApprovals() {
   const actions = document.createElement("div");
   actions.className = "approval-actions";
 
-  const primaryRow = document.createElement("div");
-  primaryRow.className = "approval-actions-row";
-
   const allowOnce = document.createElement("button");
   allowOnce.type = "button";
-  allowOnce.className = "btn btn-ok";
+  allowOnce.className = "btn btn-sm btn-ok";
   allowOnce.textContent = "Allow";
   allowOnce.addEventListener("click", () => {
     sendBg({ type: "ui:approval_response", id: item.id, approved: true, allowDomain: false });
@@ -1230,14 +1306,13 @@ function renderApprovals() {
 
   const deny = document.createElement("button");
   deny.type = "button";
-  deny.className = "btn btn-danger-soft";
+  deny.className = "btn btn-sm btn-danger-soft";
   deny.textContent = "Deny";
   deny.addEventListener("click", () => {
     sendBg({ type: "ui:approval_response", id: item.id, approved: false });
   });
 
-  primaryRow.append(allowOnce, deny);
-  actions.appendChild(primaryRow);
+  actions.append(allowOnce, deny);
 
   if (item.canAllowDomain && item.domain) {
     const allowDomain = document.createElement("button");
@@ -1254,7 +1329,8 @@ function renderApprovals() {
     const trust = document.createElement("button");
     trust.type = "button";
     trust.className = "approval-domain-link";
-    trust.textContent = `Allow, and trust ${item.trustSites.join(", ")} from now on`;
+    trust.textContent = `Allow + trust ${item.trustSites.join(", ")}`;
+    trust.title = "Allows this, and stops asking on this site until you remove it in Settings";
     trust.addEventListener("click", () => {
       sendBg({ type: "ui:approval_response", id: item.id, approved: true, trustSites: true });
     });
@@ -1263,6 +1339,13 @@ function renderApprovals() {
 
   sheet.appendChild(actions);
   container.appendChild(sheet);
+  if (summary) {
+    // Never let a cut-off command look complete.
+    const expanded = expandedApprovalId === item.id;
+    expandBtn.classList.toggle("hidden", !expanded && summary.scrollHeight <= summary.clientHeight + 1);
+    expandBtn.textContent = expanded ? "Show less" : "Show all of it";
+    expandBtn.setAttribute("aria-expanded", String(expanded));
+  }
 }
 
 function renderContextBar() {
@@ -1554,16 +1637,27 @@ function appendChatDom(entry, isStreaming = false) {
 
   msgEl.append(bodyEl, disclosureEl);
 
+  const history = getAgentHistory(selectedAgent);
+  const asked = history.at(-2);
+  if (entry.failed && !isStreaming && entry === history.at(-1) && asked?.role === "user") {
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "btn btn-secondary btn-sm msg-retry-btn";
+    retryBtn.textContent = "Retry";
+    retryBtn.title = "Send the same message again";
+    retryBtn.addEventListener("click", () => {
+      if (activeStreamsByAgent.has(selectedAgent)) return;
+      sendTurn(asked.text, { picked: asked._picked || null, handoff: asked._handoff || null });
+    });
+    msgEl.appendChild(retryBtn);
+  }
+
   if (entry.role === "assistant" && isStreaming) {
     workingEl = document.createElement("div");
     workingEl.className = "msg-working-bar";
     const spin = createSvgIcon("spinner", 13);
     spin.classList.add("working-spinner");
     workingTextEl = document.createElement("span");
-    const lastTool = tools.length > 0 ? formatToolStep(tools[tools.length - 1]) : "";
-    workingTextEl.textContent = lastTool
-      ? `${meta.name} is working · ${lastTool}...`
-      : `${meta.name} is working...`;
     workingEl.append(spin, workingTextEl);
     msgEl.appendChild(workingEl);
   }
@@ -1646,11 +1740,8 @@ function renderChatEmptyState(box) {
       txt.textContent = s.label;
       btn.append(txt, createSvgIcon("arrow-right", 13));
       btn.addEventListener("click", () => {
-        const input = $("chatInput");
-        input.value = s.prompt;
-        resizeChatInput();
-        updateChatComposerControls();
-        input.focus();
+        setComposerText(selectedAgent, s.prompt);
+        $("chatInput").focus();
       });
       starterList.appendChild(btn);
     }
@@ -1658,6 +1749,26 @@ function renderChatEmptyState(box) {
   }
 
   box.appendChild(empty);
+}
+
+function updateWorkingText(stream) {
+  if (!stream?.workingTextEl) return;
+  const parts = [`${getAgentMeta(stream.agentId).name} is working`];
+  if (stream.startedAt) {
+    const seconds = Math.max(0, Math.floor((Date.now() - stream.startedAt) / 1000));
+    parts.push(`${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`);
+  }
+  const tool = stream.entry.tools.at(-1);
+  if (tool) parts.push(formatToolStep(tool));
+  stream.workingTextEl.textContent = `${parts.join(" · ")}...`;
+}
+
+setInterval(() => updateWorkingText(activeStreamsByAgent.get(selectedAgent)), 1000);
+
+/** Panel-made request IDs hold their start time, so the timer survives reopening the panel. */
+function requestStartedAt(requestId) {
+  const match = /^req_([a-z0-9]{8})_/.exec(requestId || "");
+  return match ? parseInt(match[1], 36) : null;
 }
 
 function renderChat() {
@@ -1693,6 +1804,7 @@ function renderChat() {
       activeStream.summaryLabelEl = refs.summaryLabelEl;
       activeStream.workingEl = refs.workingEl;
       activeStream.workingTextEl = refs.workingTextEl;
+      updateWorkingText(activeStream);
     }
   }
   scrollChatToBottom({ force: !userScrolledUp });
@@ -2164,6 +2276,7 @@ $("chatScopeGroup")?.querySelectorAll(".mode-option").forEach((btn) => {
     const nextScope = btn.dataset.scope;
     if (!nextScope) return;
     renderChatScopeRadios(nextScope);
+    commitReset(); // before the scope moves to another chat
     const res = await sendBg({ type: "ui:set_chat_scope", scope: nextScope });
     if (res?.ok) {
       flashSavedToast("chatScopeSavedToast");
@@ -2438,8 +2551,7 @@ $("disconnectBtn").addEventListener("click", () => {
 // --- Chat Handling ---
 
 $("chatInput").addEventListener("input", () => {
-  resizeChatInput();
-  updateChatComposerControls();
+  setComposerText(selectedAgent, $("chatInput").value);
 });
 
 function beginTurn(agentId, requestId, userEntry) {
@@ -2448,6 +2560,7 @@ function beginTurn(agentId, requestId, userEntry) {
   activeStreamsByAgent.set(agentId, {
     requestId,
     agentId,
+    startedAt: Date.now(),
     entry: assistantEntry,
     bodyEl: null,
     copyBtnEl: null,
@@ -2458,15 +2571,17 @@ function beginTurn(agentId, requestId, userEntry) {
     workingTextEl: null,
     renderRafId: null,
   });
-  userScrolledUp = false;
-  renderChat();
+  if (agentId === selectedAgent) {
+    userScrolledUp = false;
+    renderChat();
+  }
   updateChatComposerControls();
   return assistantEntry;
 }
 
-async function sendTurn(text, handoff = null) {
+async function sendTurn(text, { agentId: agentForTurn = selectedAgent, picked = pickedElement, handoff = null } = {}) {
   if (currentState?.wsStatus !== "connected") {
-    getAgentHistory(selectedAgent).push({
+    getAgentHistory(agentForTurn).push({
       role: "error",
       text: "Connect to your Hub in Settings first.",
       _animate: true,
@@ -2475,18 +2590,20 @@ async function sendTurn(text, handoff = null) {
     return false;
   }
 
-  const agentForTurn = selectedAgent;
+  if (pendingReset?.agentId === agentForTurn) commitReset(); // clear the old chat first
   const requestId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-  const pickedSummary = pickedElement?.element
+  const pickedSummary = picked?.element
     ? {
-        tag: String(pickedElement.element.tag || ""),
-        label: String(pickedElement.element.text || pickedElement.element.ref || ""),
+        tag: String(picked.element.tag || ""),
+        label: String(picked.element.text || picked.element.ref || ""),
       }
     : null;
   const assistantEntry = beginTurn(agentForTurn, requestId, {
     role: "user",
     text,
     ...(pickedSummary ? { picked: pickedSummary } : {}),
+    _picked: picked, // for Retry
+    _handoff: handoff,
     _animate: true,
   });
 
@@ -2498,15 +2615,19 @@ async function sendTurn(text, handoff = null) {
     message: text,
     ...(chosenModel ? { model: chosenModel } : {}),
     ...(handoff ? { handoff } : {}),
-    pickedElement,
+    pickedElement: picked,
   };
-  pickedElement = null;
-  renderContextBar();
+  if (picked === pickedElement) {
+    pickedElement = null;
+    renderContextBar();
+  }
 
   sendBg(payload).then((res) => {
     if (res?.ok) return;
     assistantEntry.text = res?.error || "Failed to send message.";
+    assistantEntry.failed = true;
     activeStreamsByAgent.delete(agentForTurn);
+    returnQueued(agentForTurn);
     updateChatComposerControls();
     renderChat();
   });
@@ -2515,12 +2636,17 @@ async function sendTurn(text, handoff = null) {
 
 $("chatForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (activeStreamsByAgent.has(selectedAgent)) return;
-  const input = $("chatInput");
-  const text = input.value.trim();
-  if (text && await sendTurn(text)) {
-    input.value = "";
-    resizeChatInput();
+  const agentId = selectedAgent;
+  const text = $("chatInput").value.trim();
+  if (!text) return;
+  if (activeStreamsByAgent.has(agentId)) {
+    const earlier = queuedByAgent.get(agentId);
+    queuedByAgent.set(agentId, { text: joinTexts(earlier?.text, text), picked: pickedElement || earlier?.picked || null });
+    pickedElement = null;
+    renderContextBar();
+    setComposerText(agentId, "");
+  } else if (await sendTurn(text)) {
+    setComposerText(agentId, "");
   }
 });
 
@@ -2738,7 +2864,7 @@ $("handoffForm").addEventListener("submit", async (event) => {
   }
   closeHandoff();
   selectAgent(to);
-  await sendTurn(brief, { from, include_reply: $("handoffReply").checked });
+  await sendTurn(brief, { handoff: { from, include_reply: $("handoffReply").checked } });
 });
 
 $("chatInput").addEventListener("keydown", (e) => {
@@ -2761,9 +2887,43 @@ $("cancelChatBtn").addEventListener("click", () => {
       updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, false);
     }
     activeStreamsByAgent.delete(selectedAgent);
+    returnQueued(selectedAgent);
     updateChatComposerControls();
   }
 });
+
+$("queuedEditBtn").addEventListener("click", () => {
+  returnQueued(selectedAgent);
+  $("chatInput").focus();
+});
+
+/** Really clear the chat, here and on the Hub. Until this runs, Undo can bring it back. */
+function commitReset() {
+  if (!pendingReset) return;
+  const { agentId, timer } = pendingReset;
+  clearTimeout(timer);
+  pendingReset = null;
+  sendBg({ type: "ui:chat_reset", agentId });
+  renderNotices();
+}
+
+function undoReset() {
+  if (!pendingReset) return;
+  const { agentId, entries, timer } = pendingReset;
+  clearTimeout(timer);
+  pendingReset = null;
+  chatHistory.set(agentId, entries);
+  if (agentId === selectedAgent) renderChat();
+  renderNotices();
+}
+
+window.addEventListener("resize", renderApprovals); // what fits in the command box changed
+$("undoBtn").addEventListener("click", () => {
+  const agentId = pendingReset?.agentId;
+  undoReset();
+  if (agentId && agentId !== selectedAgent) selectAgent(agentId);
+});
+window.addEventListener("pagehide", commitReset);
 
 $("resetChatBtn").addEventListener("click", () => {
   const stream = activeStreamsByAgent.get(selectedAgent);
@@ -2772,11 +2932,18 @@ $("resetChatBtn").addEventListener("click", () => {
     sendBg({ type: "ui:chat_cancel", sessionId: stream.requestId, agentId: selectedAgent });
     activeStreamsByAgent.delete(selectedAgent);
   }
+  returnQueued(selectedAgent);
+  commitReset(); // an earlier one, still waiting
   userScrolledUp = false;
+  pendingReset = {
+    agentId: selectedAgent,
+    entries: getAgentHistory(selectedAgent),
+    timer: setTimeout(commitReset, UNDO_RESET_MS),
+  };
+  if (pendingReset.entries.length === 0) commitReset(); // nothing to bring back
   chatHistory.set(selectedAgent, []);
   renderChat();
   updateChatComposerControls();
-  sendBg({ type: "ui:chat_reset", agentId: selectedAgent });
 });
 
 // --- Incoming Events from Background ---
@@ -2785,6 +2952,7 @@ function abortAllStreamsOnDisconnect() {
   if (activeStreamsByAgent.size === 0) return;
   for (const [, stream] of activeStreamsByAgent.entries()) {
     stream.entry.text += (stream.entry.text ? "\n\n" : "") + "Disconnected from Pi Hub.";
+    stream.entry.failed = true;
     flushStreamBodyRender(stream);
     if (stream.workingEl) stream.workingEl.remove();
     if (stream.toolsEl) {
@@ -2794,7 +2962,10 @@ function abortAllStreamsOnDisconnect() {
       updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, false);
     }
   }
+  const agentIds = [...activeStreamsByAgent.keys()];
   activeStreamsByAgent.clear();
+  agentIds.forEach(returnQueued);
+  renderChat();
   updateChatComposerControls();
 }
 
@@ -2823,6 +2994,7 @@ chrome.runtime.onMessage.addListener((msg) => {
       renderChatScopeRadios(msg.scope);
     }
     if (msg.history && typeof msg.history === "object") {
+      undoReset(); // the Hub's copy replaces everything, and may be another chat scope
       chatHistory.clear();
       for (const [aid, entries] of Object.entries(msg.history)) {
         if (Array.isArray(entries)) {
@@ -2843,8 +3015,11 @@ chrome.runtime.onMessage.addListener((msg) => {
       if (popoverOpen) renderAgentPopoverList();
     }
   } else if (msg.type === "ui:turn_started" && msg.agentId && msg.requestId) {
+    if (pendingReset?.agentId === msg.agentId) undoReset(); // clearing now would hit this new turn
     beginTurn(msg.agentId, msg.requestId, { role: "user", text: msg.text || "", _animate: true });
   } else if (msg.type === "ui:chat_post" && msg.agentId && msg.entry) {
+    if (pendingReset?.agentId === msg.agentId) undoReset();
+    markUnread(msg.agentId);
     const history = getAgentHistory(msg.agentId);
     history.push({
       role: msg.entry.role || "assistant",
@@ -2886,17 +3061,13 @@ chrome.runtime.onMessage.addListener((msg) => {
       }
       stream.entry.tools.push(ev.tool);
       if (selectedAgent === stream.agentId) {
-        const niceLabel = formatToolStep(ev.tool);
         if (stream.toolsEl) {
           renderToolTimeline(stream.toolsEl, stream.entry.tools, true, stream.entry.notes);
         }
         if (stream.disclosureEl && stream.summaryLabelEl) {
           updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, true);
         }
-        if (stream.workingTextEl) {
-          const meta = getAgentMeta(stream.agentId);
-          stream.workingTextEl.textContent = `${meta.name} is working · ${niceLabel}...`;
-        }
+        updateWorkingText(stream);
         scrollChatToBottom({ force: false });
       }
     } else if (ev.event === "done") {
@@ -2918,10 +3089,13 @@ chrome.runtime.onMessage.addListener((msg) => {
         updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, false);
       }
       activeStreamsByAgent.delete(stream.agentId);
+      markUnread(stream.agentId);
+      sendQueued(stream.agentId);
       updateChatComposerControls();
       if (popoverOpen) renderAgentPopoverList();
     } else if (ev.event === "error") {
       stream.entry.text += (stream.entry.text ? "\n\n" : "") + `Error: ${ev.error}`;
+      stream.entry.failed = true;
       flushStreamBodyRender(stream);
       if (stream.workingEl) stream.workingEl.remove();
       if (stream.toolsEl) {
@@ -2931,6 +3105,9 @@ chrome.runtime.onMessage.addListener((msg) => {
         updateToolDisclosure(stream.disclosureEl, stream.summaryLabelEl, stream.entry.tools, false);
       }
       activeStreamsByAgent.delete(stream.agentId);
+      markUnread(stream.agentId);
+      returnQueued(stream.agentId);
+      if (stream.agentId === selectedAgent) renderChat(); // shows Retry
       updateChatComposerControls();
       if (popoverOpen) renderAgentPopoverList();
     }
@@ -2957,7 +3134,8 @@ Promise.all([
   chrome.storage.local.get(["cthru_selected_agent", "cthru_agent_models", "cthru_panel_theme"]).catch(() => ({})),
   sendBg({ type: "ui:get_state" }).catch(() => null),
   sendBg({ type: "ui:get_chat_history" }).catch(() => null),
-]).then(([savedUi, stateRes, histRes]) => {
+  chrome.storage.session.get("cthru_drafts").catch(() => ({})),
+]).then(([savedUi, stateRes, histRes, savedDrafts]) => {
   const theme = savedUi?.cthru_panel_theme === "light" ? "light" : "dark";
   document.documentElement.dataset.theme = theme;
   $("panelTheme").value = theme;
@@ -2996,6 +3174,7 @@ Promise.all([
         activeStreamsByAgent.set(aid, {
           requestId: reqId,
           agentId: aid,
+          startedAt: requestStartedAt(reqId),
           entry,
           bodyEl: null,
           copyBtnEl: null,
@@ -3015,5 +3194,8 @@ Promise.all([
   }
   renderChat();
   updateModelPickerButton();
-  updateChatComposerControls();
+  for (const [aid, text] of Object.entries(savedDrafts?.cthru_drafts || {})) {
+    if (!drafts.get(aid) && typeof text === "string") drafts.set(aid, text);
+  }
+  setComposerText(selectedAgent, $("chatInput").value || drafts.get(selectedAgent) || "");
 });

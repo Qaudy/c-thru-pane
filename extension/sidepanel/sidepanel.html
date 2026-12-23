@@ -85,6 +85,7 @@
             <span id="activeAgentDot" class="agent-dot"></span>
             <span id="activeAgentName" class="agent-switcher-name">Antigravity</span>
             <span id="activeAgentTabCount" class="agent-tab-count hidden" aria-label="Attached tabs">0</span>
+            <span id="unreadDot" class="unread-dot hidden" role="img"></span>
             <svg class="icon icon-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="6 9 12 15 18 9"></polyline>
             </svg>
@@ -136,6 +137,15 @@
           <div id="contextBar" class="context-bar hidden" aria-label="Attached context">
             <div id="attachedTabsList" class="context-chips"></div>
             <div id="pickedChipWrap" class="context-chips hidden"></div>
+          </div>
+
+          <div id="undoBar" class="notice-bar hidden" role="status">
+            <span id="undoText" class="notice-text"></span>
+            <button id="undoBtn" class="text-action-btn" type="button">Undo</button>
+          </div>
+          <div id="queuedBar" class="notice-bar hidden" role="status">
+            <span id="queuedText" class="notice-text"></span>
+            <button id="queuedEditBtn" class="text-action-btn" type="button">Edit</button>
           </div>
 
           <form id="handoffForm" class="handoff-sheet field hidden" aria-label="Hand off to another agent">

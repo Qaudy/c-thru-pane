@@ -83,3 +83,6 @@ jobs:
 
       - name: Run real-browser Chromium extension smoke test
         run: xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" node tests/test_browser_smoke.mjs
+
+      - name: Run side panel UI test
+        run: node tests/test_side_panel.mjs

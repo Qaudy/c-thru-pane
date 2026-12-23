@@ -1774,8 +1774,8 @@ async function handleRpcRequest(msg, originSocket) {
         reason: [
           params.flagged ? `${agentMeta.name} flagged this as risky: ${String(params.flagged)}.` : "",
           sites.length
-            ? `This would run on your Hub machine, and this chat involves ${sites.join(", ")}, which you haven't trusted.`
-            : "This would run on your Hub machine.",
+            ? `Runs on your Hub machine. This chat involves ${sites.join(", ")}, which you haven't trusted.`
+            : "Runs on your Hub machine.",
         ].filter(Boolean).join(" "),
         trustSites: params.can_trust === true ? sites : [],
       }, rpc);

@@ -1271,7 +1271,7 @@ class MockSocket {
   clearCalls();
   await request("perm-flagged", "agent_permission", { action: "Bash", detail: "rm -rf x", sites: [], can_trust: false, flagged: "recursive delete" });
   const flagged = await approval();
-  assert.match(flagged.reason, /flagged this as risky: recursive delete\. This would run on your Hub machine\.$/);
+  assert.match(flagged.reason, /flagged this as risky: recursive delete\. Runs on your Hub machine\.$/);
   assert.deepEqual([flagged.summary, flagged.trustSites], ["rm -rf x", []]);
   await ui({ type: "ui:approval_response", id: flagged.id, approved: true });
   assert.deepEqual((await result("perm-flagged")).result, { approved: true, trust_sites: false });
