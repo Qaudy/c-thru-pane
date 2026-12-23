@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -213,6 +214,7 @@ def build_prompt_with_context(
     picked_element: dict[str, Any] | None = None,
     site_notes: tuple[str, str] | None = None,
     handoff: tuple[str, str] | None = None,
+    earlier: str = "",
 ) -> str:
     """Attach safe browser context (device, opted-in tabs, optional picked element) to the user's message."""
     lines = [
@@ -241,6 +243,10 @@ def build_prompt_with_context(
             if notes
             else f"No saved tips for {domain} yet."
         )
+
+    if earlier:
+        lines.append("You may not remember the start of this chat. Its earlier messages, for context:")
+        lines.append(frame_untrusted_browser_data("earlier_chat", earlier))
 
     if handoff:
         source, reply = handoff
@@ -274,6 +280,21 @@ def build_prompt_with_context(
 
 
 HANDOFF_REPLY_CHARS = 4_000
+EARLIER_CHAT_CHARS = 12_000
+# How Claude, Codex, Antigravity and Hermes say that they no longer have a conversation.
+SESSION_GONE_RE = re.compile(
+    r"no conversation found|no rollout found|(?:conversation|session)\b.{0,80}\bnot found", re.IGNORECASE
+)
+
+
+def earlier_chat_text(entries: list[dict[str, Any]]) -> str:
+    """The end of a saved chat, for an agent whose own app no longer remembers it."""
+    lines = [
+        f"{'User' if e.get('role') == 'user' else 'You'}: {str(e['text'])[:HANDOFF_REPLY_CHARS]}"
+        for e in entries
+        if e.get("text")
+    ]
+    return "\n\n".join(lines)[-EARLIER_CHAT_CHARS:]
 PAGE_SNAPSHOT_TIMEOUT = 2.5
 PAGE_SNAPSHOT_MAX_CHARS = 12_000
 
@@ -1021,16 +1042,48 @@ class AgentChatRunner:
         self.store.clear_device_chat_sessions(device_id)
         self.store.clear_chat_sites(device_id)
 
-    async def handle_chat_reset(self, device_id: str, agent_id: str) -> None:
+    def _forget_session(self, device_id: str, agent_id: str) -> None:
         self._sessions.pop((device_id, agent_id), None)
         self.store.clear_chat_session_id(device_id, agent_id)
-        self.store.clear_chat_sites(device_id, agent_id)
+
+    async def handle_chat_reset(self, device_id: str, agent_id: str, *, discard: bool = False) -> str | None:
+        """Start a new chat. The old one moves to past chats unless discarded; returns its id there."""
         self.store.reload_if_changed()
         rec = self.store.config.devices.get(device_id)
-        if rec is not None and not rec.allow_chat:
-            return
+        past_id = None
+        if rec is None or rec.allow_chat:
+            scope = self.store.get_device_chat_scope(device_id)
+            if not discard:
+                past_id = self.store.archive_chat(device_id, agent_id, scope=scope)
+            self.store.clear_chat_history(device_id, agent_id, scope=scope)
+        self._forget_session(device_id, agent_id)
+        self.store.clear_chat_sites(device_id, agent_id)
+        return past_id
+
+    async def handle_past_chats(self, device_id: str, op: Any, data: dict[str, Any]) -> dict[str, Any]:
         scope = self.store.get_device_chat_scope(device_id)
-        self.store.clear_chat_history(device_id, agent_id, scope=scope)
+        if op == "list":
+            query = str(data.get("query") or "")
+            return {"chats": await asyncio.to_thread(self.store.list_past_chats, device_id, query, scope=scope)}
+        if op == "delete_all":
+            self.store.delete_past_chats(device_id, scope=scope)
+            return {}
+        if op != "open":
+            raise ValueError("Unknown past chats request.")
+        past_id = data.get("past_id")
+        chat = self.store.read_past_chat(device_id, past_id, scope=scope)
+        agent_id = chat["agent_id"]
+        if (device_id, agent_id) in self._running:
+            name = self.hub.get_agent_spec(agent_id).name if self.hub is not None else agent_id
+            raise ValueError(f"{name} is still working. Stop it first.")
+        previous = await self.handle_chat_reset(device_id, agent_id)
+        # Sites first: from here on the agent may see this chat's text.
+        self.store.add_chat_sites(device_id, agent_id, [s for s in chat.get("sites") or [] if isinstance(s, str)])
+        self.store.restore_past_chat(device_id, past_id, chat, scope=scope)
+        if chat.get("session_device") == device_id and (sid := validate_session_id(chat.get("session_id"))):
+            self._record_session(device_id, agent_id, sid)
+        self._sent_site_notes.pop((device_id, agent_id), None)
+        return {"agent_id": agent_id, "entries": chat["entries"], "previous": previous}
 
     async def handle_chat_cancel(
         self, device_id: str, session_id: str, *, agent_id: str | None = None
@@ -1177,6 +1230,8 @@ class AgentChatRunner:
         ws: web.WebSocketResponse,
         payload: dict[str, Any],
         turn: _ChatTurn,
+        *,
+        session_gone: bool = False,
     ) -> str | None:
         request_id = turn.request_id
         raw_message = str(payload.get("message") or "").strip()
@@ -1217,6 +1272,14 @@ class AgentChatRunner:
             untrusted = self.hub.untrusted_chat_sites(device_id, agent_id)
             await self.hub.record_habit(agent_id, tabs)
             self.hub._audit("chat_turn", device_id=device_id, agent_id=agent_id)
+        earlier = ""
+        # Hermes's API starts afresh without saying so when it no longer has a session, so it always gets the text.
+        if session_gone or (
+            self.store.chat_just_reopened(device_id, agent_id, scope=scope)
+            and (not existing_sid or (spec.adapter == "hermes" and eff_transport != "cli"))
+        ):
+            saved = self.store.load_chat_history(device_id, scope=scope).get(agent_id, [])
+            earlier = earlier_chat_text(saved[:-1] if session_gone else saved)  # the last one is this message
         unattended = self.hub is not None and skey in self.hub.read_only_turns
         read_only = spec.adapter == "codex" and (bool(untrusted) or unattended)
         automation = self.hub.automations.get(device_id, payload.get("automation_id")) if self.hub is not None else None
@@ -1227,6 +1290,7 @@ class AgentChatRunner:
             picked_element=payload.get("picked_element"),
             site_notes=None if already_sent else site_notes,
             handoff=handoff,
+            earlier=earlier,
         )
         if automation:
             note = f"This turn was started by the user's automation \"{automation['name']}\"; they may not be watching."
@@ -1250,7 +1314,8 @@ class AgentChatRunner:
                 "tag": str(picked_el.get("tag") or "")[:32],
                 "label": str(picked_el.get("text") or picked_el.get("ref") or "")[:120],
             }
-        self.store.append_chat_entries(device_id, agent_id, [user_record], scope=scope)
+        if not session_gone:
+            self.store.append_chat_entries(device_id, agent_id, [user_record], scope=scope)
 
         selected_model = validate_model_name(payload.get("model"))
         has_snapshot = False
@@ -1437,6 +1502,11 @@ class AgentChatRunner:
                 scope=scope,
             )
             return err_msg
+        if rc != 0 and existing_sid and not assistant_chunks and not assistant_tools and SESSION_GONE_RE.search(err_text):
+            await self._cleanup_turn(turn)
+            turn.spawn_task = turn.stderr_task = turn.scoped_token = turn.mcp_cfg = None
+            self._forget_session(device_id, agent_id)
+            return await self._run_turn(device_id, agent_id, ws, payload, turn, session_gone=True)
         if rc != 0:
             err_msg = err_text or f"{agent_id} exited with code {rc}"
             combined = "".join(assistant_chunks)

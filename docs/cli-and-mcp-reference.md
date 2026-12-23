@@ -42,7 +42,7 @@ Global flag: `-v` / `--verbose` enables debug logging.
 - `state.json` — paired devices, companions, per-agent token hashes, ports
 - `admin.token` / `mcp.token` / `agent_tokens/<agent>.token` — local auth credentials
 - `agents.json` — optional custom agents, display names, and Hermes overrides
-- `chats/` — persisted side-panel transcripts (`devices/<device>/`, `shared/`, `sessions/`)
+- `chats/` — persisted side-panel transcripts (`devices/<device>/`, `shared/`, `sessions/`); each `past/` folder holds chats closed with **New chat**, deleted after 30 days (at most 200 per folder)
 - `trusted_sites.json` — sites where side-panel agents may use their own tools without asking (managed in **Settings → Sites You Use**)
 - `site_habits.json` — how many days you chatted about each site, per agent (domains only, never pages; clear it in **Settings → Sites You Use**)
 - `automations/<device>.json` — watches and schedules for one browser (managed in **Settings → Automations**)

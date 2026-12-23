@@ -32,6 +32,20 @@ function fakeChrome() {
     sent,
     emit: (msg) => listeners.forEach((fn) => fn(msg)),
     history: { claude: [{ role: "user", text: "Old question" }, { role: "assistant", text: "Old answer" }] },
+    past: ({ op, query, pastId }) => {
+      const now = Date.now() / 1000;
+      const chats = [
+        { id: "p1", agent_id: "claude", title: "Which invoices are overdue?", at: now },
+        { id: "p2", agent_id: "codex", title: "Clean up the CSV import", at: now - 40 * 3600, snippet: query && "…rows without an Invoice number…" },
+        { id: "p3", agent_id: "claude", title: "Find a venue for 40 people", at: now - 12 * 86400 },
+      ];
+      if (op === "list") return { ok: true, result: { chats: query ? chats.slice(0, 2) : chats } };
+      if (op !== "open") return { ok: true, result: {} };
+      if (pastId === "p3") return { ok: false, error: "That chat is no longer saved." };
+      return { ok: true, result: pastId === "prev"
+        ? { agent_id: "claude", entries: [{ role: "user", text: "The current one" }], previous: null }
+        : { agent_id: "claude", entries: [{ role: "user", text: "Which invoices are overdue?" }, { role: "assistant", text: "INV-2041." }], previous: "prev" } };
+    },
     state: {
       wsStatus: "connected", paused: false, allowChat: true, pendingApprovals: [], auditLog: [],
       attachedTabs: { claude: [{ tab_id: 1, title: "Acme Portal", url: "https://portal.example/" }] },
@@ -49,6 +63,7 @@ function fakeChrome() {
         sessionStorage.setItem("sent", JSON.stringify(sent));
         if (msg.type === "ui:get_state") return { ok: true, state: structuredClone(window.fake.state) };
         if (msg.type === "ui:get_chat_history") return { ok: true, history: window.fake.history };
+        if (msg.type === "ui:past_chats") return window.fake.past(msg);
         return { ok: true };
       },
     },
@@ -240,6 +255,52 @@ try {
   assert.equal(await page.locator(".msg.assistant .msg-body").innerText(), "Half.");
   assert.match(await page.locator(".msg-error").innerText(), /Claude.* ran out of time/);
   await shot("layout");
+
+  // Past chats: list, search, reopen, go back, delete.
+  const past = async (op) => (await sent("ui:past_chats")).filter((m) => m.op === op);
+  await page.locator("#resetChatBtn").click();
+  await page.locator("#pastChatsBtn").click();
+  await page.getByText("Find a venue").waitFor();
+  const last = await page.evaluate(() => window.fake.sent.slice(-2).map((m) => m.type));
+  assert.deepEqual(last, ["ui:chat_reset", "ui:past_chats"], "the chat just cleared is filed before the list is read");
+  assert.equal(await page.locator(".past-day").first().innerText(), "Today");
+  await shot("past");
+  await page.locator("#pastSearch").fill("invoice");
+  await page.clock.runFor(300);
+  await page.locator(".past-snippet b", { hasText: "Invoice" }).waitFor();
+  assert.equal(await page.locator("#pastCount").innerText(), "2 chats");
+  assert.equal(await page.locator("#pastDeleteAllBtn").isVisible(), false);
+  await shot("past_search");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#view-chat").isVisible(), true);
+  await page.locator("#pastChatsBtn").click();
+  await page.locator(".past-row", { hasText: "Find a venue" }).click();
+  await page.getByText("no longer saved").waitFor();
+  await page.locator("#errorDismissBtn").click();
+  await page.locator(".past-row", { hasText: "Which invoices" }).click();
+  await page.getByText("INV-2041.").waitFor();
+  assert.match(await page.locator("#openedText").innerText(), /^From today, \d/);
+  await shot("past_open");
+  await page.locator("#openedBackBtn").click();
+  await page.getByText("The current one").waitFor();
+  assert.equal(await page.locator("#openedBar").isVisible(), false);
+  assert.equal((await past("open")).at(-1).pastId, "prev");
+  await page.locator("#pastChatsBtn").click();
+  await page.locator(".past-row", { hasText: "Which invoices" }).click();
+  await page.locator("#openedDeleteBtn").click();
+  const discards = async () => (await sent("ui:chat_reset")).filter((m) => m.discard).length;
+  assert.equal(await discards(), 0, "deleting asks once more");
+  await page.locator("#openedDeleteBtn").click();
+  await page.getByText("The current one").waitFor();
+  assert.equal(await discards(), 1);
+  await page.locator("#pastChatsBtn").click();
+  await page.locator("#pastDeleteAllBtn").click();
+  assert.equal((await past("delete_all")).length, 0);
+  await page.locator("#pastDeleteAllBtn").click();
+  assert.equal((await past("delete_all")).length, 1);
+  await page.locator("#pastChatsBtn").click();
+  await say("Carry on");
+  assert.equal(await page.locator("#openedBar").isVisible(), false);
 
   // Worst case at the narrowest width: long names, paused and offline. Nothing may stick out.
   await page.setViewportSize({ width: 320, height: 680 });

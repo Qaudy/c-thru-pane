@@ -77,7 +77,8 @@ function formatToolStep(rawTool) {
 
 let currentState = null;
 let selectedAgent = DEFAULT_AGENTS[0].id;
-let activeView = "chat"; // chat | drawer
+let activeView = "chat"; // chat | past | drawer
+let openedChat = null; // { agentId, at, previous }: a past chat that was just reopened
 let pickedElement = null;
 let settingsDirty = false;
 let blockedDomainsDirty = false;
@@ -521,8 +522,13 @@ function switchView(nextView, section = "settings") {
   closeModelPickerPopover();
   closeModePickerPopover();
   const inDrawer = nextView === "drawer";
+  const inPast = nextView === "past";
   $("resetChatBtn").classList.toggle("hidden", inDrawer);
-  $("view-chat").classList.toggle("active", !inDrawer);
+  $("pastChatsBtn").classList.toggle("hidden", inDrawer);
+  if (inPast) $("pastChatsBtn").setAttribute("aria-current", "page");
+  else $("pastChatsBtn").removeAttribute("aria-current");
+  $("view-chat").classList.toggle("active", nextView === "chat");
+  $("view-past").classList.toggle("active", inPast);
   $("view-drawer").classList.toggle("active", inDrawer);
   for (const [name, id] of [["settings", "drawerNavBtn"], ["activity", "activityNavBtn"]]) {
     const selected = inDrawer && name === section;
@@ -532,6 +538,7 @@ function switchView(nextView, section = "settings") {
   }
   if (!inDrawer) renderApprovals(); // it can only be measured while visible
   if (inDrawer) $("drawerBackBtn").focus();
+  else if (inPast) $("pastSearch").focus();
   else $("chatInput").focus();
 }
 
@@ -704,7 +711,11 @@ function renderNotices() {
   $("queuedBar").classList.toggle("hidden", !queued);
   $("queuedText").textContent = queued ? `Sends next: ${queued.text}` : "";
   $("undoBar").classList.toggle("hidden", !pendingReset);
-  $("undoText").textContent = pendingReset ? `${getAgentMeta(pendingReset.agentId).name} chat cleared` : "";
+  $("undoText").textContent = pendingReset ? `${getAgentMeta(pendingReset.agentId).name} chat moved to past chats` : "";
+  const opened = openedChat?.agentId === selectedAgent ? openedChat : null;
+  $("openedBar").classList.toggle("hidden", !opened);
+  $("openedText").textContent = opened ? `From ${chatWhen(opened.at)}` : "";
+  $("openedBackBtn").classList.toggle("hidden", !opened?.previous);
 }
 
 function updateChatComposerControls() {
@@ -2650,6 +2661,7 @@ async function sendTurn(text, { agentId: agentForTurn = selectedAgent, picked = 
   }
 
   if (pendingReset?.agentId === agentForTurn) commitReset(); // clear the old chat first
+  if (openedChat?.agentId === agentForTurn) openedChat = null; // carried on, so it is the current chat now
   const requestId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const pickedSummary = picked?.element
     ? {
@@ -2957,13 +2969,188 @@ $("queuedEditBtn").addEventListener("click", () => {
 
 /** Really clear the chat, here and on the Hub. Until this runs, Undo can bring it back. */
 function commitReset() {
-  if (!pendingReset) return;
+  if (!pendingReset) return undefined;
   const { agentId, timer } = pendingReset;
   clearTimeout(timer);
   pendingReset = null;
-  sendBg({ type: "ui:chat_reset", agentId });
   renderNotices();
+  return sendBg({ type: "ui:chat_reset", agentId }).catch(() => {});
 }
+
+// --- Past chats ---
+
+const chatDate = (at) => new Date(at * 1000);
+const chatTime = (at) => chatDate(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+function chatDay(at) {
+  const midnight = new Date().setHours(0, 0, 0, 0);
+  const days = Math.round((midnight - chatDate(at).setHours(0, 0, 0, 0)) / 86_400_000);
+  if (days <= 0) return "Today";
+  if (days === 1) return "Yesterday";
+  return days < 7 ? "Last 7 days" : "Older";
+}
+
+const chatShortDate = (at) => chatDate(at).toLocaleDateString([], { day: "numeric", month: "short" });
+
+const chatWhen = (at) => {
+  const day = chatDay(at);
+  return `${/day$/.test(day) ? day.toLowerCase() : chatShortDate(at)}, ${chatTime(at)}`;
+};
+
+/** Text with every match of the search in bold. */
+function appendMatches(el, text, query) {
+  const needle = query.toLowerCase();
+  let from = 0;
+  for (let i; needle && (i = text.toLowerCase().indexOf(needle, from)) >= 0; from = i + needle.length) {
+    const hit = document.createElement("b");
+    hit.textContent = text.slice(i, i + needle.length);
+    el.append(text.slice(from, i), hit);
+  }
+  el.append(text.slice(from));
+}
+
+function pastChatRow(chat, query) {
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = "past-row";
+  const meta = getAgentMeta(chat.agent_id);
+  const dot = document.createElement("span");
+  dot.className = "agent-dot";
+  dot.style.backgroundColor = meta.color;
+  dot.setAttribute("role", "img");
+  dot.setAttribute("aria-label", meta.name);
+  dot.title = meta.name;
+  const title = document.createElement("span");
+  title.className = "past-title";
+  appendMatches(title, chat.title, query);
+  const when = document.createElement("span");
+  when.className = "hint";
+  const day = chatDay(chat.at);
+  when.textContent = day === "Today" || (day === "Yesterday" && !query)
+    ? chatTime(chat.at)
+    : day === "Yesterday" ? day : chatShortDate(chat.at);
+  row.append(dot, title, when);
+  if (chat.snippet) {
+    const snippet = document.createElement("span");
+    snippet.className = "past-snippet";
+    appendMatches(snippet, chat.snippet, query);
+    row.append(snippet);
+  }
+  row.addEventListener("click", () => openPastChat(chat));
+  return row;
+}
+
+let pastRequest = 0;
+async function renderPastChats() {
+  const request = ++pastRequest;
+  const query = $("pastSearch").value.trim().replace(/\s+/g, " ");
+  const res = await sendBg({ type: "ui:past_chats", op: "list", query }).catch((error) => ({ error: error.message }));
+  if (request !== pastRequest) return; // a newer search is on its way
+  const chats = res?.result?.chats || [];
+  const rows = [];
+  let group = "";
+  for (const chat of chats) {
+    if (!query && chatDay(chat.at) !== group) {
+      group = chatDay(chat.at);
+      const heading = document.createElement("h2");
+      heading.className = "past-day";
+      heading.textContent = group;
+      rows.push(heading);
+    }
+    rows.push(pastChatRow(chat, query));
+  }
+  if (!chats.length) {
+    const empty = document.createElement("p");
+    empty.className = "past-empty";
+    empty.textContent = !res?.ok
+      ? res?.error || "Could not load past chats."
+      : query ? "No chats match." : "No past chats yet. When you press New chat, the chat you were in is kept here.";
+    rows.push(empty);
+  }
+  $("pastList").replaceChildren(...rows);
+  $("pastCount").textContent = query ? `${chats.length} ${chats.length === 1 ? "chat" : "chats"}` : "Kept for 30 days";
+  $("pastDeleteAllBtn").classList.toggle("hidden", Boolean(query) || !chats.length);
+}
+
+async function openPastChat({ id, at }, { back = false } = {}) {
+  await commitReset();
+  const res = await sendBg({ type: "ui:past_chats", op: "open", pastId: id }).catch((error) => ({ error: error.message }));
+  if (!res?.ok) {
+    showLocalError(res?.error || "Could not open that chat.");
+    if (activeView === "past") renderPastChats();
+    return;
+  }
+  const { agent_id: agentId, entries, previous } = res.result;
+  chatHistory.set(agentId, entries.map(entryFromHistory));
+  scrollStateByAgent.delete(agentId);
+  openedChat = back ? null : { agentId, at, previous };
+  if (agentId !== selectedAgent) selectAgent(agentId);
+  else userScrolledUp = false;
+  if (activeView !== "chat") switchView("chat");
+  renderChat();
+  scrollChatToBottom({ force: true });
+  updateChatComposerControls();
+}
+
+/** Deleting can't be undone, so the button asks once more before it does it. */
+function confirmOnSecondClick(button, label, action) {
+  const idle = button.textContent;
+  let armed = false;
+  const reset = () => {
+    armed = false;
+    button.textContent = idle;
+  };
+  button.addEventListener("blur", reset);
+  button.addEventListener("click", () => {
+    if (armed) {
+      reset();
+      action();
+    } else {
+      armed = true;
+      button.textContent = label;
+    }
+  });
+}
+
+$("pastChatsBtn").addEventListener("click", async () => {
+  if (activeView === "past") {
+    switchView("chat");
+    return;
+  }
+  $("pastSearch").value = "";
+  $("pastList").replaceChildren();
+  $("pastCount").textContent = "";
+  switchView("past");
+  await commitReset(); // so the chat that was just cleared is in the list
+  renderPastChats();
+});
+let pastSearchTimer = 0;
+$("pastSearch").addEventListener("input", () => {
+  clearTimeout(pastSearchTimer);
+  pastSearchTimer = setTimeout(renderPastChats, 200);
+});
+$("view-past").addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  e.preventDefault();
+  switchView("chat");
+});
+confirmOnSecondClick($("pastDeleteAllBtn"), "Delete all for good?", async () => {
+  const res = await sendBg({ type: "ui:past_chats", op: "delete_all" });
+  if (!res?.ok) showLocalError(res?.error || "Could not delete the past chats.");
+  if (openedChat) openedChat.previous = null;
+  renderNotices();
+  renderPastChats();
+});
+confirmOnSecondClick($("openedDeleteBtn"), "Delete for good?", async () => {
+  const { agentId, previous } = openedChat;
+  openedChat = null;
+  await sendBg({ type: "ui:chat_reset", agentId, discard: true });
+  chatHistory.set(agentId, []);
+  if (previous) await openPastChat({ id: previous }, { back: true });
+  else renderChat();
+  renderNotices();
+});
+$("openedBackBtn").addEventListener("click", () => openPastChat({ id: openedChat.previous }, { back: true }));
 
 function undoReset() {
   if (!pendingReset) return;
@@ -2992,6 +3179,7 @@ $("resetChatBtn").addEventListener("click", () => {
   }
   returnQueued(selectedAgent);
   commitReset(); // an earlier one, still waiting
+  openedChat = null;
   userScrolledUp = false;
   pendingReset = {
     agentId: selectedAgent,
@@ -3052,6 +3240,7 @@ chrome.runtime.onMessage.addListener((msg) => {
     }
     if (msg.history && typeof msg.history === "object") {
       undoReset(); // the Hub's copy replaces everything, and may be another chat scope
+      openedChat = null;
       chatHistory.clear();
       for (const [aid, entries] of Object.entries(msg.history)) {
         if (Array.isArray(entries)) {

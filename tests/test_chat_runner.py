@@ -8,6 +8,7 @@ import os
 import signal
 import stat
 import sys
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -1485,3 +1486,146 @@ async def test_handoff_brings_reply_as_data_and_untrusted_sites(tmp_path: Path):
     assert "FOUND-IT" not in await send({"from": "claude"})
     for junk in ("claude", {"from": "--bad flag"}, {}, None):
         assert "handed this task" not in await send(junk)
+
+
+def _write_forgetful_claude(tmp_path: Path) -> Path:
+    """Mock claude that refuses to resume a conversation it does not know, like the real one does."""
+    script = tmp_path / "mock_claude_forgetful.py"
+    script.write_text(
+        f"""#!{sys.executable}
+import json, sys
+sid = sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else None
+if sid not in (None, "sess_known", "sess_new"):
+    print(json.dumps({{"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": sid}}))
+    print(f"No conversation found with session ID: {{sid}}", file=sys.stderr)
+    sys.exit(1)
+text = json.dumps({{"resumed": sid, "stdin": sys.stdin.read()}})
+print(json.dumps({{"type": "system", "session_id": sid or "sess_new"}}))
+print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": text}}]}}}}))
+print(json.dumps({{"type": "result", "result": text}}))
+""",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session", ["sess_known", "sess_gone", None])
+async def test_past_chat_reopens_with_memory_and_sites(tmp_path: Path, session: str | None):
+    store = ConfigStore(tmp_path / "cfg")
+    store.pair_device("home")
+    script = _write_forgetful_claude(tmp_path)
+    runner = AgentChatRunner(store)
+
+    async def ask(text: str) -> dict:
+        ws = _FakeWS()
+        with patch("c_thru_pane.chat_runner.resolve_agent_binary", return_value=str(script)):
+            await asyncio.wait_for(
+                runner.handle_chat_send("home", ws, {"request_id": "r", "agent_id": "claude", "message": text}), 10  # type: ignore[arg-type]
+            )
+        assert ws.sent[-1]["event"] == "done", ws.sent
+        return json.loads("".join(m["text"] for m in ws.sent if m.get("event") == "delta"))
+
+    store.append_chat_entries(
+        "home", "claude", [{"role": "user", "text": "Which invoices are late?"}, {"role": "assistant", "text": "INV-2041."}]
+    )
+    store.add_chat_sites("home", "claude", ["shop.example"])
+    if session:
+        runner._record_session("home", "claude", session)
+    first = await runner.handle_chat_reset("home", "claude")
+    assert store.load_chat_history("home") == {}
+    assert store.chat_sites("home", "claude") == []
+    assert runner._get_session("home", "claude") is None
+
+    # The next chat is unrelated, and is itself filed away when the first one is reopened.
+    assert (await ask("Something else"))["resumed"] is None
+    opened = await runner.handle_past_chats("home", "open", {"past_id": first})
+    assert [e["text"] for e in opened["entries"]] == ["Which invoices are late?", "INV-2041."]
+    assert store.chat_sites("home", "claude") == ["shop.example"], "it must keep asking about that site"
+    [left] = (await runner.handle_past_chats("home", "list", {}))["chats"]
+    assert (left["id"], left["title"]) == (opened["previous"], "Something else")
+
+    seen = await ask("And now?")
+    assert seen["resumed"] == ("sess_known" if session == "sess_known" else None)
+    assert ("INV-2041." in seen["stdin"]) == (session != "sess_known"), "only an agent that forgot needs the text"
+    assert seen["stdin"].count("And now?") == 1
+    texts = [e["text"] for e in store.load_chat_history("home")["claude"] if e["role"] == "user"]
+    assert texts == ["Which invoices are late?", "And now?"]
+    assert "INV-2041." not in (await ask("Third"))["stdin"], "it is told once"
+
+
+@pytest.mark.asyncio
+async def test_past_chats_search_expiry_and_delete(tmp_path: Path, monkeypatch):
+    store = ConfigStore(tmp_path / "cfg")
+    for device in ("home", "work"):
+        store.pair_device(device)
+    runner = AgentChatRunner(store)
+
+    async def file_away(device: str, agent: str, *texts: str) -> str | None:
+        store.append_chat_entries(device, agent, [{"role": "user", "text": t} for t in texts])
+        return await runner.handle_chat_reset(device, agent)
+
+    async def titles(device: str = "home", query: str = "") -> list[str]:
+        return [c["title"] for c in (await runner.handle_past_chats(device, "list", {"query": query}))["chats"]]
+
+    assert await runner.handle_chat_reset("home", "claude") is None, "an empty chat is not kept"
+    late = await file_away("home", "claude", "Late invoices", "What about  INVOICE 7?")
+    await file_away("home", "codex", "Fix the import", "x " * 40 + "skip rows without an invoice number")
+    await file_away("home", "claude", "Lunch")
+    assert sorted(await titles()) == ["Fix the import", "Late invoices", "Lunch"]
+    assert sorted(await titles(query="  Invoice ")) == ["Fix the import", "Late invoices"]
+    [hit] = (await runner.handle_past_chats("home", "list", {"query": "without an"}))["chats"]
+    assert "rows without an invoice" in hit["snippet"]
+
+    # Another browser can't list or open them.
+    assert await titles("work") == []
+    for bad in (late, "../../devices/home/claude", "", None):
+        with pytest.raises(ValueError):
+            await runner.handle_past_chats("work", "open", {"past_id": bad})
+
+    # Nothing is swapped under a running agent.
+    runner._running[("home", "claude")] = object()  # type: ignore[assignment]
+    with pytest.raises(ValueError, match="still working"):
+        await runner.handle_past_chats("home", "open", {"past_id": late})
+    runner._running.clear()
+
+    # If it can't be saved, it isn't cleared either.
+    store.append_chat_entries("home", "claude", [{"role": "user", "text": "Keep me"}])
+    with monkeypatch.context() as m, pytest.raises(OSError):
+        m.setattr("c_thru_pane.config._write_private_json", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+        await runner.handle_chat_reset("home", "claude")
+    assert store.load_chat_history("home")["claude"][0]["text"] == "Keep me"
+    await runner.handle_chat_reset("home", "claude", discard=True)
+    assert "Keep me" not in await titles()
+
+    folder = store.chats_dir / "devices" / "home" / "past"
+    old = folder / f"{int(time.time()) - 31 * 86_400}-0123abcd.json"
+    old.write_text((folder / f"{late}.json").read_text())
+    assert len(await titles()) == 3
+    assert not old.exists(), "gone after 30 days"
+
+    await runner.handle_past_chats("home", "delete_all", {})
+    assert await titles() == []
+    await file_away("home", "claude", "Again")
+    store.revoke_device("home")
+    assert not folder.exists()
+
+
+@pytest.mark.asyncio
+async def test_shared_past_chat_keeps_every_browsers_sites(tmp_path: Path):
+    store = ConfigStore(tmp_path / "cfg")
+    for device in ("home", "work"):
+        store.pair_device(device)
+        store.set_device_chat_scope(device, "shared")
+    runner = AgentChatRunner(store)
+    store.append_chat_entries("work", "claude", [{"role": "user", "text": "Seen at work"}])
+    store.add_chat_sites("work", "claude", ["evil.example"])
+    runner._record_session("home", "claude", "sess_home")
+    past = await runner.handle_chat_reset("home", "claude")
+    await runner.handle_past_chats("home", "open", {"past_id": past})
+    assert store.chat_sites("home", "claude") == ["evil.example"]
+    await runner.handle_chat_reset("home", "claude")
+    [chat] = (await runner.handle_past_chats("work", "list", {}))["chats"]
+    await runner.handle_past_chats("work", "open", {"past_id": chat["id"]})
+    assert runner._get_session("work", "claude") is None, "another browser's session is not borrowed"

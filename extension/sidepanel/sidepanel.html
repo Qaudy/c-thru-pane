@@ -28,6 +28,9 @@
           </button>
       <span id="connectionStatus" class="connection-status"><span id="statusDot" class="conn-dot disconnected" aria-hidden="true"></span><span id="connectionLabel">Offline</span></span>
       <div class="topbar-right">
+      <button id="pastChatsBtn" class="icon-btn" type="button" aria-label="Past chats" title="Past chats" aria-controls="view-past">
+        <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"></path><path d="M3 4v5h5"></path><path d="M12 7.5V12l3 2"></path></svg>
+      </button>
       <button
         id="resetChatBtn"
         class="icon-btn"
@@ -151,6 +154,13 @@
             <span id="undoText" class="notice-text"></span>
             <button id="undoBtn" class="text-action-btn" type="button">Undo</button>
           </div>
+          <div id="openedBar" class="notice-bar hidden" role="status">
+            <span id="openedText" class="notice-text"></span>
+            <span class="notice-actions">
+              <button id="openedDeleteBtn" class="text-action-btn" type="button">Delete</button>
+              <button id="openedBackBtn" class="text-action-btn" type="button">Back to current</button>
+            </span>
+          </div>
           <div id="queuedBar" class="notice-bar hidden" role="status">
             <span id="queuedText" class="notice-text"></span>
             <button id="queuedEditBtn" class="text-action-btn" type="button">Edit</button>
@@ -273,6 +283,16 @@
               </div>
             </div>
           </form>
+        </div>
+      </section>
+
+      <!-- View: past chats -->
+      <section id="view-past" class="view" aria-label="Past chats">
+        <input id="pastSearch" class="past-search" type="search" maxlength="100" placeholder="Search past chats" aria-label="Search past chats" autocomplete="off" />
+        <div id="pastList" class="past-list"></div>
+        <div class="past-foot">
+          <span id="pastCount" role="status"></span>
+          <button id="pastDeleteAllBtn" class="text-action-btn hidden" type="button">Delete all</button>
         </div>
       </section>
 

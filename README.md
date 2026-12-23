@@ -116,6 +116,7 @@ cthru wire             # wire MCP configs + install SKILL.md (use --no-skills to
 
 ## Side Panel Features
 
+- **Past chats:** **New chat** keeps the old chat on your Hub for 30 days. The clock icon lists, searches and reopens them, and the agent carries on where it left off.
 - **Open it from the keyboard:** **Alt+C** opens the panel (Control+Shift+C on a Mac). Change it at `chrome://extensions/shortcuts`.
 - **See-through, non-blocking automation:** Clicks, typing, scrolls, DOM reads, multi-frame iframe reads (including rich-text editors like TinyMCE/CKEditor), and overlay-free screenshots run over background CDP (`chrome.debugger`) without stealing focus or switching tabs.
 - **Batched actions, smart waits, JS dialogs & file uploads:** Agents can chain up to 15 actions in a single `batch` call with per-step safety checks, settle early on DOM/network quiet via `wait`, resolve `alert` / `confirm` / `prompt` / `beforeunload` dialogs via `handle_dialog`, open `target="_blank"` clicks in background tabs without stealing focus, and upload files/dropzones (bytes-only, explicit approval) via `file_upload`.

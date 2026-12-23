@@ -1268,6 +1268,15 @@ async def test_default_untrusted_framing_and_chat_reset_validation(tmp_path: Pat
         err2 = await ws.receive_json(timeout=2)
         assert err2["event"] == "error" and "Invalid agent_id" in err2["error"]
         handler.handle_chat_reset.assert_not_called()
+
+        # A chat that can't be filed away comes back in the panel, and the connection survives.
+        handler.handle_chat_reset.side_effect = OSError("disk full")
+        await ws.send_json({"type": "chat_reset", "agent_id": "claude"})
+        assert (await ws.receive_json(timeout=2))["type"] == "chat_history_sync"
+        handler.handle_past_chats = AsyncMock(side_effect=[{"chats": []}, ValueError("Gone.")])
+        for expected in ({"ok": True, "result": {"chats": []}}, {"ok": False, "error": "Gone."}):
+            await ws.send_json({"type": "past_chats", "id": "p1", "op": "list"})
+            assert await ws.receive_json(timeout=2) == {"type": "site_notes_ack", "id": "p1", **expected}
         await ws.close()
 
 

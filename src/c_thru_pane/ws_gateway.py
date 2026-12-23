@@ -33,7 +33,9 @@ class ChatHandler(Protocol):
 
     async def handle_chat_cancel(self, device_id: str, session_id: str) -> None: ...
 
-    async def handle_chat_reset(self, device_id: str, agent_id: str) -> None: ...
+    async def handle_chat_reset(self, device_id: str, agent_id: str, *, discard: bool = False) -> str | None: ...
+
+    async def handle_past_chats(self, device_id: str, op: Any, data: dict[str, Any]) -> dict[str, Any]: ...
 
 
 def _peer_key(request: web.Request) -> str:
@@ -273,6 +275,7 @@ def build_ws_gateway_app(
         hub.register_chat_cancel_hook(conn.device_id, ws, _cancel_all_chat_tasks)
         try:
             chat_scope = store.get_device_chat_scope(conn.device_id)
+            await asyncio.to_thread(store.prune_past_chats)
             chat_history = (
                 store.load_chat_history(conn.device_id, scope=chat_scope)
                 if conn.record.allow_chat
@@ -452,7 +455,27 @@ def build_ws_gateway_app(
                                     }
                                 )
                                 continue
-                            await chat_handler.handle_chat_reset(conn.device_id, aid)
+                            try:
+                                await chat_handler.handle_chat_reset(
+                                    conn.device_id, aid, discard=data.get("discard") is True
+                                )
+                            except OSError:
+                                # Not saved, so nothing was cleared either: put the chat back in the panel.
+                                logger.exception("Could not move the %s chat to past chats", aid)
+                                scope = store.get_device_chat_scope(conn.device_id)
+                                history = store.load_chat_history(conn.device_id, scope=scope)
+                                await ws.send_json({"type": "chat_history_sync", "scope": scope, "history": history})
+                    elif mtype == "past_chats":
+                        if not await hub.enforce_live_device_validity(conn.device_id):
+                            break
+                        reply = {"type": "site_notes_ack", "id": data.get("id"), "ok": True}
+                        try:
+                            if not conn.record.allow_chat or chat_handler is None:
+                                raise ValueError("Side-panel chat is disabled for this device on the Pi.")
+                            reply["result"] = await chat_handler.handle_past_chats(conn.device_id, data.get("op"), data)
+                        except (ValueError, OSError) as exc:
+                            reply.update(ok=False, error=str(exc))
+                        await ws.send_json(reply)
                     elif mtype == "site_notes_set":
                         if not await hub.enforce_live_device_validity(conn.device_id):
                             break

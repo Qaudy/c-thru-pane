@@ -122,13 +122,13 @@ function clearPendingSiteNotesAcks(error = "Connection closed.") {
 
 function sendSiteNotesRequest(payload) {
   if (!ws || ws.readyState !== WebSocket.OPEN) {
-    return Promise.resolve({ ok: false, error: "Connect to the Hub to edit site notes." });
+    return Promise.resolve({ ok: false, error: "Not connected to the Hub." });
   }
   const reqId = `sn_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       pendingSiteNotesAcks.delete(reqId);
-      resolve({ ok: false, error: "Timed out waiting for Hub to save site note." });
+      resolve({ ok: false, error: "The Hub didn't answer. It may need updating or restarting." });
     }, 5000);
     pendingSiteNotesAcks.set(reqId, { resolve, timer });
     try {
@@ -266,6 +266,23 @@ function clearCachedChatHistory() {
   });
 }
 
+function cleanHubEntries(entries) {
+  return entries.slice(-MAX_CHAT_HISTORY_PER_AGENT).map((e) => ({
+    role: typeof e?.role === "string" ? e.role : "assistant",
+    text: typeof e?.text === "string" ? e.text : "",
+    ...(e?.picked && typeof e.picked === "object"
+      ? {
+          picked: {
+            tag: String(e.picked.tag || "").slice(0, 32),
+            label: String(e.picked.label || "").slice(0, 120),
+          },
+        }
+      : {}),
+    ...(e?.source === "mcp" ? { source: "mcp" } : {}),
+    ...(Array.isArray(e?.tools) ? { tools: e.tools.filter((t) => typeof t === "string") } : {}),
+  }));
+}
+
 function applyHubChatHistory(rawHistory, nextScope = null) {
   if (nextScope === "device" || nextScope === "shared") {
     state.chatHistoryScope = nextScope;
@@ -274,23 +291,7 @@ function applyHubChatHistory(rawHistory, nextScope = null) {
     chatHistoryByAgent.clear();
     for (const [aid, entries] of Object.entries(rawHistory)) {
       if (isValidAgentSlug(aid) && Array.isArray(entries)) {
-        chatHistoryByAgent.set(
-          aid.trim().toLowerCase(),
-          entries.slice(-MAX_CHAT_HISTORY_PER_AGENT).map((e) => ({
-            role: typeof e?.role === "string" ? e.role : "assistant",
-            text: typeof e?.text === "string" ? e.text : "",
-            ...(e?.picked && typeof e.picked === "object"
-              ? {
-                  picked: {
-                    tag: String(e.picked.tag || "").slice(0, 32),
-                    label: String(e.picked.label || "").slice(0, 120),
-                  },
-                }
-              : {}),
-            ...(e?.source === "mcp" ? { source: "mcp" } : {}),
-            ...(Array.isArray(e?.tools) ? { tools: e.tools.filter((t) => typeof t === "string") } : {}),
-          }))
-        );
+        chatHistoryByAgent.set(aid.trim().toLowerCase(), cleanHubEntries(entries));
       }
     }
     scheduleChatHistoryPersist(true);
@@ -624,23 +625,7 @@ async function loadSettings() {
   if (stored.cthru_chat_history && typeof stored.cthru_chat_history === "object") {
     for (const [aid, entries] of Object.entries(stored.cthru_chat_history)) {
       if (isValidAgentSlug(aid) && Array.isArray(entries)) {
-        chatHistoryByAgent.set(
-          aid.trim().toLowerCase(),
-          entries.slice(-MAX_CHAT_HISTORY_PER_AGENT).map((e) => ({
-            role: typeof e?.role === "string" ? e.role : "assistant",
-            text: typeof e?.text === "string" ? e.text : "",
-            ...(e?.picked && typeof e.picked === "object"
-              ? {
-                  picked: {
-                    tag: String(e.picked.tag || "").slice(0, 32),
-                    label: String(e.picked.label || "").slice(0, 120),
-                  },
-                }
-              : {}),
-            ...(e?.source === "mcp" ? { source: "mcp" } : {}),
-            ...(Array.isArray(e?.tools) ? { tools: e.tools.filter((t) => typeof t === "string") } : {}),
-          }))
-        );
+        chatHistoryByAgent.set(aid.trim().toLowerCase(), cleanHubEntries(entries));
       }
     }
   }
@@ -1122,7 +1107,11 @@ async function connectToHub({ reconnect = false } = {}) {
       if (pending) {
         clearTimeout(pending.timer);
         pendingSiteNotesAcks.delete(msg.id);
-        pending.resolve({ ok: Boolean(msg.ok), ...(msg.error ? { error: String(msg.error) } : {}) });
+        pending.resolve({
+          ok: Boolean(msg.ok),
+          ...(msg.error ? { error: String(msg.error) } : {}),
+          ...(msg.result ? { result: msg.result } : {}),
+        });
       }
     } else if (msg.type === "agents_updated") {
       if (Array.isArray(msg.agents)) {
@@ -3212,9 +3201,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         chatHistoryByAgent.set(resetAgentId, []);
         scheduleChatHistoryPersist(true);
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "chat_reset", agent_id: resetAgentId }));
+          ws.send(JSON.stringify({ type: "chat_reset", agent_id: resetAgentId, discard: msg.discard === true }));
         }
         sendResponse({ ok: true });
+        return;
+      }
+
+      case "ui:past_chats": {
+        const res = await sendSiteNotesRequest({
+          type: "past_chats",
+          op: msg.op,
+          query: String(msg.query || ""),
+          past_id: String(msg.pastId || ""),
+        });
+        if (res.ok && msg.op === "open") {
+          const { agent_id: agentId, entries } = res.result || {};
+          if (!isValidAgentSlug(agentId) || !Array.isArray(entries)) {
+            sendResponse({ ok: false, error: "The Hub sent a chat C-Thru can't read." });
+            return;
+          }
+          // Only this agent's chat: the others may be in the middle of a reply.
+          res.result.entries = cleanHubEntries(entries);
+          chatHistoryByAgent.set(agentId, res.result.entries);
+          scheduleChatHistoryPersist(true);
+        }
+        sendResponse(res);
         return;
       }
 

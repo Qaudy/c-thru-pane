@@ -7,10 +7,11 @@
 //   2. An unattached tab cannot be read via MCP and never leaks page text.
 //   3. Denying an approval prompt in work_strict mode leaves the page unchanged.
 //   4. Every other page action (typing, forms, files, dialogs, batch, screenshots, ...) really works.
+//   5. New chat files the old chat away on the Hub, and the panel can find and reopen it.
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import os from "node:os";
@@ -607,6 +608,19 @@ async function main() {
     const open = await extPage.evaluate(() => chrome.tabs.query({}).then((all) => all.map((t) => t.id)));
     assert(!open.includes(newTab), "tabs_close left the tab open");
     console.log("[smoke] PASS Check 4: typing, keys, forms, hover, drag, batch, upload, dialog, screenshots, scroll, find, console, network, JS and tabs.");
+
+    // --- Check 5: New chat files the old one away on the Hub, and the panel can reopen it ---
+    const chatFile = path.join(configDir, "chats", "devices", "smoke-chrome", "claude.json");
+    mkdirSync(path.dirname(chatFile), { recursive: true, mode: 0o700 });
+    writeFileSync(chatFile, JSON.stringify({ entries: [{ role: "user", text: "Smoke question" }, { role: "assistant", text: "Smoke answer" }] }));
+    await extPage.evaluate(() => chrome.runtime.sendMessage({ type: "ui:chat_reset", agentId: "claude" }));
+    await waitFor(() => !existsSync(chatFile), { label: "chat filed away" });
+    await extPage.locator("#pastChatsBtn").click();
+    await extPage.locator("#pastSearch").fill("answer");
+    await extPage.locator(".past-row", { hasText: "Smoke answer" }).click();
+    await extPage.locator("#chatMessages").getByText("Smoke answer").waitFor();
+    assert(existsSync(chatFile), "the reopened chat must be the current one on the Hub");
+    console.log("[smoke] PASS Check 5: past chat filed, found and reopened.");
     console.log("[smoke] All real-browser Chromium smoke checks passed!");
   } catch (err) {
     if (hubLogs.trim()) {

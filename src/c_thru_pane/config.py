@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import time
 from contextlib import contextmanager
@@ -33,6 +34,9 @@ LAST_SEEN_WRITE_INTERVAL = 60.0
 CHAT_HISTORY_SCOPES = frozenset({"device", "shared"})
 MAX_CHAT_HISTORY_PER_AGENT = 80
 MAX_CHAT_TEXT_CHARS = 16_000
+PAST_CHAT_DAYS = 30
+MAX_PAST_CHATS = 200  # per list
+PAST_CHAT_ID_RE = re.compile(r"[0-9]{10}-[0-9a-f]{8}")  # when it was filed away, then a random part
 
 
 def normalize_chat_scope(scope: str | None) -> str:
@@ -819,6 +823,141 @@ class ConfigStore:
                     path.unlink()
             except OSError:
                 pass
+
+    # --- Past chats: New chat files the old one away here, and it can be reopened for PAST_CHAT_DAYS ---
+
+    def _past_chats(self, folder: Path) -> list[Path]:
+        """Saved chats in one folder, newest first. Skips anything C-Thru did not write."""
+        if self.chats_dir.is_symlink() or folder.parent.is_symlink() or folder.is_symlink() or not folder.is_dir():
+            return []
+        return sorted(
+            (p for p in folder.glob("*.json") if PAST_CHAT_ID_RE.fullmatch(p.stem) and p.is_file() and not p.is_symlink()),
+            reverse=True,
+        )
+
+    def _prune_past_chats_unlocked(self) -> None:
+        oldest = time.time() - PAST_CHAT_DAYS * 86_400
+        for folder in [self.chats_dir / "shared" / "past", *(self.chats_dir / "devices").glob("*/past")]:
+            for i, path in enumerate(self._past_chats(folder)):
+                if i >= MAX_PAST_CHATS or int(path.stem[:10]) < oldest:
+                    path.unlink(missing_ok=True)
+
+    def prune_past_chats(self) -> None:
+        with self._locked(exclusive=True):
+            self._prune_past_chats_unlocked()
+
+    @staticmethod
+    def _read_chat_file(path: Path) -> dict[str, Any] | None:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
+            return None
+        raw["entries"] = [e for item in raw["entries"] if (e := _sanitize_chat_entry(item)) is not None]
+        return raw
+
+    def archive_chat(self, device_id: str, agent_id: str, *, scope: str) -> str | None:
+        """Move the current chat to past chats, with its session and the sites it involved. Returns its id."""
+        agent = normalize_agent_id(agent_id)
+        session_id = self.get_chat_session_id(device_id, agent)
+        with self._locked(exclusive=True):
+            path = self._ensure_chat_scope_dir(device_id, scope) / f"{agent}.json"
+            chat = None if path.is_symlink() else self._read_chat_file(path)
+            if not chat or not chat["entries"]:
+                return None
+            # A shared transcript can hold text that came through any device's chat with this agent.
+            seen = self._read_map(self._chat_sites_path, "chats")
+            keys = [k for k in seen if k.endswith(f"/{agent}")] if scope == "shared" else [f"{device_id}/{agent}"]
+            past_id = f"{int(time.time()):010d}-{secrets.token_hex(4)}"
+            _write_private_json(
+                path.parent / "past" / f"{past_id}.json",
+                {
+                    "agent_id": agent,
+                    "updated_at": chat.get("updated_at"),
+                    "entries": chat["entries"],
+                    "sites": sorted({site for k in keys for site in seen.get(k, [])}),
+                    "session_id": session_id,
+                    "session_device": device_id,
+                },
+            )
+            path.unlink(missing_ok=True)
+            self._prune_past_chats_unlocked()
+        return past_id
+
+    def list_past_chats(self, device_id: str, query: str = "", *, scope: str) -> list[dict[str, Any]]:
+        """Title, agent and time of each past chat, newest first; with a query, only matches and where they match."""
+        needle = " ".join(query.lower().split())[:100]
+        found = []
+        with self._locked(exclusive=True):
+            self._prune_past_chats_unlocked()
+            for path in self._past_chats(self._chat_scope_dir(device_id, scope) / "past"):
+                chat = self._read_chat_file(path)
+                if not chat or not chat["entries"]:
+                    continue
+                texts = [" ".join(e["text"].split()) for e in chat["entries"]]
+                asked = (t for e, t in zip(chat["entries"], texts, strict=True) if e["role"] == "user" and t)
+                title = next(asked, "") or next(filter(None, texts), "Untitled chat")
+                at = chat.get("updated_at")
+                item = {
+                    "id": path.stem,
+                    "agent_id": str(chat.get("agent_id")),
+                    "title": title[:120],
+                    "at": at if isinstance(at, (int, float)) else int(path.stem[:10]),
+                }
+                if needle:
+                    hit = next(((t, i) for t in texts if (i := t.lower().find(needle)) >= 0), None)
+                    if hit is None:
+                        continue
+                    text, i = hit
+                    if needle not in item["title"].lower():
+                        start = max(0, i - 30)
+                        item["snippet"] = ("…" if start else "") + text[start : i + 90]
+                found.append(item)
+        return sorted(found, key=lambda c: c["at"], reverse=True)
+
+    def _past_chat_path(self, device_id: str, past_id: Any, scope: str) -> Path:
+        if not isinstance(past_id, str) or not PAST_CHAT_ID_RE.fullmatch(past_id):
+            raise ValueError("Invalid past chat.")
+        path = self._chat_scope_dir(device_id, scope) / "past" / f"{past_id}.json"
+        if path not in self._past_chats(path.parent):
+            raise ValueError("That chat is no longer saved.")
+        return path
+
+    def read_past_chat(self, device_id: str, past_id: Any, *, scope: str) -> dict[str, Any]:
+        with self._locked(exclusive=False):
+            chat = self._read_chat_file(self._past_chat_path(device_id, past_id, scope))
+        if not chat:
+            raise ValueError("That chat could not be read.")
+        chat["agent_id"] = normalize_agent_id(chat.get("agent_id"))
+        return chat
+
+    def restore_past_chat(self, device_id: str, past_id: Any, chat: dict[str, Any], *, scope: str) -> None:
+        """Make a past chat the current one again. The caller has filed the current one away first."""
+        with self._locked(exclusive=True):
+            past = self._past_chat_path(device_id, past_id, scope)
+            _write_private_json(
+                self._ensure_chat_scope_dir(device_id, scope) / f"{chat['agent_id']}.json",
+                {
+                    "scope": scope,
+                    "agent_id": chat["agent_id"],
+                    "updated_at": chat.get("updated_at"),
+                    "entries": chat["entries"],
+                    "reopened": True,  # gone after the next message, which rewrites this file
+                },
+            )
+            past.unlink(missing_ok=True)
+
+    def chat_just_reopened(self, device_id: str, agent_id: str, *, scope: str) -> bool:
+        with self._locked(exclusive=False):
+            path = self._chat_thread_path(device_id, agent_id, scope)
+            chat = None if path.is_symlink() else self._read_chat_file(path)
+        return bool(chat and chat.get("reopened") is True)
+
+    def delete_past_chats(self, device_id: str, *, scope: str) -> None:
+        with self._locked(exclusive=True):
+            for path in self._past_chats(self._chat_scope_dir(device_id, scope) / "past"):
+                path.unlink(missing_ok=True)
 
     # --- Trusted sites (set by the user in the browser only) and the sites each chat has seen ---
 
