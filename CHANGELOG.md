@@ -2,7 +2,7 @@
 
 All notable changes to **C-Thru Pane** are documented here.
 
-## Unreleased
+## v1.4.0 — 2026-12-24
 
 ### Added
 - **Show an agent once:** press **+**, then **Show Claude how**, and do a task in the open tab. C-Thru writes down the steps, you check them and save, and any agent can repeat the task from **Activity**. Mark the values that change and it asks for them each time. The agent follows the steps with its normal approvals. Passwords, card details and one-time codes are never recorded, and other typed text stays hidden and is not saved unless you choose to keep it.
